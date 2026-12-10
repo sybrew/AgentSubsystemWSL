@@ -131,7 +131,14 @@ mv -fT -- "$server_stage" "$lib/antigravity-server.py"
 			}
 
 			if ( $client -cne 'antigravity' ) {
-				Write-AgentsAtomicText $marker $identity.Alias
+				$stage = $marker + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+
+				try {
+					New-AgentsSshTextFile $stage $identity.Alias
+					[IO.File]::Move($stage, $marker)
+				} finally {
+					[IO.File]::Delete($stage)
+				}
 			}
 			Write-Output "$client SSH is ready on this Windows profile."
 		} catch {

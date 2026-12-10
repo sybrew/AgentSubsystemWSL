@@ -280,9 +280,23 @@ runuser() {
                 reported.append(rows)
                 (root / 'pending').write_text('\n'.join(rows))
 
+            def check_stage(stage):
+                journal = root / 'stage'
+                self.assertEqual(journal.read_text(), str(stage))
+                if os.name == 'posix':
+                    self.assertEqual(stat.S_IMODE(journal.stat().st_mode), 0o600)
+
+            # Windows Python before 3.13 lacks fchmod. Keep the real atomic write and rename.
+            if os.name == 'nt' and not hasattr(os, 'fchmod'):
+                def check_mode(fd, mode):
+                    self.assertTrue(stat.S_ISREG(os.fstat(fd).st_mode))
+                    self.assertEqual(mode, 0o600)
+
+                self.enterContext(patch.object(os, 'fchmod', check_mode, create=True))
+
             fixtures = dict(FSTAB=table, ROOTS=roots, GLOBS=globs, STATE=root/'transaction',
                             RECEIPT=root/'ready', PENDING=root/'pending', RETRY_STAGE=root/'stage',
-                            publication_lock=contextlib.nullcontext, run=run, clear_stage=lambda _: None,
+                            publication_lock=contextlib.nullcontext, run=run, clear_stage=check_stage,
                             prepare_returning_mount=prepare, check_private_access=lambda path, _: validated.add(path),
                             pending_folders=lambda: [n for n in names if n not in published], record_pending=status)
             with patch.dict(RECONCILE.__globals__, fixtures), patch.object(tempfile, 'mkdtemp', return_value=tmp):
@@ -303,6 +317,7 @@ runuser() {
                 self.assertEqual(published, set(names))
                 self.assertEqual(reported, [[names[1]], [names[1]], []])
                 self.assertEqual(attempts.count(names[0]), 1)
+                self.assertFalse((root / 'stage').exists())
 
     def test_empty_exclusions_return_before_scanning(self):
         script = (ROOT / 'guest' / 'hide-secrets.sh').read_text()

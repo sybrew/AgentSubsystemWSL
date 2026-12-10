@@ -23,6 +23,15 @@ function Get-WorkerStartupError ($Start, $Launcher, $Worker) {
 	}
 }
 
+function Test-WorkerStartupError ([string] $Failure) {
+
+	# Windows PowerShell can wrap a long source path in the middle of the filename.
+	$text = $Failure -replace '\r?\n', ''
+	return $Failure -cmatch '(?m)^Fixture module load failed\r?$' -and
+		$text -cmatch ', IOException\b' -and
+		$text -cmatch '\\AgentsWSL\.Portable\.ps1:1(?!\d)'
+}
+
 try {
 	[void][IO.Directory]::CreateDirectory($app)
 	$module = Join-Path $app 'AgentsWSL.Diagnostics.ps1'
@@ -89,10 +98,21 @@ function Invoke-UiSample ($Text) {
 	$fixtureTests = [IO.Directory]::CreateDirectory((Join-Path $fixture 'tests'))
 	[IO.File]::Copy((Join-Path $PSScriptRoot 'AgentsWSL.HomeVisibility.Tests.ps1'), (Join-Path $fixtureTests.FullName 'AgentsWSL.HomeVisibility.Tests.ps1'))
 
+	$wrapped = @(
+		'Fixture module load failed'
+		'At app\AgentsWSL.Portable.p'
+		's1:1 char:1'
+		"+ throw [IO.IOException]::new('Fixture module load failed')"
+		'    + CategoryInfo : OperationStopped: (:) [], IOException'
+	) -join "`r`n"
+	Assert-Diagnostic (Test-WorkerStartupError $wrapped) 'A wrapped source filename must still identify the failure.'
+	Assert-Diagnostic (-not (Test-WorkerStartupError $wrapped.Replace('s1:1 ', 's1:10 '))) 'Line 10 must not match line 1.'
+	Assert-Diagnostic (-not (Test-WorkerStartupError $wrapped.Replace(', IOException', ', RuntimeException'))) 'The source excerpt must not mask a changed exception type.'
+	Assert-Diagnostic (-not (Test-WorkerStartupError $wrapped.Replace("failed`r`n", "changed`r`n"))) 'The source excerpt must not mask a changed message.'
+
 	foreach ( $worker in '-SelfTest', '-Mounts', '-Apply' ) {
 		$failure = Get-WorkerStartupError $start $launcher $worker
-		Assert-Diagnostic ($failure.Contains('Fixture module load failed') -and
-			$failure.Contains('IOException') -and $failure.Contains('AgentsWSL.Portable.ps1:1')) "The $worker worker lost the original startup exception or source line."
+		Assert-Diagnostic (Test-WorkerStartupError $failure) "The $worker worker lost the original startup exception or source line."
 	}
 	'PASS  Local error references, safe stack frames, bounded rotation, logging failure and noninteractive startup errors.'
 

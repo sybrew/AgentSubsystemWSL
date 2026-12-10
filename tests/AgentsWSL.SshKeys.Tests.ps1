@@ -10,6 +10,29 @@ function Get-AgentsConfigPath { Join-Path $testRoot 'fixture.psd1' }
 
 function Assert ($Condition, $Message) { if ( -not $Condition ) { throw $Message } }
 
+function Assert-PrivateSshPath ([string] $Path) {
+	$acl   = Get-Acl -LiteralPath $Path
+	$sid   = [Security.Principal.WindowsIdentity]::GetCurrent().User
+	$rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+	Assert ($acl.GetOwner([Security.Principal.SecurityIdentifier]) -eq $sid) 'The SSH owner must be the individual account.'
+	Assert ($acl.AreAccessRulesProtected -and $rules.Count -eq 1 -and $rules[0].IdentityReference -eq $sid -and
+		$rules[0].AccessControlType -eq 'Allow' -and $rules[0].FileSystemRights -eq 'FullControl') 'Unexpected SSH access rules.'
+}
+
+function Assert-PrivateSshProfile ($Identity) {
+	$folder = [IO.Path]::GetDirectoryName($Identity.ConfigPath)
+	Assert-PrivateSshPath $folder
+	Assert-PrivateSshPath $Identity.PrivateKeyPath
+	Assert-PrivateSshPath $Identity.KnownHostsPath
+	Assert-PrivateSshPath $Identity.ConfigPath
+
+	if ( $Identity.App -cin @('codex', 'claude') ) {
+		Assert-PrivateSshPath (Join-Path $folder 'host.conf')
+	}
+	Assert (-not [IO.Directory]::GetFiles($folder, '.identity-*').Length) 'Key generation left staging files behind.'
+	Assert (-not [IO.Directory]::GetFiles($folder, '*.tmp').Length) 'Profile setup left staging files behind.'
+}
+
 try {
 	& {
 		. (Join-Path $PSScriptRoot '..\app\AgentsWSL.Apply.ps1')
@@ -67,17 +90,16 @@ try {
 	}
 	$identity = Initialize-AgentsSshIdentity
 	Assert ($identity.PublicKey -ceq (Initialize-AgentsSshIdentity).PublicKey) 'Repeated setup changed the user key.'
-	$acl   = Get-Acl -LiteralPath $identity.PrivateKeyPath
-	$sid   = [Security.Principal.WindowsIdentity]::GetCurrent().User
-	$rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
-	Assert ($acl.AreAccessRulesProtected -and $rules.Count -eq 1 -and $rules[0].IdentityReference -eq $sid) ('Unexpected private key access. ' + $acl.Sddl)
+	Assert-PrivateSshPath $identity.PrivateKeyPath
 	# Create a separate fixture host key. No network connections or key scans are involved.
 	$keygen   = Get-AgentsWindowsSshTool 'ssh-keygen.exe'
 	$hostPath = Join-Path $testRoot 'host'
 	[void](Invoke-AgentsSshTool $keygen ('-q -t ed25519 -N "" -f "' + $hostPath + '"'))
 	$hostPublic = [IO.File]::ReadAllText($hostPath + '.pub')
 	Set-AgentsSshTrust $identity $hostPublic
+	Assert-PrivateSshProfile $identity
 	Set-AgentsSshTrust $identity $hostPublic
+	Assert-PrivateSshProfile $identity
 	$storedPin = [IO.File]::ReadAllText($identity.KnownHostsPath)
 
 	foreach ( $badKey in @($identity.PublicKey, ($hostPublic.Trim() + "`nssh-ed25519 forged"), 'ssh-rsa invalid') ) {
@@ -108,7 +130,22 @@ try {
 		$keys[$client.PublicKey] = $true
 		Assert ((Initialize-AgentsSshIdentity $app -Existing).PublicKey -ceq $client.PublicKey) "Repair changed the $app key."
 		Set-AgentsSshTrust $client $hostPublic
+		Assert-PrivateSshProfile $client
+		Set-AgentsSshTrust $client $hostPublic
+		Assert-PrivateSshProfile $client
 		Assert (-not (Test-AgentsSshClientReady $app)) 'Partially initialized client was published as ready.'
+		$marker = Join-Path ([IO.Path]::GetDirectoryName($client.ConfigPath)) '.ready'
+		New-AgentsSshTextFile $marker $client.Alias
+		Assert-PrivateSshPath $marker
+		Assert (Test-AgentsSshClientReady $app) 'Completed SSH profile was not ready.'
+		$rejected = $false
+
+		try {
+			New-AgentsSshTextFile $marker 'overwritten'
+		} catch [IO.IOException] {
+			$rejected = $true
+		}
+		Assert ($rejected -and [IO.File]::ReadAllText($marker) -ceq $client.Alias) 'A new SSH file replaced an existing file.'
 		$effective = Invoke-AgentsSshTool $client.SshExe ('-F "' + $client.ConfigPath + '" -G ' + $client.Alias)
 		$proxyLine = @($effective -split '\r?\n' | Where-Object { $_ -match '^proxycommand ' })[0]
 		$encoded   = ($proxyLine -split ' ')[-1]
@@ -125,6 +162,55 @@ try {
 		}
 	}
 	Assert ([IO.File]::ReadAllText($identity.ConfigPath) -ceq $originalProfile -and (Initialize-AgentsSshIdentity).PublicKey -ceq $identity.PublicKey) 'Other clients changed the original Antigravity profile.'
+
+	# A redirected profile must fail before setup can change anything at the target.
+	& {
+		$redirectRoot = [IO.Directory]::CreateDirectory((Join-Path $testRoot 'redirect'))
+		$target       = [IO.Directory]::CreateDirectory((Join-Path $testRoot 'target'))
+		$link         = Join-Path $redirectRoot.FullName 'ssh-vscode'
+		function Get-AgentsConfigPath { Join-Path $redirectRoot.FullName 'fixture.psd1' }
+		$before = (Get-Acl -LiteralPath $target.FullName).Sddl
+		[void](New-Item -ItemType Junction -Path $link -Target $target.FullName)
+
+		try {
+			$rejected = $false
+
+			try {
+				[void](Initialize-AgentsSshIdentity vscode)
+			} catch {
+				$rejected = $_.Exception.Message -like '*redirected file or directory*'
+			}
+			Assert ($rejected -and (Get-Acl -LiteralPath $target.FullName).Sddl -ceq $before -and
+				-not $target.GetFileSystemInfos().Length) 'Enrollment followed a redirected profile.'
+		} finally {
+			[IO.Directory]::Delete($link)
+		}
+	}
+
+	# Elevated Windows runners can assign a group owner to fixtures. Even there,
+	# a pre-existing group-owned key, pin, profile or directory must never be adopted.
+	$token = [Security.Principal.WindowsIdentity]::GetCurrent()
+
+	if ( [Security.Principal.WindowsPrincipal]::new($token).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) ) {
+		$admins = [Security.Principal.SecurityIdentifier]::new([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+
+		foreach ( $path in $identity.ConfigPath, $identity.KnownHostsPath, $identity.PrivateKeyPath, ([IO.Path]::GetDirectoryName($identity.ConfigPath)) ) {
+			$acl = Get-Acl -LiteralPath $path
+			$acl.SetOwner($admins)
+			Set-Acl -LiteralPath $path -AclObject $acl
+			$before   = (Get-Acl -LiteralPath $path).Sddl
+			$rejected = $false
+
+			try {
+				[void](Initialize-AgentsSshIdentity)
+				Set-AgentsSshTrust $identity $hostPublic
+			} catch {
+				$rejected = $_.Exception.Message -like '*belongs to another Windows account*'
+			}
+			Assert ($rejected -and (Get-Acl -LiteralPath $path).Sddl -ceq $before) 'An existing group-owned SSH location was trusted or changed.'
+		}
+		Write-Output 'PASS: elevated enrollment and rejection of pre-existing Administrators-owned SSH locations.'
+	}
 
 	# Run the production byte pump in Windows PowerShell, with a binary echo process as its child.
 	$psExe     = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'

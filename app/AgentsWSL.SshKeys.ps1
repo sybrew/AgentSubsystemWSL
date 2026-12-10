@@ -54,6 +54,48 @@ function Get-AgentsWindowsSshTool {
 	return $path
 }
 
+function New-AgentsSshSecurity {
+	param([switch] $Directory)
+
+	# Elevated tokens can default to the Administrators group as owner.
+	# Specify the individual owner and private DACL in the creation request.
+	$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+
+	if ( $Directory ) {
+		$acl     = [Security.AccessControl.DirectorySecurity]::new()
+		$inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+	} else {
+		$acl     = [Security.AccessControl.FileSecurity]::new()
+		$inherit = [Security.AccessControl.InheritanceFlags]::None
+	}
+	$acl.SetOwner($sid)
+	$acl.SetAccessRuleProtection($true, $false)
+	$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', $inherit, 'None', 'Allow'))
+
+	return $acl
+}
+
+function New-AgentsSshTextFile {
+	param([string] $Path, [string] $Text)
+
+	$acl    = New-AgentsSshSecurity
+	$rights = [Security.AccessControl.FileSystemRights]::Write
+
+	if ( $PSVersionTable.PSEdition -eq 'Desktop' ) {
+		$stream = [IO.FileStream]::new($Path, 'CreateNew', $rights, 'None', 4096, 'None', $acl)
+	} else {
+		$stream = [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($Path), 'CreateNew', $rights, 'None', 4096, 'None', $acl)
+	}
+
+	try {
+		$bytes = [Text.Encoding]::UTF8.GetBytes($Text)
+		$stream.Write($bytes, 0, $bytes.Length)
+	} finally {
+		$stream.Dispose()
+	}
+	Protect-AgentsSshPath $Path
+}
+
 function Protect-AgentsSshPath {
 	param([string] $Path)
 
@@ -87,7 +129,8 @@ function Protect-AgentsSshPath {
 	$current = if ( $framework ) { $item.GetAccessControl($sections) } else { [IO.FileSystemAclExtensions]::GetAccessControl($item, $sections) }
 	$rules   = @($current.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
 
-	if ( -not $current.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid -or
+	if ( $current.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid -or
+		-not $current.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid -or
 		$rules[0].AccessControlType -ne 'Allow' -or $rules[0].FileSystemRights -ne 'FullControl' ) {
 		throw 'Windows could not restrict the managed SSH location to the current account.'
 	}
@@ -156,7 +199,17 @@ function Initialize-AgentsSshIdentity {
 	$dir    = [IO.Path]::GetDirectoryName($config)
 	$ssh    = Get-AgentsWindowsSshTool 'ssh.exe'
 	$keygen = Get-AgentsWindowsSshTool 'ssh-keygen.exe'
-	[void][IO.Directory]::CreateDirectory($dir)
+
+	if ( -not [IO.Directory]::Exists($dir) ) {
+		$folder = [IO.DirectoryInfo]::new($dir)
+		$acl    = New-AgentsSshSecurity -Directory
+
+		if ( $PSVersionTable.PSEdition -eq 'Desktop' ) {
+			$folder.Create($acl)
+		} else {
+			[IO.FileSystemAclExtensions]::Create($folder, $acl)
+		}
+	}
 	Protect-AgentsSshPath $dir
 	$private = Join-Path $dir 'id_ed25519'
 
@@ -168,6 +221,23 @@ function Initialize-AgentsSshIdentity {
 
 		try {
 			[void](Invoke-AgentsSshTool $keygen ('-q -t ed25519 -N "" -C AgentsWSL-' + $app + ' -f "' + $temp + '"'))
+			# Only ssh-keygen creates its own file. Normalize its fresh, random
+			# output inside our private directory before publishing the key.
+			$token = [Security.Principal.WindowsIdentity]::GetCurrent()
+
+			if ( $token.Owner.IsWellKnown([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid) ) {
+				$item = Get-Item -Force -LiteralPath $temp -ErrorAction Stop
+
+				if ( $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) ) {
+					throw 'The generated SSH key is not a regular file.'
+				}
+				$acl = Get-Acl -LiteralPath $temp -ErrorAction Stop
+
+				if ( $acl.GetOwner([Security.Principal.SecurityIdentifier]) -eq $token.Owner ) {
+					$acl.SetOwner($token.User)
+					Set-Acl -LiteralPath $temp -AclObject $acl -ErrorAction Stop
+				}
+			}
 			Protect-AgentsSshPath $temp
 
 			try {
@@ -213,7 +283,7 @@ function Set-AgentsSshTrust {
 		$temp = $Identity.KnownHostsPath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
 
 		try {
-			[IO.File]::WriteAllText($temp, $pin + "`n", (New-Object Text.UTF8Encoding $false))
+			New-AgentsSshTextFile $temp ($pin + "`n")
 
 			try {
 				[IO.File]::Move($temp, $Identity.KnownHostsPath)
@@ -285,7 +355,7 @@ function Write-AgentsSshConfigFile {
 	$temp = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
 
 	try {
-		[IO.File]::WriteAllText($temp, $Config + "`n", (New-Object Text.UTF8Encoding $false))
+		New-AgentsSshTextFile $temp ($Config + "`n")
 		$effective = Invoke-AgentsSshTool $Identity.SshExe ('-F "' + $temp + '" -G ' + $Identity.Alias)
 
 		if ( $effective -notmatch '(?m)^user agent\r?$' -or $effective -notmatch '(?m)^stricthostkeychecking (?:true|yes)\r?$' -or
@@ -299,6 +369,7 @@ function Write-AgentsSshConfigFile {
 		} else {
 			[IO.File]::Move($temp, $Path)
 		}
+		Protect-AgentsSshPath $Path
 	} finally {
 		[IO.File]::Delete($temp)
 	}
