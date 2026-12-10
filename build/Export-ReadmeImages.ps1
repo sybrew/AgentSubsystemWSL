@@ -35,40 +35,27 @@ public static class ReadmeDisplay {
 	[DllImport( "dwmapi.dll" )]
 	private static extern int DwmSetWindowAttribute( IntPtr window, int attribute, ref int value, int size );
 
-	public static void SaveWindow( Form form, string path, bool includeCaption ) {
+	public static void SaveWindow( Form form, string path ) {
 
 		// Print the fixture window with its child controls in native stacking order.
-		const uint ClientOnly = 1, RenderFullContent = 2;
-		Size size = includeCaption ? form.Size : form.ClientSize;
+		const uint RenderFullContent = 2;
+		const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+		int square = 1; // DWMWCP_DONOTROUND
+		Marshal.ThrowExceptionForHR( DwmSetWindowAttribute(
+			form.Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref square, sizeof( int )
+		) );
 
-		if ( includeCaption ) {
-			const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
-			int square = 1; // DWMWCP_DONOTROUND
-			Marshal.ThrowExceptionForHR( DwmSetWindowAttribute(
-				form.Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref square, sizeof( int )
-			) );
-		}
-
-		using ( var image = new Bitmap( size.Width, size.Height ) ) {
+		using ( var image = new Bitmap( form.Width, form.Height ) ) {
 			using ( var graphics = Graphics.FromImage( image ) ) {
 				var context = graphics.GetHdc();
 
 				try {
-					if ( !PrintWindow(
-						form.Handle,
-						context,
-						includeCaption ? RenderFullContent : ClientOnly | RenderFullContent
-					) ) {
+					if ( !PrintWindow( form.Handle, context, RenderFullContent ) ) {
 						throw new InvalidOperationException( "Windows could not render the example window." );
 					}
 				} finally {
 					graphics.ReleaseHdc( context );
 				}
-			}
-
-			if ( !includeCaption ) {
-				image.Save( path, ImageFormat.Png );
-				return;
 			}
 
 			// Keep the caption and client area, excluding the native resize frame.
@@ -207,16 +194,14 @@ try {
 			throw "Could not render $($entry.Key)."
 		}
 
-		$resources = $entry.Key -eq 'WSL resources'
-
-		if ( $resources ) {
+		if ( $entry.Key -eq 'WSL resources' ) {
 			# Leave the full limits panel visible above the status row.
 			$script:form.ClientSize = [Drawing.Size]::new( 840, 600 )
 			$samples = @( Get-ReadmeResourceSamples )
 			Update-UiResourceCharts @{ Now = 60; State = 'Running'; Samples = $samples }
 			[Windows.Forms.Application]::DoEvents()
 		}
-		[ReadmeDisplay]::SaveWindow( $script:form, ( Join-Path $fixture $entry.Value ), $resources )
+		[ReadmeDisplay]::SaveWindow( $script:form, ( Join-Path $fixture $entry.Value ) )
 	}
 
 	$output = [IO.Directory]::CreateDirectory( $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath( $OutputDirectory ) )
