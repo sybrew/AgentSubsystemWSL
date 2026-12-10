@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-FileCopyrightText: 2026 Sybre Waaijer, CyberWire B.V. -->
+<!-- SPDX-License-Identifier: MIT -->
+
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+  xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+  IgnorableNamespaces="uap rescap com desktop4 desktop5">
+  <Identity Name="Sybrew.AgentsSubsystem.Explorer" ProcessorArchitecture="x64" Version="0.0.0.0"
+    Publisher="CN=Agents SubSystem Development, OID.2.25.311729368913984317654407730594956997722=1"/>
+  <Properties>
+    <DisplayName>AgentSubSystem folder commands</DisplayName>
+    <PublisherDisplayName>Sybre Waaijer</PublisherDisplayName>
+    <Logo>Logo50.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0"/>
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-us"/>
+  </Resources>
+  <Applications>
+    <Application Id="Explorer" Executable="ExplorerHost.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="AgentSubSystem" Description="File Explorer folder commands"
+        Square150x150Logo="Logo150.png" Square44x44Logo="Logo44.png" BackgroundColor="transparent" AppListEntry="none"/>
+      <Extensions>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer DisplayName="AgentSubSystem folder commands">
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78101" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78102" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78103" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78104" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78105" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78106" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78107" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78108" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78109" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c7810a" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78201" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78202" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78203" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78204" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78205" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78206" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78207" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78208" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78209" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c7820a" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop5:ItemType Type="Directory">
+              <desktop5:Verb Id="GrokBuildSsh" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78101"/>
+              <desktop5:Verb Id="AntigravitySsh" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78102"/>
+              <desktop5:Verb Id="VsCodeSsh" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78103"/>
+              <desktop5:Verb Id="CodexSsh" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78104"/>
+              <desktop5:Verb Id="ClaudeSsh" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78105"/>
+              <desktop5:Verb Id="Grok" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78106"/>
+              <desktop5:Verb Id="Codex" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78107"/>
+              <desktop5:Verb Id="Antigravity" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78108"/>
+              <desktop5:Verb Id="Claude" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78109"/>
+              <desktop5:Verb Id="Terminal" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c7810a"/>
+            </desktop5:ItemType>
+            <desktop5:ItemType Type="Directory\Background">
+              <desktop5:Verb Id="GrokBuildSshBackground" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78201"/>
+              <desktop5:Verb Id="AntigravitySshBackground" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78202"/>
+              <desktop5:Verb Id="VsCodeSshBackground" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78203"/>
+              <desktop5:Verb Id="CodexSshBackground" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78204"/>
+              <desktop5:Verb Id="ClaudeSshBackground" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78205"/>
+              <desktop5:Verb Id="GrokBackground" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78206"/>
+              <desktop5:Verb Id="CodexBackground" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78207"/>
+              <desktop5:Verb Id="AntigravityBackground" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78208"/>
+              <desktop5:Verb Id="ClaudeBackground" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78209"/>
+              <desktop5:Verb Id="TerminalBackground" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c7820a"/>
+            </desktop5:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust"/>
+  </Capabilities>
+</Package>

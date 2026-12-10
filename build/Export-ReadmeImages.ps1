@@ -1,0 +1,246 @@
+# SPDX-FileCopyrightText: 2026 Sybre Waaijer, CyberWire B.V.
+# SPDX-License-Identifier: MIT
+
+# Render the application with illustrative data. Run in a fresh Windows PowerShell STA process.
+[CmdletBinding()]
+param( [string] $OutputDirectory )
+
+$ErrorActionPreference = 'Stop'
+
+if ( [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA' ) {
+	throw 'Run this script with powershell.exe -STA -NoProfile -File.'
+}
+
+$root = Split-Path -Parent $PSScriptRoot
+
+if ( -not $OutputDirectory ) {
+	$OutputDirectory = Join-Path $root '.github/assets'
+}
+
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+Add-Type -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+public static class ReadmeDisplay {
+	[DllImport( "user32.dll" )]
+	public static extern IntPtr SetThreadDpiAwarenessContext( IntPtr value );
+
+	[DllImport( "user32.dll" )]
+	private static extern bool PrintWindow( IntPtr window, IntPtr context, uint flags );
+
+	[DllImport( "dwmapi.dll" )]
+	private static extern int DwmSetWindowAttribute( IntPtr window, int attribute, ref int value, int size );
+
+	public static void SaveWindow( Form form, string path, bool includeCaption ) {
+
+		// Print the fixture window with its child controls in native stacking order.
+		const uint ClientOnly = 1, RenderFullContent = 2;
+		Size size = includeCaption ? form.Size : form.ClientSize;
+
+		if ( includeCaption ) {
+			const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+			int square = 1; // DWMWCP_DONOTROUND
+			Marshal.ThrowExceptionForHR( DwmSetWindowAttribute(
+				form.Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref square, sizeof( int )
+			) );
+		}
+
+		using ( var image = new Bitmap( size.Width, size.Height ) ) {
+			using ( var graphics = Graphics.FromImage( image ) ) {
+				var context = graphics.GetHdc();
+
+				try {
+					if ( !PrintWindow(
+						form.Handle,
+						context,
+						includeCaption ? RenderFullContent : ClientOnly | RenderFullContent
+					) ) {
+						throw new InvalidOperationException( "Windows could not render the example window." );
+					}
+				} finally {
+					graphics.ReleaseHdc( context );
+				}
+			}
+
+			if ( !includeCaption ) {
+				image.Save( path, ImageFormat.Png );
+				return;
+			}
+
+			// Keep the caption and client area, excluding the native resize frame.
+			Rectangle visible = form.RectangleToScreen( form.ClientRectangle );
+			visible.Offset( -form.Left, -form.Top );
+			visible = Rectangle.FromLTRB( visible.Left, SystemInformation.BorderSize.Height, visible.Right, visible.Bottom );
+
+			using ( var window = image.Clone( visible, image.PixelFormat ) )
+				window.Save( path, ImageFormat.Png );
+		}
+	}
+}
+'@ -ReferencedAssemblies 'System.Windows.Forms.dll','System.Drawing.dll'
+# Lay out the fixture at 96 DPI, even on a scaled monitor.
+$previousDpi = [ReadmeDisplay]::SetThreadDpiAwarenessContext( [IntPtr]::new( -1 ) )
+[Windows.Forms.Application]::EnableVisualStyles()
+[Windows.Forms.Application]::SetUnhandledExceptionMode( 'ThrowException' )
+[Windows.Forms.Application]::SetCompatibleTextRenderingDefault( $false )
+$controls = ( Get-ChildItem -LiteralPath ( Join-Path $root 'windows' ) -Filter 'AgentsWSL.*.cs' -File ).FullName
+Add-Type -Path $controls -ReferencedAssemblies 'System.Windows.Forms.dll','System.Drawing.dll','System.dll','Accessibility.dll'
+. ( Join-Path $root 'app/AgentsWSL.Policy.ps1' )
+. ( Join-Path $root 'app/AgentsWSL.Apps.ps1' )
+. ( Join-Path $root 'app/AgentsWSL.Window.ps1' )
+
+# Give the catalog a fixed set of installed apps, independent of the computer used to render it.
+function Test-UiSshEnrolled ( $App ) { return $App -in 'grok-build','codex','vscode' }
+
+function Test-UiNativeAntigravity { return $true }
+
+function Get-UiClaudeDesktopState { return 'Missing' }
+
+function Get-UiHostMemoryBytes { return 16GB }
+
+function Get-UiProcessorCount { return 8 }
+
+function Get-AgentsSignInState { return @{ Enabled = $true; Blocked = $false } }
+
+# Render one full minute from example counters without querying a running distro.
+function Get-ReadmeResourceSamples {
+
+	$total = ( Get-UiHostMemoryBytes ) / 2
+	$cpu   = @( 3, 4, 3, 2, 4, 5, 6, 4, 4, 5, 4, 3, 3, 4, 5, 4, 3, 3, 4 )
+
+	for ( $second = 0; $second -le 60; $second++ ) {
+		$receive = [Math]::Max( 0, 1 - [Math]::Abs( $second - 22 ) / 3 )
+		$write   = [Math]::Max( 0, 1 - [Math]::Abs( $second - 23 ) / 2 )
+		$read    = [Math]::Max( 0, 1 - [Math]::Abs( $second - 5 ) / 2 )
+		$used    = 1GB + [Math]::Min( $second, 25 ) * 8MB
+
+		[AgentsWSL.ResourceSample]@{
+			Time              = $second
+			CpuPercent        = $cpu[ $second % $cpu.Count ] + 12 * $read + 30 * $write
+			MemoryUsedPercent = 100 * $used / $total
+			MemoryUsedBytes   = $used
+			MemoryTotalBytes  = $total
+			PsiSomePercent    = 0
+			PsiFullPercent    = 0
+			NetRx             = 420 + 280KB * $receive
+			NetTx             = 12KB * $receive
+			DiskRead          = 192KB * $read
+			DiskWrite         = 576KB * $write
+		}
+	}
+}
+
+function Test-AgentsLaunchPolicy { return $true }
+
+function Test-UiExternalWorker { return $false }
+
+function Test-UiProtectionReady { return $true }
+
+function Start-UiSoftwareInventory {}
+
+function Get-UiThemeMode { return 'Dark' }
+
+$pages = [ordered]@{
+	'Home'          = 'home.png'
+	'Folder access' = 'folder-access.png'
+	'Inbox'         = 'inbox.png'
+	'WSL resources' = 'wsl-resources.png'
+}
+$script:config              = Import-PowerShellDataFile -LiteralPath ( Join-Path $root 'config/sandbox.psd1' )
+$script:config.InboxWindows = 'C:\Examples\Inbox'
+$script:config.Folders      = @(
+	@{ Windows = 'C:\Examples\Reference'; Mount = '/work/reference'; Access = 'read-only' }
+	@{ Windows = 'C:\Examples\Website';   Mount = '/work/website';   Access = 'read-write' }
+)
+$script:mountState      = [pscustomobject]@{ Status = 'Verified'; Folders = $script:config.Folders }
+$script:mountProcess    = $null
+$script:mountBusy       = $false
+$script:protectionState = 'Ready'
+$script:uiFont          = [Drawing.Font]::new( 'Segoe UI', 9 )
+
+foreach ( $command in 'grok','codex','agy','bash','claude' ) {
+	[void] $script:homeChecked.Add( $command )
+
+	if ( $command -ne 'claude' ) {
+		[void] $script:homeAvailable.Add( $command )
+	}
+}
+
+$fixture = Join-Path ( [IO.Path]::GetTempPath() ) ( 'agentswsl-readme-' + [guid]::NewGuid().ToString( 'N' ) )
+[void] [IO.Directory]::CreateDirectory( $fixture )
+$script:configPath = Join-Path $fixture 'fixture.psd1'
+$script:form       = $null
+
+try {
+	New-AgentsMainForm
+	$script:form.ShowInTaskbar = $false
+	$script:form.Opacity       = 0
+	$script:form.ClientSize    = [Drawing.Size]::new( 840, 555 )
+	$script:form.StartPosition = 'Manual'
+	$script:form.Location      = [Drawing.Point]::new( -16000, -16000 )
+	$script:form.Show()
+	Set-UiVmIndicator 'Online'
+
+	if ( $script:folders.Rows.Count -ne $script:config.Folders.Count -or
+		$script:inboxBox.Text -cne $script:config.InboxWindows ) {
+		throw 'The folder list or inbox does not match the example configuration.'
+	}
+
+	for ( $i = 0; $i -lt $script:config.Folders.Count; $i++ ) {
+		$row    = $script:folders.Rows[$i]
+		$folder = $script:config.Folders[$i]
+
+		if ( $row.Cells['Windows'].Value -cne $folder.Windows -or $row.Cells['Mount'].Value -cne $folder.Mount ) {
+			throw 'An unexpected path is visible on the Folder access page.'
+		}
+	}
+
+	foreach ( $entry in $pages.GetEnumerator() ) {
+		$script:tabs.SelectTab( $entry.Key )
+		[Windows.Forms.Application]::DoEvents()
+
+		if ( $script:tabs.SelectedTab.Name -cne $entry.Key ) {
+			throw "Could not render $($entry.Key)."
+		}
+
+		$resources = $entry.Key -eq 'WSL resources'
+
+		if ( $resources ) {
+			# Leave the full limits panel visible above the status row.
+			$script:form.ClientSize = [Drawing.Size]::new( 840, 600 )
+			$samples = @( Get-ReadmeResourceSamples )
+			Update-UiResourceCharts @{ Now = 60; State = 'Running'; Samples = $samples }
+			[Windows.Forms.Application]::DoEvents()
+		}
+		[ReadmeDisplay]::SaveWindow( $script:form, ( Join-Path $fixture $entry.Value ), $resources )
+	}
+
+	$output = [IO.Directory]::CreateDirectory( $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath( $OutputDirectory ) )
+
+	foreach ( $file in $pages.Values ) {
+		[IO.File]::Copy( ( Join-Path $fixture $file ), ( Join-Path $output.FullName $file ), $true )
+	}
+
+	if ( $output.FullName.TrimEnd( '\' ) -eq [IO.Path]::GetFullPath( ( Join-Path $root '.github/assets' ) ) ) {
+		& python -B ( Join-Path $PSScriptRoot 'readme-images.py' ) --record
+
+		if ( $LASTEXITCODE ) {
+			throw 'Could not record the refreshed README images.'
+		}
+	}
+} finally {
+	if ( $script:form ) {
+		$script:form.Dispose()
+	}
+	$script:uiFont.Dispose()
+	[void] [ReadmeDisplay]::SetThreadDpiAwarenessContext( $previousDpi )
+
+	foreach ( $file in $pages.Values ) {
+		[IO.File]::Delete( ( Join-Path $fixture $file ) )
+	}
+	[IO.Directory]::Delete( $fixture )
+}

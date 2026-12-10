@@ -1,0 +1,12 @@
+{
+  "Format": "AgentsWSL.Settings",
+  "Version": 1,
+  "DefaultAccess": "read-only",
+  "DumpRecentDays": 2,
+  "Processors": 0,
+  "Memory": "",
+  "Swap": "",
+  "AutoMemoryReclaim": "",
+  "HiddenGlobs": [],
+  "Folders": []
+}

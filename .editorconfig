@@ -1,0 +1,32 @@
+root = true
+
+[*]
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+tab_width = 4
+
+[*.{c,cpp,cs,ps1,psd1,sh}]
+indent_style = tab
+indent_size = 4
+
+[*.cs]
+csharp_new_line_before_open_brace = none
+csharp_new_line_before_else = false
+csharp_new_line_before_catch = false
+csharp_new_line_before_finally = false
+
+[*.py]
+indent_style = space
+indent_size = 4
+
+[*.{json,xml,yml}]
+indent_style = space
+indent_size = 2
+
+[*.cmd]
+end_of_line = crlf
+
+# These scripts contain verbatim multiline Windows strings.
+[{AgentsWSL.ps1,app/AgentsWSL.Apply.ps1}]
+end_of_line = unset

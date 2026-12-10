@@ -1,0 +1,378 @@
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2
+. (Join-Path $PSScriptRoot '..\app\AgentsWSL.Software.ps1')
+
+function Assert ([bool]$Pass, [string]$Message) { if ( !$Pass ) { throw $Message } }
+
+function Assert-Throws ([scriptblock]$Action, [string]$Message) {
+
+	try {
+		& $Action | Out-Null
+	} catch {
+		return
+	}
+	throw $Message
+}
+$temp = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('agentswsl-releases-' + [guid]::NewGuid().ToString('N'))))
+
+function Get-AgentsOwnerPath { Join-Path $temp.FullName 'owner.json' }
+
+function Get-AgentsConfigPath { Join-Path $PSScriptRoot '..\config\sandbox.psd1' }
+
+function Test-AgentsLaunchPolicy ($Config) { $script:verified }
+
+function Get-AgentsOwner ($Config) { @{ Id = 'fixture'; Token = 'token' } }
+
+function Get-AgentsActiveUpdateTarget ($Id) { return $script:activeTarget }
+
+function Enter-AgentsWorker { return (New-Object Threading.Mutex($true)) }
+
+function Invoke-AgentsGuest ($Action, $Values) {
+
+	Assert ($Action -ceq 'ownership' -and @($Values)[0] -ceq 'token') 'Ownership was not verified.'
+	$script:ownershipChecked = $true
+}
+
+function Invoke-WslRoot ($Bash, $RegistrationId) {
+
+	Assert $script:ownershipChecked 'Installation started before checking ownership.'
+	Assert ($RegistrationId -ceq 'fixture') 'Installation should target the verified distribution registration.'
+	Assert ($Bash -match '/usr/bin/python3 -I - ''([A-Za-z0-9+/=]+)''') 'Missing installer request.'
+	$spec = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1])) | ConvertFrom-Json
+
+	if ( $spec.Id -ceq 'codex' ) {
+		Assert ($spec.Version -ceq $script:v -and $spec.Artifacts.Count -eq 2) 'Installer received the wrong Codex assets.'
+		$executable = 'app/bin/codex.js'
+	} elseif ( $spec.Id -ceq 'agy' ) {
+		Assert ($spec.Id -ceq 'agy' -and $spec.Version -ceq '2.0.0' -and $spec.Artifacts.Count -eq 1) 'Installer received the wrong Antigravity assets.'
+		$executable = 'app/antigravity'
+	} else {
+		Assert ($spec.Id -cin @('grok', 'grok-build', 'antigravity') -and $spec.Artifacts.Count -eq 1 -and $spec.Artifacts[0].Hash -cmatch '^[0-9a-f]{64}$') 'Incomplete desktop or Grok CLI update request.'
+		$executable = Get-AgentsUpdateEntry $spec.Id
+	}
+	$script:installs++
+
+	if ( $script:interrupted ) {
+		throw 'Fixture download interruption.'
+	}
+	$intent = [IO.File]::ReadAllText((Join-Path $temp.FullName ("software-update-$($spec.Id).json"))) | ConvertFrom-Json
+	Assert ($intent.Fingerprint.Length -eq 64 -and $intent.PendingVersion -ceq $spec.Version) 'Guest ran before the recovery record was durable.'
+	$script:activeTarget = "/opt/agentswsl-tools/updates/$($spec.Id)-$($spec.Version)-$($intent.Fingerprint)/$executable"
+}
+
+function Write-AgentsAtomicText ($Path, $Text) {
+
+	if ( $script:receiptFailure -and $Text -notmatch 'PendingVersion' ) {
+		throw 'Fixture host receipt write failure.'
+	}
+	[IO.File]::WriteAllText($Path, $Text)
+}
+
+function Get-AgentsReleaseText ($Url) {
+	switch -Wildcard ($Url) {
+		'*openai/codex/releases/latest' {
+			$assets = foreach ( $name in @("codex-npm-$script:v.tgz", "codex-npm-linux-x64-$script:v.tgz") ) {
+				@{ state = 'uploaded'; name = $name; updated_at = $script:assetDate; digest = "sha256:$script:hash";
+					browser_download_url = "https://github.com/openai/codex/releases/download/rust-v$script:v/$name" }
+			}
+
+			return (@{ draft = $false; prerelease = $script:pre; tag_name = "rust-v$script:v"; published_at = $script:published; assets = @($assets) } | ConvertTo-Json -Depth 4)
+		}
+		'*linux_amd64.json' {
+			return (@{ version = '2.0.0'; url = 'https://storage.googleapis.com/antigravity-public/antigravity-cli/2.0.0-123/linux-x64/cli_linux_x64.tar.gz'; sha512 = ('a' * 128) } | ConvertTo-Json)
+		}
+		'*storage/v1/b/antigravity-public/o/*' {
+			return (@{ name = 'antigravity-cli/2.0.0-123/linux-x64/cli_linux_x64.tar.gz'; bucket = 'antigravity-public'; updated = $script:assetDate } | ConvertTo-Json)
+		}
+		'*/cli/stable' {
+		if ( $script:networkFailure ) {
+			throw 'Offline'
+		}
+		return '1.0.99'
+	}
+		'*/b/grok-build-public-artifacts/o/*' {
+		return (@{ name = 'cli/grok-1.0.99-linux-x86_64.gz'; bucket = 'grok-build-public-artifacts'; updated = $script:assetDate; generation = '123'; size = 999 } | ConvertTo-Json)
+	}
+		'*/Packages' {
+		return "Package: cursor`nArchitecture: amd64`nVersion: 3.40.2-123`nFilename: pool/stable/c/cu/cursor_3.40.2_amd64.deb`nSHA256: $('c' * 64)`n`nPackage: cursor`nArchitecture: arm64`nVersion: 9.0.0-123"
+	}
+		'*/releases' {
+		return '<div data-fallback-antigravity="[]" data-fallback-ide="[{&quot;version&quot;:&quot;2.10.0&quot;,&quot;execution_id&quot;:&quot;12345&quot;}]">'
+	}
+		default {
+		throw "Unrecognized feed: $Url"
+	}
+	}
+}
+
+function Read-AgentsArtifactIdentity ($Url, $Expected, [switch]$DateOnly) {
+
+	if ( $Expected ) {
+		Assert ($Expected.ETag -ceq $script:ETag -and $Expected.Size -eq 999) 'Download was not bound to the approved bytes.'
+		$script:trustDownloads++
+
+		return ('d' * 64)
+	}
+
+	return @{ Published = (ConvertTo-AgentsReleaseDate $script:assetDate); Size = 999; ETag = $script:ETag }
+}
+
+try {
+	& {
+		$script:desktopPackages = @()
+		$script:desktopHandler  = '"' + (Join-Path $temp.FullName 'codex.exe') + '" "%1"'
+
+		function Get-AppxPackage ($Name) { $script:desktopPackages }
+
+		function Get-ItemPropertyValue { $script:desktopHandler }
+		Assert (-not (Test-AgentsDesktopInstalled 'codex' @('OpenAI.Codex'))) 'An orphan protocol handler counted as an installed app.'
+		[IO.File]::WriteAllText((Join-Path $temp.FullName 'codex.exe'), 'fixture')
+		Assert (Test-AgentsDesktopInstalled 'codex' @('OpenAI.Codex')) 'An installed unpackaged desktop executable was omitted.'
+		$script:desktopHandler  = 'unrelated.exe "%1"'
+		$script:desktopPackages = @([pscustomobject]@{ Name = 'OpenAI.Codex.Runtime'; Status = 'Ok' })
+		Assert (-not (Test-AgentsDesktopInstalled 'codex' @('OpenAI.Codex'))) 'A runtime dependency was shown as the desktop app.'
+		$script:desktopPackages = @([pscustomobject]@{ Name = 'OpenAI.Codex'; Status = 'Ok' })
+		Assert (Test-AgentsDesktopInstalled 'codex' @('OpenAI.Codex')) 'A registered desktop package was omitted.'
+	}
+	& {
+		$script:guestRunning   = $false
+		$script:busy           = $false
+		$script:verified       = $true
+		$script:receiptFailure = $false
+		$script:inventoryLists = 0
+		$script:inventoryOwner = [guid]::NewGuid().ToString('B')
+		[IO.File]::WriteAllText((Get-AgentsOwnerPath), (@{ Id = $script:inventoryOwner } | ConvertTo-Json))
+
+		function Get-AgentsOwner ($Config) { @{ Id = $script:inventoryOwner; Token = 'token' } }
+
+		function Get-AgentsInstalledWindowsSoftware { 'VS Code (Windows)' }
+
+		function Test-AgentsWorkerActive { $script:busy }
+
+		function New-AgentsTelemetryJob {
+
+			$script:inventoryLists++
+			$process = [pscustomobject]@{}
+			$process | Add-Member ScriptMethod WaitForExit { param($timeout) $true }
+
+			return @{ Process = $process }
+		}
+
+		function Close-AgentsWslReader ($job) { }
+
+		function Test-AgentsRunningInventory ($job) { $script:guestRunning }
+
+		function Start-AgentsAppProbe { throw 'Unexpected guest probe.' }
+		$state = Get-AgentsSoftwareInventory -SkipGuest
+		Assert ($state.GuestState -ceq 'Busy' -and $script:inventoryLists -eq 0 -and $state.Installed.Count -eq 1) 'A scheduled WSL restart must return a partial Windows inventory without probing Linux.'
+		$state = Get-AgentsSoftwareInventory
+		Assert ($state.GuestState -ceq 'Stopped' -and -not $state.Cached -and $state.Installed.Count -eq 1 -and $state.Message) 'Passive discovery should report a stopped distro without probing it or presenting setup pins as installed.'
+		$script:guestRunning = $script:busy = $true
+		$state               = Get-AgentsSoftwareInventory
+		Assert ($state.GuestState -ceq 'Busy' -and $state.Installed.Count -eq 1 -and $state.Message) 'A busy distro was probed during a sandbox update.'
+
+		$script:busy         = $false
+		$script:guestRunning = $false
+		$script:probePaths   = @()
+
+		function Start-AgentsAppProbe ($Commands, $RegistrationId) {
+			Assert ([guid]$RegistrationId -eq [guid]$script:inventoryOwner) 'The inventory targeted a different distro.'
+			$script:probePaths = @($Commands)
+			$process = [pscustomobject]@{ StandardInput = [IO.StringWriter]::new(); ExitCode = 0; HasExited = $true }
+			$process | Add-Member ScriptMethod WaitForExit { param($timeout) $true }
+			$process | Add-Member ScriptMethod Dispose { $this.StandardInput.Dispose() }
+			$output = [Threading.Tasks.TaskCompletionSource[string]]::new()
+			$output.SetResult('{"available":["/usr/bin/curl","/usr/local/bin/grok-build","claude"],"profileIssues":{}}')
+			return @{ Process = $process; InputTask = [Threading.Tasks.Task]::FromResult($true); Output = $output.Task }
+		}
+		$state = Get-AgentsSoftwareInventory -StartGuest
+		Assert ($state.GuestState -ceq 'Running' -and $script:probePaths -ccontains '/usr/bin/curl' -and
+			$script:probePaths -ccontains '/usr/local/bin/grok-build' -and $script:probePaths -ccontains 'claude') 'An explicit check must discover managed dependencies and optional apps in the owned guest.'
+		Assert ($state.Installed -ccontains 'VS Code (Windows)' -and $state.Installed -ccontains 'curl' -and
+			$state.Installed -ccontains 'Claude Code' -and $state.Installed -cnotcontains 'codex' -and
+			$state.Locations['grok-build'] -ceq '/usr/local/bin/grok-build') 'The actual probe response must preserve verified executable paths, including Linux dependencies and externally updated apps.'
+
+		function Start-AgentsAppProbe { throw 'Fixture transport interruption.' }
+		$script:guestRunning = $true
+		$state = Get-AgentsSoftwareInventory
+		Assert ($state.GuestState -ceq 'Unavailable' -and $state.Cached -and $state.Message -and
+			$state.Installed -ccontains 'VS Code (Windows)' -and $state.Installed -ccontains 'curl') 'An interrupted Linux probe should retain the last confirmed Linux inventory and identify it as stale.'
+
+		$state = Get-AgentsSoftwareInventory -SkipGuest
+		Assert ($state.GuestState -ceq 'Busy' -and $state.Installed -ccontains 'curl' -and
+			$state.Locations['grok-build'] -ceq '/usr/local/bin/grok-build') 'A fresh worker needs the last confirmed executable paths while WSL applies folder changes.'
+		$script:inventoryOwner = [guid]::NewGuid().ToString('B')
+		[IO.File]::WriteAllText((Get-AgentsOwnerPath), (@{ Id = $script:inventoryOwner } | ConvertTo-Json))
+		$state = Get-AgentsSoftwareInventory -SkipGuest
+		Assert (-not $state.Cached -and $state.Installed -cnotcontains 'curl' -and $state.Installed -cnotcontains 'Claude Code') 'A replacement distro must not inherit the previous software inventory.'
+	}
+	# Launch the unmodified worker through the same WinPS -File boundary as the UI.
+	# Fixture modules keep the installer, Windows inventory and publisher calls local to this test.
+	$worker = Join-Path $temp.FullName 'AgentsWSL.UpdateWorker.ps1'
+	[IO.File]::Copy((Join-Path $PSScriptRoot '..\app\AgentsWSL.UpdateWorker.ps1'), $worker)
+	[IO.File]::WriteAllText((Join-Path $temp.FullName 'AgentsWSL.Portable.ps1'), "function Get-AgentsConfigPath { Join-Path `$PSScriptRoot 'fixture.psd1' }")
+	[IO.File]::WriteAllText((Join-Path $temp.FullName 'AgentsWSL.Apply.ps1'), @'
+function Install-AgentsSoftwareUpdate {
+    param($Id,$Version,$ExpectedRelease,[switch]$AllowRecent,[switch]$AllowPublisherTrust)
+    $call = @{Id=$Id; Version=$Version; Token=$ExpectedRelease; Allowed=$AllowRecent.IsPresent; Trusted=$AllowPublisherTrust.IsPresent}
+    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'worker-call.json'),($call | ConvertTo-Json -Compress))
+}
+'@)
+	$engine = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+	$token  = 'abcd' * 16
+
+	foreach ( $confirmed in @($true, $false) ) {
+		$workerArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $worker, '-Action', 'Install', '-Id', 'codex', '-Version', '1.2.3', '-ExpectedRelease', $token)
+
+		if ( $confirmed ) {
+			$workerArgs += '-AllowRecent'
+		} else {
+			$workerArgs += '-AllowPublisherTrust'
+		}
+		$reply = & $engine @workerArgs
+		Assert ($LASTEXITCODE -eq 0 -and ($reply | ConvertFrom-Json).Message -ceq 'Updated codex to 1.2.3.') 'Worker failed to return an install report.'
+		$observed = [IO.File]::ReadAllText((Join-Path $temp.FullName 'worker-call.json')) | ConvertFrom-Json
+		Assert ($observed.Id -ceq 'codex' -and $observed.Version -ceq '1.2.3' -and $observed.Token -ceq $token -and $observed.Allowed -eq $confirmed -and $observed.Trusted -ne $confirmed) 'Worker changed the selected version, offer, or independent confirmations across the process boundary.'
+	}
+	foreach ( $module in 'NativeIDE', 'SshEditors', 'AppLauncher', 'Telemetry' ) {
+		[IO.File]::WriteAllText((Join-Path $temp.FullName "AgentsWSL.$module.ps1"), '')
+	}
+	[IO.File]::AppendAllText((Join-Path $temp.FullName 'AgentsWSL.Apply.ps1'), @'
+
+function Get-AgentsSoftwareInventory( [switch]$SkipGuest, [switch]$StartGuest ) {
+    if ($SkipGuest) { return @{ Installed = @('curl','codex','VS Code (Windows)'); GuestState = 'Busy'; Cached = $true; Message = 'Waiting for WSL.' } }
+    $fixture = Join-Path $PSScriptRoot 'offline.txt'
+    if ([IO.File]::Exists($fixture)) {
+        if ($StartGuest) { throw 'Cached check started WSL.' }
+        return @{ Installed = @('codex','curl'); GuestState = [IO.File]::ReadAllText($fixture); Cached = $true; Message = 'Linux offline.' }
+    }
+    if (-not $StartGuest) { return @{ Installed = @('VS Code (Windows)'); GuestState = 'Stopped'; Cached = $false; Message = 'WSL stopped.' } }
+    return @{ Installed = @('curl','codex','VS Code (Windows)'); GuestState = 'Running'; Cached = $false; Message = '' }
+}
+function Get-AgentsSoftwareUpdates( [string[]]$Id, [switch]$Offline ) {
+    if ($Id.Count -ne 1 -or $Id[0] -cne 'codex') { throw 'Unexpected release lookup.' }
+    if ($Offline) { return [pscustomobject]@{ Id = 'codex'; Status = 'Current'; Latest = '4.1.0' } }
+    return [pscustomobject]@{ Id = 'codex'; Status = 'Unavailable'; Message = 'Publisher unavailable.' }
+}
+'@)
+	$workerArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $worker)
+	$passive = (& $engine @workerArgs -Action Inventory) | ConvertFrom-Json
+	Assert ($LASTEXITCODE -eq 0 -and $passive.Inventory.GuestState -ceq 'Stopped' -and -not $passive.Rows.Count) 'A passive Software tab visit should neither wake WSL nor query publishers.'
+	$blocked = (& $engine @workerArgs -Action Check -SkipGuest) | ConvertFrom-Json
+	Assert ($LASTEXITCODE -eq 0 -and $blocked.Inventory.GuestState -ceq 'Busy' -and $blocked.Message -and -not $blocked.Rows.Count) 'A blocked version check should report the deferral through the worker protocol.'
+	$checked = (& $engine @workerArgs -Action Check) | ConvertFrom-Json
+	Assert ($LASTEXITCODE -eq 0 -and $checked.Inventory.GuestState -ceq 'Running' -and
+		$checked.Inventory.Installed -ccontains 'curl' -and $checked.Rows.Count -eq 1 -and
+		$checked.Rows[0].Status -ceq 'Unavailable' -and $checked.Rows[0].Message -ceq 'Publisher unavailable.') 'An explicit click should inventory installed software and preserve the publisher error on its package.'
+	foreach ( $guestState in 'Stopped', 'Unavailable' ) {
+		[IO.File]::WriteAllText((Join-Path $temp.FullName 'offline.txt'), $guestState)
+		$offline = (& $engine @workerArgs -Action Check) | ConvertFrom-Json
+		Assert ($LASTEXITCODE -eq 0 -and $offline.Inventory.GuestState -ceq $guestState -and $offline.Rows.Count -eq 1 -and
+			$offline.Rows[0].Latest -ceq '4.1.0' -and $offline.Message -match 'last Linux inventory') 'Cached package discovery should check publishers without starting the guest.'
+	}
+	[IO.File]::WriteAllText((Get-AgentsOwnerPath), '{"Id":"fixture"}')
+	$script:v              = '0.901.0'
+	$script:published      = [datetimeoffset]::UtcNow.AddDays(-10).ToString('o')
+	$script:assetDate      = [datetimeoffset]::UtcNow.AddHours(-72).ToString('o')
+	$script:hash           = 'a' * 64
+	$script:networkFailure = $script:pre = $script:interrupted = $script:ownershipChecked = $script:receiptFailure = $false
+	$script:activeTarget   = '/opt/fixture/old/bin/codex.js'
+	$script:installs       = 0
+	$script:trustDownloads = 0
+	$script:ETag           = '"fixture"'
+	$script:verified       = $true
+	$rows                  = @(Get-AgentsSoftwareUpdates)
+	Assert ($rows.Count -eq 5) 'Expected all five agent tools.'
+	Assert ($rows[0].Status -ceq 'Available' -and $rows[3].Status -ceq 'Available' -and -not $rows[0].IsRecent -and $rows[0].AgeText -ceq '3 days') '72-hour recommendation boundary or age text is wrong.'
+	Assert ($rows[1].Status -ceq 'Available' -and $rows[2].Latest -ceq '3.40.2' -and $rows[1].IsPublisherTrustRequired -and
+		$rows[4].IsPublisherTrustRequired -and -not $rows[2].IsPublisherTrustRequired) 'Publisher trust classification or CPU filtering failed.'
+	Assert ($rows[4].Current -ceq '2.9.0' -and $rows[4].Latest -ceq '2.10.0') 'IDE and editor version schemes were mixed.'
+	$script:assetDate = [datetimeoffset]::UtcNow.AddHours(-71).ToString('o')
+	$recent           = Get-AgentsSoftwareUpdates -Id codex
+	Assert ($recent.Status -ceq 'Available' -and $recent.IsRecent -and $recent.AgeText -ceq '2 days 23 hours' -and $recent.ReleaseToken -cmatch '^[0-9a-f]{64}$') 'A recent verified release cannot be selected with its age.'
+	Assert ($recent.Message -like '*recommend waiting*' -and $recent.Artifacts.Count -eq 2) 'Recent release omitted the guidance or verified assets.'
+	Assert-Throws { Install-AgentsSoftwareUpdate codex $script:v -ExpectedRelease $recent.ReleaseToken } 'A recent release started without explicit confirmation.'
+	Assert-Throws { Install-AgentsSoftwareUpdate codex $script:v -AllowRecent } 'Recent confirmation was not bound to a specific release.'
+	$script:hash = 'c' * 64
+	Assert-Throws { Install-AgentsSoftwareUpdate codex $script:v -AllowRecent -ExpectedRelease $recent.ReleaseToken } 'A replaced asset kept a stale confirmation.'
+	$script:hash      = 'a' * 64
+	$script:assetDate = [datetimeoffset]::UtcNow.AddHours(-3).ToString('o')
+	Assert-Throws { Install-AgentsSoftwareUpdate codex $script:v -AllowRecent -ExpectedRelease $recent.ReleaseToken } 'A changed publication timestamp kept a stale confirmation.'
+	$script:assetDate = [datetimeoffset]::UtcNow.AddDays(1).ToString('o')
+	Assert ((Get-AgentsSoftwareUpdates -Id codex).Status -ceq 'Unavailable') 'A future publication timestamp reported a valid age.'
+	$script:assetDate = 'unknown'
+	Assert ((Get-AgentsSoftwareUpdates -Id agy).Status -ceq 'Unavailable') 'Missing publisher date was accepted.'
+	$script:assetDate = $script:published
+	$script:pre       = $true
+	Assert ((Get-AgentsSoftwareUpdates -Id codex).Status -ceq 'Unavailable') 'Prerelease accepted.'
+	$script:pre  = $false
+	$script:hash = 'abc'
+	Assert ((Get-AgentsSoftwareUpdates -Id codex).Status -ceq 'Unavailable') 'Incomplete digest accepted.'
+	$script:hash           = 'b' * 64
+	$script:networkFailure = $true
+	$rows                  = @(Get-AgentsSoftwareUpdates)
+	Assert ($rows[1].Status -ceq 'Unavailable' -and $rows[2].Status -ceq 'Available') 'One failed provider prevented the rest from reporting.'
+	$script:verified = $false
+	Assert-Throws { Install-AgentsSoftwareUpdate codex $script:v } 'Unverified distro accepted.'
+	$script:verified = $true
+	Assert-Throws { Install-AgentsSoftwareUpdate codex '0.900.0' } 'Release changed since check was accepted.'
+	Assert ($script:installs -eq 0) 'Ineligible install reached the distro.'
+	$script:interrupted = $true
+	Assert-Throws { Install-AgentsSoftwareUpdate codex $script:v } 'Failed guest install reported success.'
+	Assert ((Get-AgentsSoftwareUpdates -Id codex).Status -ceq 'Available') 'Interrupted install wrote a success receipt.'
+	$offlinePending = & {
+		function Get-AgentsActiveUpdateTarget { throw 'Offline check tried to start the guest.' }
+		Get-AgentsSoftwareUpdates -Id codex -Offline
+	}
+	Assert ($offlinePending.Latest -ceq $script:v -and $offlinePending.Current -ceq 'Unverified' -and
+		$offlinePending.Status -ceq 'Check installation' -and -not $offlinePending.ReleaseToken) 'An offline check with an interrupted installation should look up the publisher without asserting the installed version.'
+	$script:activeTarget = ''
+	Assert ((Get-AgentsSoftwareUpdates -Id codex).Status -ceq 'Available') 'A missing executable prevented retrying the pending update.'
+	$script:interrupted    = $false
+	$script:receiptFailure = $true
+	Assert-Throws { Install-AgentsSoftwareUpdate codex $script:v } 'Host receipt write failure was hidden.'
+	Assert ((Get-AgentsSoftwareUpdates -Id codex).Status -ceq 'Current') 'Guest switch was lost after a Windows receipt write failure.'
+	$script:receiptFailure = $false
+	$savedVersion          = $script:v
+	$script:v              = '0.902.0'
+	$calls                 = $script:installs
+	Install-AgentsSoftwareUpdate codex $savedVersion
+	$recovered = Get-AgentsUpdateReceipt codex 'fixture'
+	Assert ($recovered.Version -ceq $savedVersion -and -not $recovered.PSObject.Properties['PendingVersion'] -and $script:installs -eq $calls) 'Recovering a previously activated version performed another install.'
+	$script:assetDate = [datetimeoffset]::UtcNow.AddMinutes(-1).ToString('o')
+
+	foreach ( $id in @('codex', 'agy') ) {
+		$young  = Get-AgentsSoftwareUpdates -Id $id
+		$before = $script:installs
+		Assert ($young.Status -ceq 'Available' -and $young.AgeText -ceq '1 minute') 'Missing age for a newly published release.'
+		Install-AgentsSoftwareUpdate $id $young.Latest -AllowRecent -ExpectedRelease $young.ReleaseToken
+		$again = Get-AgentsSoftwareUpdates -Id $id
+		Assert ($script:installs -eq $before + 1 -and $again.Status -ceq 'Current' -and $again.AgeText -ceq '1 minute' -and -not $again.ReleaseToken) 'A confirmed recent release did not finish and refresh to Current.'
+	}
+	$script:networkFailure = $false
+
+	foreach ( $id in @('grok', 'antigravity', 'grok-build') ) {
+		$offer = Get-AgentsSoftwareUpdates -Id $id
+
+		if ( $offer.IsPublisherTrustRequired ) {
+			$before = $script:trustDownloads
+			Assert-Throws { Install-AgentsSoftwareUpdate $id $offer.Latest -AllowRecent -ExpectedRelease $offer.ReleaseToken } 'Missing per-release publisher trust approval was accepted.'
+			$script:ETag = '"new-representation"'
+			Assert-Throws { Install-AgentsSoftwareUpdate $id $offer.Latest -AllowRecent -ExpectedRelease $offer.ReleaseToken -AllowPublisherTrust } 'Changed publisher ETag accepted.'
+			Assert ($script:trustDownloads -eq $before) 'Unapproved publisher bytes were downloaded.'
+			$script:ETag = '"fixture"'
+			$offer       = Get-AgentsSoftwareUpdates -Id $id
+		}
+		Install-AgentsSoftwareUpdate $id $offer.Latest -AllowRecent -AllowPublisherTrust:([bool]$offer.IsPublisherTrustRequired) -ExpectedRelease $offer.ReleaseToken
+		Assert ((Get-AgentsSoftwareUpdates -Id $id).Status -ceq 'Current') 'Linux application activation was not recorded.'
+	}
+	$script:v = $savedVersion
+	[IO.File]::WriteAllText((Get-AgentsOwnerPath), '{"Id":"other"}')
+	Assert ((Get-AgentsSoftwareUpdates -Id codex).Status -ceq 'Available') 'Unrelated distro inherited the receipt.'
+	Write-Output 'PASS  Five software feeds, publication age, digest, failure isolation, ownership, recheck and retry.'
+} finally {
+	foreach ( $entry in $temp.GetFiles() ) {
+		$entry.Delete()
+	}
+	$temp.Delete()
+}

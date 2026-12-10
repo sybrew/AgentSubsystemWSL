@@ -1,0 +1,185 @@
+"""Exercise the shipped setup library with no system package changes or network."""
+
+import hashlib
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+INSTALLER = (ROOT / 'guest/install-software.sh').read_text(encoding='utf-8')
+FIXTURES = r"""
+dpkg() {
+	case "$1" in
+		--print-architecture) echo amd64 ;;
+		--audit)
+			if [ ! -f repaired ]; then
+				case "$scenario" in
+					audit) echo 'Unconfigured package' ;;
+					audit-error) return 1 ;;
+				esac
+			fi ;;
+		*) return 1 ;;
+	esac
+}
+
+dpkg-query() {
+
+	local name=${!#}
+	echo "query $name" >> events
+
+	if [ ! -f repaired ] || [ "$scenario" = failed-repair ]; then
+		case "$scenario:$name" in
+			missing:gcc) return 1 ;;
+			wrong:example|failed-repair:example|timeout:example) echo 'install ok installed 1.0'; return ;;
+			partial:example) echo 'install ok unpacked 2:1.0-1'; return ;;
+			removed:example) echo 'deinstall ok config-files 2:1.0-1'; return ;;
+			broken:example) echo 'install reinstreq installed 2:1.0-1'; return ;;
+		esac
+	fi
+	echo 'hold ok installed 2:1.0-1'
+}
+
+apt-get() {
+
+	local target=base
+	[[ "${!#}" != *.deb ]] || target=deb
+	echo "apt $target $*" >> events
+
+	if [[ " $* " == *' --simulate '* ]]; then
+		case "$scenario:$target" in
+			solver:base|transitive:deb|both:*) return 100 ;;
+		esac
+	elif [[ " $* " == *' update '* ]]; then
+		cat "$temp/ubuntu.sources" > sources
+		[ "$scenario" != timeout ] || return 100
+	elif [[ " $* " == *' install '* ]]; then
+		[ "$scenario" != local-failure ] || return 100
+		touch repaired
+	else
+		return 1
+	fi
+}
+
+curl() {
+
+	echo download >> events
+	printf '%s' "$download" > "$temp/download"
+}
+"""
+
+
+@unittest.skipUnless(sys.platform == 'linux', 'Requires Linux and Bash')
+class InstallerTests(unittest.TestCase):
+    def run_setup(self, scenario='warm', algorithms=(), cached=b'valid', download='valid', success=True):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        cache = root / 'cache'
+        cache.mkdir()
+        (root / 'os-release').write_text('ID=ubuntu\nVERSION_ID=24.04\n')
+        (root / 'tool').touch(mode=0o755)
+        script = INSTALLER.replace('/etc/os-release', './os-release')
+        script = script.replace('/opt/agentswsl-tools', '$PWD/tools')
+        script = script.replace('/var/cache/agentswsl-artifacts', '$PWD/cache')
+        script = script.replace('/usr/bin/grok-build', '$PWD/tool')
+        script += FIXTURES + "\ninstall_ubuntu 20260101T000000Z 'example=2:1.0-1'\n"
+
+        for algorithm in algorithms:
+            digest = hashlib.new(algorithm, b'valid').hexdigest()
+
+            if cached is not None:
+                (cache / f'{digest}.deb').write_bytes(cached)
+            script += f"install_artifact grok-build https://example.invalid/tool.deb {digest}\n"
+
+        # Only expose ordinary file utilities. Missing doubles must fail closed.
+        tools = root / 'bin'
+        tools.mkdir()
+
+        for name in ('cat', 'install', 'mkdir', 'mktemp', 'rm', 'sha256sum', 'sha512sum', 'touch'):
+            (tools / name).symlink_to(Path('/usr/bin') / name)
+        result = subprocess.run(
+            ['/bin/bash', '--noprofile', '--norc', '-s'], input=script, text=True,
+            env={'PATH': str(tools), 'scenario': scenario, 'download': download},
+            cwd=root, capture_output=True, timeout=15,
+        )
+        self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        self.assertFalse(list((root / 'tools').glob('.install.*')))
+        self.events = (root / 'events').read_text().splitlines()
+        self.apt = [line for line in self.events if line.startswith('apt ')]
+        self.updates = [line for line in self.apt if ' update ' in line]
+        self.installs = [line for line in self.apt if ' install ' in line and '--simulate' not in line]
+
+        return root
+
+    def test_verified_repair_uses_no_network(self):
+        self.run_setup(algorithms=('sha256', 'sha512'))
+        self.assertNotIn('download', self.events)
+        self.assertEqual(self.updates, [])
+        self.assertEqual([line.split()[1] for line in self.installs], ['deb', 'deb'])
+        self.assertIn('gcc libc6-dev coreutils systemd util-linux xz-utils example=2:1.0-1', self.apt[0])
+
+        for call in self.apt:
+            for option in ('--no-download', '--no-remove', '/empty.list', '/empty ',
+                           'Dir::Cache::pkgcache= ', 'Dir::Cache::srcpkgcache= '):
+                self.assertIn(option, call)
+
+    def test_unhealthy_or_mismatched_packages_require_repair(self):
+        for scenario in ('missing', 'wrong', 'partial', 'removed', 'broken', 'audit', 'audit-error', 'solver'):
+            with self.subTest(scenario=scenario):
+                self.run_setup(scenario)
+                self.assertEqual(len(self.updates), 1)
+                self.assertEqual(len(self.installs), 1)
+                self.assertIn('example=2:1.0-1', self.installs[0])
+                self.assertEqual(self.events[-1], 'query example')
+
+    def test_deb_dependency_refreshes_only_once_even_after_base_hit(self):
+        for scenario in ('transitive', 'both'):
+            with self.subTest(scenario=scenario):
+                root = self.run_setup(scenario, ('sha256', 'sha512'))
+                self.assertEqual(len(self.updates), 1)
+                self.assertIn('update --error-on=any', self.updates[0])
+                self.assertIn('https://snapshot.ubuntu.com/ubuntu/20260101T000000Z/', (root / 'sources').read_text())
+                self.assertIn('Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg', (root / 'sources').read_text())
+                self.assertEqual(len(self.installs), 2 if scenario == 'transitive' else 3)
+                self.assertTrue(all('--no-remove' in call for call in self.installs))
+
+                for call in self.updates + self.installs:
+                    self.assertIn('/ubuntu.sources', call)
+                    self.assertIn('Acquire::AllowInsecureRepositories=false', call)
+                    self.assertIn('APT::Get::AllowUnauthenticated=false', call)
+
+    def test_required_refresh_failure_stops_install(self):
+        self.run_setup('timeout', ('sha256',), success=False)
+        self.assertEqual(len(self.updates), 1)
+        self.assertEqual(self.installs, [])
+
+    def test_failed_pin_repair_stops_before_artifacts(self):
+        self.run_setup('failed-repair', ('sha256',), success=False)
+        self.assertEqual(len(self.installs), 1)
+        self.assertEqual(self.events[-1], 'query example')
+
+    def test_failed_local_install_does_not_retry_after_mutation(self):
+        self.run_setup('local-failure', ('sha256',), success=False)
+        self.assertEqual(len(self.installs), 1)
+        self.assertEqual(self.updates, [])
+
+    def test_corrupt_or_missing_cache_downloads_only_the_artifact(self):
+        for cached in (None, b'wrong'):
+            with self.subTest(cached=cached):
+                root = self.run_setup(algorithms=('sha256',), cached=cached)
+                self.assertEqual(self.events.count('download'), 1)
+                self.assertEqual(self.updates, [])
+                self.assertEqual(next((root / 'cache').glob('*.deb')).read_bytes(), b'valid')
+
+    def test_invalid_replacement_never_installed(self):
+        root = self.run_setup(algorithms=('sha512',), cached=b'wrong', download='invalid', success=False)
+        self.assertEqual(self.events.count('download'), 1)
+        self.assertEqual(self.installs, [])
+        self.assertEqual(next((root / 'cache').glob('*.deb')).read_bytes(), b'wrong')
+
+
+if __name__ == '__main__':
+    unittest.main()

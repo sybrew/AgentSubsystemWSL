@@ -1,0 +1,158 @@
+# SPDX-FileCopyrightText: 2026 Sybre Waaijer, CyberWire B.V.
+# SPDX-License-Identifier: MIT
+
+# OpenSSH ProxyCommand. stdout and stdin are the SSH protocol, including binary packets.
+function Test-AgentsSshGuestOwner {
+	param([string] $WslExe, [guid] $RegistrationId, [string] $Token)
+
+	if ( $Token -cnotmatch '^[a-f0-9]{32}$' ) {
+		return $false
+	}
+
+	# Read a digest of a root-protected file, without disclosing the expected token.
+	$probe = @'
+set -eu
+state=/var/lib/agentswsl
+test ! -L "$state" && test -d "$state" && test "$(stat -c '%u:%a' "$state")" = 0:700 || exit 1
+test ! -L "$state/owner" && test -f "$state/owner" && test "$(stat -c '%u:%a' "$state/owner")" = 0:600 || exit 1
+printf '%s' "$(cat "$state/owner")" | sha256sum
+'@
+	$result = Invoke-AgentsSshTool $WslExe ('--distribution-id ' + $RegistrationId.ToString('B') + ' -u root --cd / --exec /bin/bash -s') ($probe + "`n") 60
+	$sha    = [Security.Cryptography.SHA256]::Create()
+
+	try {
+		$expected = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($Token))).Replace('-', '').ToLowerInvariant()
+	} finally {
+		$sha.Dispose()
+	}
+
+	return ($result -ceq ($expected + '  -'))
+}
+
+function Invoke-AgentsSshByteStream {
+	param([Diagnostics.ProcessStartInfo] $StartInfo)
+
+	$StartInfo.UseShellExecute = $false
+	# Inherit OpenSSH's existing protocol pipes directly; passing through a
+	# PowerShell text pipeline or managed buffered stream can stall a handshake.
+	$StartInfo.CreateNoWindow        = $false
+	$StartInfo.RedirectStandardInput = $StartInfo.RedirectStandardOutput = $false
+	$process                         = New-Object Diagnostics.Process
+	$process.StartInfo               = $StartInfo
+	$started                         = $false
+
+	try {
+		$started = $process.Start()
+		$process.WaitForExit()
+
+		return $process.ExitCode
+	} finally {
+		if ( $started -and -not $process.HasExited ) {
+			$process.Kill()
+		}
+		$process.Dispose()
+	}
+}
+
+function Get-AgentsSshLaunchConfig {
+	param($Owner, [int] $TimeoutSeconds = 14400)
+
+	$path = Get-AgentsConfigPath
+	$directory = [IO.Path]::GetDirectoryName($path)
+	$last = Join-Path $directory 'last-verified.psd1'
+	$queue = Join-Path $directory 'queued-folder-policy.sha256'
+	$timer = [Diagnostics.Stopwatch]::StartNew()
+	$idle = [Diagnostics.Stopwatch]::new()
+
+	do {
+		$request = Import-PowerShellDataFile -LiteralPath $path
+		$currentOwner = Get-AgentsOwner $request
+		if ( $currentOwner.Id -ne $Owner.Id -or $currentOwner.Token -cne $Owner.Token ) {
+			throw 'Distro ownership changed during the SSH connection.'
+		}
+		$worker = Test-AgentsWorkerActive
+		$state = Get-AgentsMountState
+		$effective = Get-AgentsVerifiedLaunchConfig $request
+		if ( $effective ) { return $effective }
+		if ( $state.Status -in 'Failed', 'Unknown' -or -not [IO.File]::Exists($last) ) { return }
+
+		# A restart drops the old SSH stream while the worker is still checking
+		# this boot. Wait for a new receipt, including after a revocation.
+		if ( $worker -and $state.Status -eq 'Pending' ) {
+			$idle.Reset()
+		} else {
+			# Allow the main window a few timer ticks to start the next approved
+			# update. Unverified manual changes and abandoned requests stay closed.
+			if ( -not $worker -and -not (Test-AgentsQueuedPolicy $queue (Get-AgentsPolicyHash $request)) ) { return }
+			$idle.Start()
+			if ( $idle.Elapsed.TotalSeconds -ge 5 ) { return }
+		}
+		if ( $timer.Elapsed.TotalSeconds -ge $TimeoutSeconds ) {
+			throw 'Timed out waiting for AgentSubSystem to verify folder access.'
+		}
+		Start-Sleep -Milliseconds 750
+	} while ( $true )
+}
+
+function Start-AgentsSshProxy {
+	param([ValidateSet('antigravity', 'grok-build', 'codex', 'vscode', 'claude')][string] $App = 'antigravity')
+
+	$script:DistroName = 'agents'
+	. (Join-Path $PSScriptRoot 'app\AgentsWSL.Portable.ps1')
+	. (Join-Path $PSScriptRoot 'app\AgentsWSL.Apply.ps1')
+	. (Join-Path $PSScriptRoot 'app\AgentsWSL.SshKeys.ps1')
+	$priority = New-AgentsExplorerPriority
+	try {
+		$owner = Get-AgentsOwner (Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath))
+		$config = Get-AgentsSshLaunchConfig $owner
+		if ( -not $config ) {
+			throw 'Open Folder access in AgentSubSystem and review the verification status before connecting.'
+		}
+		$registrationId = [guid]::Parse([string] $owner.Id)
+		$wsl            = Join-Path ([Environment]::SystemDirectory) 'wsl.exe'
+
+		if ( -not (Test-AgentsSshGuestOwner $wsl $registrationId $owner.Token) ) {
+			throw 'The guest ownership record could not be verified.'
+		}
+		if ( -not (Get-AgentsSshLaunchConfig $owner) ) {
+			throw 'The current folder settings could not be verified during the SSH connection.'
+		}
+	} finally {
+		# The priority reservation covers connection setup, never the SSH session.
+		$priority.Dispose()
+	}
+	$start = New-AgentsProcessStartInfo
+	# WSL resolves the Windows registry GUID. A newly registered distro with the same name cannot serve this stream.
+	$start.Arguments = '--distribution-id ' + $registrationId.ToString('B') + ' -u root --cd / --exec /usr/local/sbin/agentswsl-native-ssh serve'
+
+	if ( $App -ne 'antigravity' ) {
+		$start.Arguments += ' ' + $App.ToLowerInvariant()
+	}
+
+	return (Invoke-AgentsSshByteStream $start)
+}
+
+if ( $MyInvocation.InvocationName -ne '.' ) {
+	$ErrorActionPreference = 'Stop'
+	$ProgressPreference    = 'SilentlyContinue'
+
+	try {
+		# Older Antigravity SSH profiles omit the client name.
+		$client = if ( -not $args.Count ) {
+			'antigravity'
+		} elseif ( $args.Count -eq 1 -and $args[0] -cin @('antigravity', 'grok-build', 'codex', 'vscode', 'claude') ) {
+			$args[0]
+		} else {
+			throw 'Unknown SSH launcher.'
+		}
+		# Windows OpenSSH starts its ProxyCommand with a reduced environment. Use the
+		# inbox Windows PowerShell modules, independent of inherited profile paths.
+		$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
+		Import-Module ([IO.Path]::Combine($env:PSModulePath, 'Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1')) -ErrorAction Stop
+		Import-Module ([IO.Path]::Combine($env:PSModulePath, 'Microsoft.PowerShell.Management\Microsoft.PowerShell.Management.psd1')) -ErrorAction Stop
+		exit (Start-AgentsSshProxy $client)
+	} catch {
+		[Console]::Error.WriteLine($_.Exception.Message)
+		exit 1
+	}
+}

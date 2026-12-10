@@ -1,0 +1,46 @@
+# Per-machine settings, credentials and diagnostics
+.local/
+.env
+.env.*
+.git-credentials
+auth.json
+credentials.json
+AgentsWSL-settings.json
+.ssh/
+/ssh-*/
+known_hosts*
+authorized_keys
+.identity-*
+*.pem
+*.key
+*.p12
+*.pfx
+id_ed25519*
+id_rsa*
+id_ecdsa*
+/sandbox.psd1
+distro-owner.json
+mount-state.json
+mount-transaction.json
+last-verified.psd1
+queued-folder-policy.sha256
+software-update-*.json
+*.log
+*.jsonl
+Backups/
+*.vhdx
+
+# Local notes and sync conflict copies
+TODO.md
+* (*conflict*).*
+*conflicted copy*
+
+# Build products
+/dist/
+/AgentsWSL.exe
+/AgentsWSL-OpenSSH.exe
+/ExplorerMenu.msix
+*.zip
+*.pdb
+__pycache__/
+*.pyc

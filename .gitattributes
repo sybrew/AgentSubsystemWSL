@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.png binary
+*.ico binary
+*.exe binary
+*.msi binary
+*.zip binary
+# Preserve line endings inside verbatim PowerShell strings on every checkout.
+/AgentsWSL.ps1 -text
+/app/AgentsWSL.Apply.ps1 -text

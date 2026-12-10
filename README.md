@@ -1,0 +1,60 @@
+# <img src="assets/AgentsWSL.png" width="40" height="40" alt="" align="left"> AgentSubSystem
+
+Run coding agents in a dedicated Ubuntu workspace on Windows 11 x64. Choose which Windows folders they can read or edit. Work in a Linux terminal or connect a Windows editor to the same files over SSH.
+
+## Install on Windows
+
+You’ll need Windows 11 x64 with virtualization enabled, an internet connection and several GB of disk space. Setup uses Windows Subsystem for Linux (WSL 2) to create the `agents` workspace.
+
+1. Open [GitHub Releases](https://github.com/sybrew/AgentSubsystemWSL/releases) and choose a Windows x64 download.
+2. Set up your workspace using the download you chose.
+   - **Setup EXE or MSI** — Run the installer, then open **Set up AgentSubSystem** from Start. Use the EXE for a typical installation or the MSI for scripted deployment.
+   - **Portable ZIP** — Extract the entire ZIP into a permanent local folder and run `Setup.cmd` there.
+   - **Source checkout** — Run `.\Setup.cmd` to build and install in `%LOCALAPPDATA%\Programs\AgentsWSL`. See the [build requirements and upgrade instructions](docs/Guide.md#setup-and-repair).
+3. When setup finishes, open **AgentSubSystem** from Start. On **Home**, choose **Shell** and run `whoami`. You should see `agent`.
+
+If setup reports that WSL components are missing, open PowerShell in the installation folder and run `.\Setup.cmd -InstallPrerequisites`. Sign back in after any required Windows restart so setup can resume. [Installation and repair guide](docs/Guide.md#setup-and-repair)
+
+**Prefer a guided installation?** Give your coding agent this prompt.
+
+> Use the README and releases at https://github.com/sybrew/AgentSubsystemWSL to help me install AgentSubSystem on this Windows PC. Check the prerequisites, ask which folders I want to share, and verify that the shell opens as `agent` with the access I chose.
+
+## Open an editor or terminal
+
+**Home** groups Windows clients that connect over SSH, Linux editors, and command-line tools. You can use Grok Build, VS Code, Codex desktop, Antigravity or Claude desktop with a separate local SSH key for each. The editor window runs on Windows. The remote workspace and terminal run in Linux. The Home power menu starts, shuts down or restarts just `agents`. [Connect a Windows editor](docs/Guide.md#connect-a-windows-editor)
+
+![Home shows separate groups for Windows editors over SSH and Linux command-line tools](.github/assets/home.png)
+
+## Share a project
+
+On **Folder access**, select **+ Add folder** and choose one or more projects. New folders are read-only. Choose **Read-write** under **Requested access** to let tools save changes. **Verified access** shows the permission that took effect. All agents in the distro share those permissions.
+
+![Folder access shows a read-only reference folder and a read-write website, each with a Linux path](.github/assets/folder-access.png)
+
+If a drive comes online late, its folders keep their WSL paths and reconnect automatically. You can already work in the other verified folders.
+
+To open a project from File Explorer, enable an installed app in **Home → Folder menu**. Right-click a folder and choose **Open with ASS -** followed by the app name. If the folder is new, choose its access and select **Share and open**.
+
+## Hand a file to an agent
+
+Drop files or paste a screenshot on **Inbox**. Select **Copy today’s path** and give that Linux path to the agent. Windows can add or remove items. Agents can read them.
+
+![Inbox shows the drop area, paste button and controls to copy the date-specific Linux path](.github/assets/inbox.png)
+
+## Monitor and update
+
+Open **WSL resources** to monitor CPU usage, memory pressure, and disk and network activity. The charts show the last 60 seconds while the tab is open.
+
+![Two graphs show a burst of CPU and disk activity above the virtual CPU and memory limit controls](.github/assets/wsl-resources.png)
+
+- **WSL resources** lets you enable Linux GUI apps for this workspace, which runs headless by default. CPU and memory limits apply to all WSL 2 distributions. Applying those limits shuts down all distros for your Windows account.
+- **Software** lists installed packages, their versions and sources. Choose **Check for updates**, select the supported packages to update, then choose **Install selected updates**.
+- **Home → Restrictions** lets you block selected Git commands for the Linux agent. [What this covers](docs/Guide.md#manage-restrictions)
+
+## License and support
+
+AgentSubSystem is free to use. Sybre Waaijer develops it under the [MIT License](LICENSE). The bundled GitHub icons have their own [Octicons notice](assets/Octicons-LICENSE.txt).
+
+Donations are optional. [Sponsor development](https://github.com/sponsors/sybrew)
+
+[User guide](docs/Guide.md) · [Report a problem](https://github.com/sybrew/AgentSubsystemWSL/issues) · [Project homepage](https://agentsubsystem.com/)

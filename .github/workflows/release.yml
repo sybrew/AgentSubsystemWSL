@@ -1,0 +1,159 @@
+# SPDX-FileCopyrightText: 2026 Sybre Waaijer, CyberWire B.V.
+# SPDX-License-Identifier: MIT
+
+name: Windows release
+
+# Rehearse on a branch, then push the version tag. A maintainer publishes the verified draft.
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  guest:
+    if: github.event_name == 'workflow_dispatch' || github.event.created
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test guest scripts
+        run: |
+          for script in guest/*.sh; do bash -n "$script"; done
+          cc -Wall -Wextra -Werror -fsyntax-only guest/git-gate.c
+
+          for suite in tests/AgentsWSL.*.Tests.py; do python3 -B "$suite"; done
+          # Only the temporary mountpoint ownership fixture needs root in this suite.
+          sudo python3 -IB tests/AgentsWSL.FolderMounts.Tests.py \
+            FolderMountTests.test_setup_reserves_only_empty_protected_linux_directories
+          sudo python3 -IB tests/AgentsWSL.Profile.Tests.py
+
+  windows:
+    if: github.event_name == 'workflow_dispatch' || github.event.created
+    runs-on: windows-2025
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      artifact: ${{ steps.packages.outputs.artifact-id }}
+      signed_menu: ${{ steps.sign.outputs.signed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: source
+        with:
+          persist-credentials: false
+      - name: Check launcher version, packaging and draft handling
+        shell: pwsh
+        run: |
+          $tag = python -B build/draft.py --check-version
+
+          if ($LASTEXITCODE) { throw "Release version check failed. $tag" }
+          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          python -B tests/Test-Release.py
+
+          if ($LASTEXITCODE) { throw 'Packaging tests failed.' }
+          python -B tests/Test-ReleaseDraft.py
+
+          if ($LASTEXITCODE) { throw 'Draft tests failed.' }
+          python -B tests/Test-ReleaseWorkflow.py
+      - name: Sign the Explorer extension when a publisher certificate is configured
+        id: sign
+        shell: powershell
+        env:
+          SIGNING_PFX: ${{ secrets.EXPLORER_SIGNING_PFX }}
+          SIGNING_PASSWORD: ${{ secrets.EXPLORER_SIGNING_PASSWORD }}
+          TIMESTAMP_URL: ${{ vars.EXPLORER_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          if (-not $env:SIGNING_PFX) {
+            'signed=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString() + '.pfx')
+          $menu = Join-Path $env:RUNNER_TEMP 'ExplorerMenu.msix'
+          $cert = $null
+
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_PFX))
+            $password = ConvertTo-SecureString $env:SIGNING_PASSWORD -AsPlainText -Force
+            $cert = Import-PfxCertificate -FilePath $pfx -Password $password -CertStoreLocation Cert:\CurrentUser\My |
+              Where-Object HasPrivateKey | Select-Object -First 1
+            Remove-Item Env:SIGNING_PFX,Env:SIGNING_PASSWORD
+
+            if (-not $cert) { throw 'The Explorer signing certificate needs a private key.' }
+            .\build\New-ExplorerPackage.ps1 -Version ($env:RELEASE_TAG.Substring(1)) -OutputPath $menu -CertificateThumbprint $cert.Thumbprint -TimestampUrl $env:TIMESTAMP_URL
+            'signed=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } finally {
+            if ($cert) { Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $cert.Thumbprint) -DeleteKey }
+            [IO.File]::Delete($pfx)
+          }
+      - name: Build and verify Windows downloads
+        env:
+          SIGNED_MENU: ${{ steps.sign.outputs.signed }}
+        run: |
+          $options = @()
+
+          if ($env:SIGNED_MENU -eq 'true') {
+            $options = @('--explorer-package', (Join-Path $env:RUNNER_TEMP 'ExplorerMenu.msix'))
+          }
+          python -B build/release.py "$env:RELEASE_TAG" dist @options
+
+          if ($LASTEXITCODE) { throw 'Release build failed.' }
+          # Only the first set of files goes into the release artifact.
+          $rebuild = Join-Path $env:RUNNER_TEMP 'Same version rebuild'
+          python -B build/release.py "$env:RELEASE_TAG" $rebuild @options
+      - name: Test packaged Windows application
+        shell: powershell
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP 'Release verification'
+          Expand-Archive -LiteralPath (Get-Item 'dist/*-portable.zip').FullName -DestinationPath $fixture
+          $rebuild = Join-Path $env:RUNNER_TEMP 'Same version rebuild'
+          $lifecycle = @{
+            MsiPath            = (Get-Item 'dist/*.msi').FullName
+            SameVersionMsiPath = (Get-ChildItem -LiteralPath $rebuild -Filter '*.msi' -File).FullName
+            SetupPath          = (Get-Item 'dist/*-setup.exe').FullName
+            PayloadDirectory   = $fixture
+            Version            = $env:RELEASE_TAG.Substring(1)
+            Lifecycle          = $true
+          }
+          & .\tests\AgentsWSL.ReleaseMsi.Tests.ps1 @lifecycle
+          Copy-Item -LiteralPath tests -Destination $fixture -Recurse
+          & (Join-Path $fixture 'tests/AgentsWSL.Tests.ps1')
+      - name: Save tested release files
+        id: packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-release-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+
+  draft:
+    needs: [guest, windows]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.windows.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.windows.outputs.artifact }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/tested-packages
+      - name: Prepare and verify the four draft downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED_COMMIT: ${{ needs.windows.outputs.commit }}
+          SIGNED_MENU: ${{ needs.windows.outputs.signed_menu }}
+          ARTIFACT_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts/${{ needs.windows.outputs.artifact }}
+        run: python3 -B build/draft.py "$RUNNER_TEMP/tested-packages"
