@@ -82,9 +82,9 @@ Use the [clean-machine checklist](Clean-machine-tests.md) for first install, a r
 1. Set the version in `windows/Launcher.cs`. For example, use `1.2.3` for `AssemblyInformationalVersion` and `1.2.3.0` for `AssemblyVersion`.
 2. In **Actions → Windows release → Run workflow**, select the release branch. The manual run tests Linux and Windows, builds the Windows downloads twice and saves the first set as a workflow artifact. Check that both jobs passed.
 3. Push one matching tag, such as `v1.2.3`, on that commit. The tag starts a fresh build. Wait for the **draft** job to finish before publishing. Creating a tag through **Publish release** can lock an empty release before the build finishes.
-4. Open the draft. Review the notes, preview status and four assets. Expect the setup EXE, standalone MSI, portable ZIP and `SHA256SUMS.txt`. Select **Publish release** when ready. [Immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases) lock the tag and assets at publication.
+4. Open the draft. Check the notes, setup EXE, standalone MSI, portable ZIP and `SHA256SUMS.txt`. For a stable release, leave **Set as a pre-release** unchecked. Select **Publish release** when ready. [Immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases) lock the tag and assets at publication.
 
-The workflow adds a download guide and changelog to new drafts. It preserves the title and notes of a draft you prepared for the same tag. Saving a draft alone does not trigger a build. If you manually attach an unsigned build, select **Set as a pre-release** on the draft.
+New drafts default to a stable release and include a download guide and changelog. For an existing draft with the same tag, the workflow preserves your title, notes and pre-release choice. Saving a draft alone does not trigger a build.
 
 ### Recover an interrupted upload
 
@@ -126,6 +126,6 @@ $checks = @{
 .\tests\AgentsWSL.ReleaseMsi.Tests.ps1 @checks
 ```
 
-To sign the optional Explorer extension, configure the GitHub Actions secrets `EXPLORER_SIGNING_PFX` (base64-encoded publisher PFX) and `EXPLORER_SIGNING_PASSWORD`. Set the repository variable `EXPLORER_TIMESTAMP_URL` to the certificate provider's RFC 3161 timestamp service. The workflow verifies the extension signature before packaging. The outer EXE and MSI have separate checksums. Without signing credentials the workflow marks the release as a development preview.
+To sign the optional Explorer extension, configure the GitHub Actions secrets `EXPLORER_SIGNING_PFX` (base64-encoded publisher PFX) and `EXPLORER_SIGNING_PASSWORD`. Set the repository variable `EXPLORER_TIMESTAMP_URL` to the certificate provider's RFC 3161 timestamp service. The workflow verifies the extension signature before packaging. The outer EXE and MSI have separate checksums. If the extension is unsigned, generated notes explain that enabling it requires administrator consent. Include this detail when writing your own notes.
 
 To export the project sources, including the release workflow and tests, run `py -3 build\package.py --source ..\AgentSubSystem-source.zip`. Both archives use the explicit file list in `build/package-files.txt`.

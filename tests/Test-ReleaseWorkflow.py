@@ -112,16 +112,13 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(request.get_header('Content-type'), 'application/json')
             data = json.loads(request.data)
             self.assertIs(data['draft'], True)
+            self.assertIs(data['prerelease'], False)
             self.assertEqual(data['tag_name'], 'v1.2.3')
             self.assertIn('1.2.3', data['name'])
             self.assertIn('Changes from the previous release', data['body'])
             self.assertIn('EXE or MSI, open **Set up AgentSubSystem** from Start', data['body'])
             self.assertIn(r'`.\Setup.cmd -Repair`', data['body'])
             self.draft = dict(data, id=42, assets=[], html_url='https://github.com/example/fixture/releases/42')
-            result = self.draft
-        elif method == 'PATCH' and route == 'releases/42':
-            self.assertEqual(json.loads(request.data), {'prerelease': True})
-            self.draft['prerelease'] = True
             result = self.draft
         else:
             self.fail(f'Unexpected request: {method} {route}')
@@ -164,6 +161,15 @@ class WorkflowTests(unittest.TestCase):
             self.invoke(str(self.directory))
         self.assertIsNone(self.draft)
 
+    def test_unsigned_push_creates_regular_draft_with_extension_disclosure(self):
+        self.env['SIGNED_MENU'] = 'false'
+        self.invoke(str(self.directory))
+        self.assertTrue(self.draft['draft'])
+        self.assertFalse(self.draft['prerelease'])
+        self.assertIn('unsigned', self.draft['body'])
+        self.assertNotIn('preview', self.draft['body'].lower())
+        self.assertEqual(self.downloads, ['SHA256SUMS.txt'])
+
     def test_unsigned_push_uses_maintainer_draft_on_second_page(self):
         self.tag_commit = 'c' * 64
         self.env['TESTED_COMMIT'] = self.tag_commit
@@ -174,9 +180,11 @@ class WorkflowTests(unittest.TestCase):
         }
         self.invoke(str(self.directory))
         self.assertTrue(self.draft['draft'])
-        self.assertTrue(self.draft['prerelease'])
+        self.assertFalse(self.draft['prerelease'])
         self.assertEqual(self.draft['body'], 'My release')
         self.assertEqual(self.uploads, self.files)
+        self.invoke(str(self.directory))
+        self.assertEqual(self.downloads, ['SHA256SUMS.txt', 'SHA256SUMS.txt'])
 
     def test_manual_build_only_resolves_the_source_version(self):
         self.env = {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_REF': 'refs/heads/main'}
@@ -196,7 +204,9 @@ class WorkflowTests(unittest.TestCase):
         self.http.assert_not_called()
 
     def test_lookup_failure_cannot_create_another_draft(self):
-        self.http.side_effect = HTTPError('https://api.github.com/', 403, 'Forbidden', {}, None)
+        error = HTTPError('https://api.github.com/', 403, 'Forbidden', {}, None)
+        self.addCleanup(error.close)
+        self.http.side_effect = error
 
         with self.assertRaises(HTTPError):
             self.invoke(str(self.directory))

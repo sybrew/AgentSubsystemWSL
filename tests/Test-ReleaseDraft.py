@@ -71,17 +71,10 @@ class FixtureGitHub:
             'digest': f'sha256:{hashlib.sha256(data).hexdigest()}',
         })
 
-    def create(self, tag, title, notes, prerelease):
+    def create(self, tag, title, notes):
         self.writes.append('create')
         release = self.seed({}, tag=tag)
-        release.update(name=title, body=notes, prerelease=prerelease)
-        return deepcopy(release)
-
-    def mark_preview(self, release_id):
-        self.writes.append('preview')
-        release = next(item for item in self.records if item['id'] == release_id)
-        assert release['draft']
-        release['prerelease'] = True
+        release.update(name=title, body=notes)
         return deepcopy(release)
 
     def upload(self, release_id, path):
@@ -125,7 +118,7 @@ class DraftTests(unittest.TestCase):
                 self.prepare(signed=signed)
                 release, = self.client.records
                 self.assertTrue(release['draft'])
-                self.assertEqual(release['prerelease'], not signed)
+                self.assertFalse(release['prerelease'])
                 self.assertCountEqual(self.client.writes, ['create', *self.build])
                 self.assertEqual(self.client.writes[-1], MANIFEST)
                 self.assertIn('Generated changelog', release['body'])
@@ -164,13 +157,17 @@ class DraftTests(unittest.TestCase):
         self.prepare()
         self.assertCountEqual(self.client.writes, ['create', *self.build])
 
-    def test_existing_draft_marks_unsigned_build_as_preview(self):
-        release = self.client.seed({})
-        self.prepare(signed=False)
-        self.assertTrue(release['draft'])
-        self.assertTrue(release['prerelease'])
-        self.assertEqual(release['body'], 'Maintainer notes')
-        self.assertCountEqual(self.client.writes, ['preview', *self.build])
+    def test_existing_draft_preserves_maintainer_release_status(self):
+        for prerelease in (False, True):
+            with self.subTest(prerelease=prerelease):
+                self.client = FixtureGitHub()
+                release = self.client.seed({})
+                release['prerelease'] = prerelease
+                self.prepare(signed=False)
+                self.assertTrue(release['draft'])
+                self.assertEqual(release['prerelease'], prerelease)
+                self.assertEqual(release['body'], 'Maintainer notes')
+                self.assertCountEqual(self.client.writes, self.build)
 
     def test_partial_draft_from_another_build_is_preserved(self):
         self.client.seed({MSI: packages('previous')[MSI]})
@@ -184,14 +181,13 @@ class DraftTests(unittest.TestCase):
                 self.prepare()
                 self.assertEqual(self.client.writes, [])
 
-    def test_complete_unsigned_draft_needs_preview_only_for_the_identical_build(self):
+    def test_complete_unsigned_draft_can_be_verified_after_clearing_prerelease(self):
         release = self.client.seed(self.build)
-
-        with self.assertRaisesRegex(RuntimeError, 'pre-release'):
-            self.prepare(signed=False)
         release['prerelease'] = True
         self.prepare(signed=False)
         release['prerelease'] = False
+        self.prepare(signed=False)
+        self.assertFalse(release['prerelease'])
         release['draft'] = False
         self.prepare(signed=False)
         self.assertEqual(self.client.writes, [])
@@ -304,8 +300,22 @@ class DraftTests(unittest.TestCase):
             self.prepare()
         self.assertTrue(self.client.records[0]['draft'])
 
+    def test_maintainer_can_clear_prerelease_during_upload(self):
+        release = self.client.seed({})
+        release['prerelease'] = True
+        upload = self.client.upload
+
+        def clear_prerelease(release_id, path):
+            upload(release_id, path)
+            release['prerelease'] = False
+
+        with patch.object(self.client, 'upload', clear_prerelease):
+            self.prepare(signed=False)
+        self.assertFalse(release['prerelease'])
+        self.assertCountEqual(self.client.writes, self.build)
+
     def test_concurrent_changes_during_upload(self):
-        for change in ('publish', 'replace', 'move tag', 'remove preview flag'):
+        for change in ('publish', 'replace', 'move tag', 'disappear'):
             with self.subTest(change=change):
                 self.client = FixtureGitHub()
                 upload = self.client.upload
@@ -324,7 +334,7 @@ class DraftTests(unittest.TestCase):
                     elif change == 'move tag':
                         self.client.commit = 'b' * 40
                     else:
-                        release['prerelease'] = False
+                        self.client.records.clear()
 
                 with patch.object(self.client, 'upload', race), self.assertRaises(FAILURE):
                     self.prepare(signed=False)

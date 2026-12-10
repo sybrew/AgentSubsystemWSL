@@ -77,13 +77,10 @@ class GitHub:
         result = self.request('releases/generate-notes', method='POST', data={'tag_name': tag})
         return result['body']
 
-    def create(self, tag, title, notes, prerelease):
+    def create(self, tag, title, notes):
         return self.request('releases', method='POST', data={
-            'tag_name': tag, 'name': title, 'body': notes, 'draft': True, 'prerelease': prerelease,
+            'tag_name': tag, 'name': title, 'body': notes, 'draft': True, 'prerelease': False,
         })
-
-    def mark_preview(self, release_id):
-        self.request(f'releases/{release_id}', method='PATCH', data={'prerelease': True})
 
     def upload(self, release_id, path):
         route = f'releases/{release_id}/assets?name={quote(path.name)}'
@@ -107,7 +104,7 @@ After installing the EXE or MSI, open **Set up AgentSubSystem** from Start to cr
 All three use a local WSL distribution. Moving the portable folder to another PC requires setting up the guest there."""
 
     if not signed:
-        notes += ('\n\nThis preview includes an unsigned development package for the optional main Explorer menu. '
+        notes += ('\n\nThe optional extension for the main Windows 11 Explorer menu is unsigned in this build. '
                   'Enabling it requires administrator consent. The classic folder menu works per user.')
 
     return (notes + '\n\n' + client.notes(tag)).strip()
@@ -190,16 +187,13 @@ def prepare(client, directory, tag, commit, signed):
     if release is None:
         notes = release_notes(client, tag, signed)
         check_tag(client, tag, commit)
-        release = client.create(tag, f'AgentSubSystem {version}', notes, not signed)
+        release = client.create(tag, f'AgentSubSystem {version}', notes)
 
     existing = asset_digests(release, tested)
 
     if existing.keys() == tested.keys():
         verify_complete(client, release, files, existing)
 
-        # Preserve complete sets. Only this build's signing status is known.
-        if release['draft'] and existing == tested and not signed and not release['prerelease']:
-            raise RuntimeError('This unsigned draft needs to be marked as a pre-release before publishing.')
         print(f"Verified the existing four downloads for {tag} against their own manifest. {release['html_url']}")
         return
 
@@ -208,9 +202,6 @@ def prepare(client, directory, tag, commit, signed):
 
     if any(tested[name] != digest for name, digest in existing.items()):
         raise RuntimeError('This partial draft belongs to another build. Finish it with its original artifact.')
-
-    if not signed and not release['prerelease']:
-        client.mark_preview(release['id'])
 
     # Upload only missing assets and put the manifest last. GitHub rejects
     # duplicate names, so a concurrent upload can never replace an existing file.
@@ -221,8 +212,14 @@ def prepare(client, directory, tag, commit, signed):
     draft = find_release(client, tag)
     check_tag(client, tag, commit)
 
-    if not draft or draft['id'] != release['id'] or not draft['draft'] or (not signed and not draft['prerelease']):
-        raise RuntimeError('The draft changed during upload. Check its state and the original workflow artifact.')
+    if not draft:
+        raise RuntimeError('GitHub did not return the draft after upload. Check the release before retrying.')
+
+    if draft['id'] != release['id']:
+        raise RuntimeError('The release was replaced during upload. Check the original workflow artifact.')
+
+    if not draft['draft']:
+        raise RuntimeError('The release was published during upload. Check the original workflow artifact.')
     uploaded = asset_digests(draft, tested)
 
     if uploaded != tested:
