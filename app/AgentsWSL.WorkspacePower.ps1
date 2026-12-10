@@ -16,7 +16,6 @@ function New-AgentsWorkspaceCommand {
 			'--distribution-id {0} -u agent --cd / --exec /usr/bin/id -un' -f $RegistrationId.ToString('B')
 		}
 	}
-	$info.RedirectStandardInput  = $true
 	$info.RedirectStandardOutput = $true
 	$info.RedirectStandardError  = $true
 	$info.StandardOutputEncoding = $info.StandardErrorEncoding = (New-Object Text.UTF8Encoding $false)
@@ -27,11 +26,10 @@ function New-AgentsWorkspaceCommand {
 function Invoke-AgentsWorkspaceCommand {
 	param([string] $Command, [guid] $RegistrationId = [guid]::Empty, [ValidateRange(1, 60)][int] $TimeoutSeconds = 20)
 
-	$process           = New-Object Diagnostics.Process
-	$process.StartInfo = New-AgentsWorkspaceCommand $Command $RegistrationId
+	$info    = New-AgentsWorkspaceCommand $Command $RegistrationId
+	$process = Start-AgentsPipeProcess $info
 
 	try {
-		[void]$process.Start()
 		$output    = $process.StandardOutput.ReadToEndAsync()
 		$errorText = $process.StandardError.ReadToEndAsync()
 		$process.StandardInput.Close()

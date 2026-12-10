@@ -138,6 +138,7 @@ tests/AgentsWSL.Software.Tests.ps1
 tests/AgentsWSL.SshCodex.Tests.ps1
 tests/AgentsWSL.SshEditors.Tests.ps1
 tests/AgentsWSL.SshKeys.Tests.ps1
+tests/AgentsWSL.SshPipes.Tests.ps1
 tests/AgentsWSL.StatusRow.Tests.ps1
 tests/AgentsWSL.TabNavigation.Tests.ps1
 tests/AgentsWSL.Telemetry.Tests.ps1

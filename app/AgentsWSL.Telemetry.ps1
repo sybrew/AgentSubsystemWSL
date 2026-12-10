@@ -20,7 +20,7 @@ function Get-AgentsTelemetrySeconds {
 function New-AgentsTelemetryJob ([string]$RegistrationId) {
 
 	$start                        = New-AgentsProcessStartInfo
-	$start.RedirectStandardInput  = $start.RedirectStandardOutput = $start.RedirectStandardError = $true
+	$start.RedirectStandardOutput = $start.RedirectStandardError = $true
 	$start.StandardOutputEncoding = $start.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
 
 	if ( $RegistrationId ) {
@@ -31,7 +31,7 @@ function New-AgentsTelemetryJob ([string]$RegistrationId) {
 		$start.EnvironmentVariables['WSL_UTF8'] = '1'
 		$start.Arguments = '--list --running --quiet'
 	}
-	$process = [Diagnostics.Process]::Start($start)
+	$process = Start-AgentsPipeProcess $start
 
 	try {
 		$job = @{ Process = $process; Input = $process.StandardInput

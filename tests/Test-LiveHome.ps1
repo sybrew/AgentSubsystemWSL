@@ -128,9 +128,9 @@ function Test-GuestStartup ([string]$Tool) {
 	# Hide administrative commands whether or not the optional wrapper is installed.
 	$nativeBinary                 = if ( $Tool -ceq 'claude' ) { ' --ro-bind-try /home/agent/.local/bin/claude /tmp/test-claude' } else { '' }
 	$start.Arguments              = $profilePrefix + '/usr/bin/timeout -k 3s 100s /usr/bin/bwrap --die-with-parent --unshare-user --unshare-pid --unshare-net --ro-bind / / --proc /proc --dev /dev --tmpfs /tmp --ro-bind /tmp/.X11-unix /tmp/.X11-unix' + $nativeBinary + ' --tmpfs /home/agent --tmpfs /work --tmpfs /run/dbus --ro-bind /etc/passwd /usr/bin/git --tmpfs /usr/lib/git-core --tmpfs /usr/local/sbin --chdir /home/agent -- /usr/bin/python3 -I -B - ' + $Tool + ' ' + $Surface
-	$start.RedirectStandardInput  = $start.RedirectStandardOutput = $start.RedirectStandardError = $true
+	$start.RedirectStandardOutput = $start.RedirectStandardError = $true
 	$start.StandardOutputEncoding = $start.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
-	$process                      = [Diagnostics.Process]::Start($start)
+	$process                      = Start-AgentsPipeProcess $start
 
 	try {
 		$stdout = $process.StandardOutput.ReadToEndAsync()

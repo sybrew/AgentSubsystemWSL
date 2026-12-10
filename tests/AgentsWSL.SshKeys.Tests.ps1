@@ -212,48 +212,7 @@ try {
 		Write-Output 'PASS: elevated enrollment and rejection of pre-existing Administrators-owned SSH locations.'
 	}
 
-	# Run the production byte pump in Windows PowerShell, with a binary echo process as its child.
-	$psExe     = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
-	$echoBytes = '[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())'
-	$echoArg   = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($echoBytes))
-	$pump      = '. ' + "'" + (Join-Path $PSScriptRoot '..\AgentsWSL.SshProxy.ps1').Replace("'", "''") + "'" + "`n" +
-		'$s = New-Object Diagnostics.ProcessStartInfo' + "`n" + "`$s.FileName = '$psExe'" + "`n" +
-		"`$s.Arguments = '-NoLogo -NoProfile -NonInteractive -EncodedCommand $echoArg'" + "`n" + 'exit (Invoke-AgentsSshByteStream $s)'
-	$start                       = New-Object Diagnostics.ProcessStartInfo
-	$start.FileName              = $psExe
-	$start.Arguments             = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($pump))
-	$start.UseShellExecute       = $false
-	$start.CreateNoWindow        = $true
-	$start.RedirectStandardInput = $start.RedirectStandardOutput = $start.RedirectStandardError = $true
-	$child                       = [Diagnostics.Process]::Start($start)
-	$capture                     = New-Object IO.MemoryStream
-
-	try {
-		$bytes = New-Object byte[] 262144
-		(New-Object Random 17).NextBytes($bytes)
-		$header     = [Text.Encoding]::ASCII.GetBytes("SSH-2.0-fixture`r`n")
-		$reply      = New-Object byte[] $header.Length
-		$readHeader = $child.StandardOutput.BaseStream.ReadAsync($reply, 0, $reply.Length)
-		$child.StandardInput.BaseStream.Write($header, 0, $header.Length)
-		$child.StandardInput.BaseStream.Flush()
-		Assert ($readHeader.Wait(8000)) 'The interactive SSH banner was buffered until EOF.'
-		Assert ($readHeader.Result -eq $header.Length -and [Convert]::ToBase64String($reply) -ceq [Convert]::ToBase64String($header)) 'Wrong response to interactive SSH banner.'
-		$copy  = $child.StandardOutput.BaseStream.CopyToAsync($capture)
-		$write = $child.StandardInput.BaseStream.WriteAsync($bytes, 0, $bytes.Length)
-		Assert ($write.Wait(15000)) 'The binary SSH input stalled.'
-		$child.StandardInput.BaseStream.Close()
-		Assert ($child.WaitForExit(15000)) 'The managed SSH stream did not close after EOF.'
-		[void]$copy.GetAwaiter().GetResult()
-		Assert ($child.ExitCode -eq 0) ('The byte transport failed. ' + $child.StandardError.ReadToEnd())
-		Assert ([Convert]::ToBase64String($capture.ToArray()) -ceq [Convert]::ToBase64String($bytes)) 'The SSH stream changed binary data.'
-	} finally {
-		if ( -not $child.HasExited ) {
-			$child.Kill()
-		}
-		$child.Dispose()
-		$capture.Dispose()
-	}
-	'PASS: five distinct SSH identities, repeat enrollment, ACLs, per-client pinning and transport, scoped desktop discovery, and 256 KiB binary stdio.'
+	'PASS: five distinct SSH identities, repeat enrollment, ACLs, per-client pinning and scoped desktop discovery.'
 } finally {
 	$expectedParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
 

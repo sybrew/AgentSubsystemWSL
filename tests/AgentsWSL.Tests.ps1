@@ -34,7 +34,8 @@ $suites                = @(
 	@{ Name = 'Native IDE profile'; File = 'AgentsWSL.NativeIDE.Tests.ps1'; Args = @() }
 	@{ Name = 'Native SSH editors'; File = 'AgentsWSL.SshEditors.Tests.ps1'; Args = @() }
 	@{ Name = 'Codex desktop SSH'; File = 'AgentsWSL.SshCodex.Tests.ps1'; Args = @() }
-	@{ Name = 'SSH key isolation and transport'; File = 'AgentsWSL.SshKeys.Tests.ps1'; Args = @() }
+	@{ Name = 'SSH key isolation'; File = 'AgentsWSL.SshKeys.Tests.ps1'; Args = @() }
+	@{ Name = 'SSH pipe encoding and transport'; File = 'AgentsWSL.SshPipes.Tests.ps1'; Args = @() }
 	@{ Name = 'Mount policy and recovery'; File = 'AgentsWSL.Apply.Tests.ps1'; Args = @() }
 	@{ Name = 'Portable package'; File = 'AgentsWSL.Portable.Tests.ps1'; Args = @() }
 	@{ Name = 'Installer integrity'; File = 'AgentsWSL.Software.Tests.ps1'; Args = @() }

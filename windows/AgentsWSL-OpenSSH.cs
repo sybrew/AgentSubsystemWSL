@@ -13,6 +13,23 @@ using System.Threading.Tasks;
 internal static class AgentsOpenSsh {
 	private const string AntigravityHost = "agentswsl-antigravity";
 
+	private static Process StartSsh( ProcessStartInfo start ) {
+		// .NET Framework flushes a text preamble before BaseStream is available.
+		// Preserve the editor's code page and forward only bytes it supplied.
+		var original = Console.InputEncoding;
+
+		if ( original.CodePage != 65001 || original.GetPreamble().Length == 0 )
+			return Process.Start( start );
+
+		try {
+			Console.InputEncoding = new System.Text.UTF8Encoding( false );
+
+			return Process.Start( start );
+		} finally {
+			Console.InputEncoding = original;
+		}
+	}
+
 	private static async Task SendInput( Stream destination ) {
 		using ( destination ) {
 			try {
@@ -88,7 +105,7 @@ internal static class AgentsOpenSsh {
 				RedirectStandardError  = true
 			};
 
-			using ( var child = Process.Start( start ) ) {
+			using ( var child = StartSsh( start ) ) {
 				var output = child.StandardOutput.BaseStream.CopyToAsync( Console.OpenStandardOutput() );
 				var errors = child.StandardError.BaseStream.CopyToAsync( Console.OpenStandardError() );
 				var input  = SendInput( child.StandardInput.BaseStream );

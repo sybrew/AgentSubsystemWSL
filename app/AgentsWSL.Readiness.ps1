@@ -109,9 +109,9 @@ function New-AgentsProtectionProcess {
 	$start                        = New-AgentsProcessStartInfo
 	$target = if ( $RegistrationId -eq [guid]::Empty ) { '-d agents' } else { '--distribution-id ' + $RegistrationId.ToString('B') }
 	$start.Arguments              = $target + ' -u agent --cd /home/agent --exec /usr/bin/python3 -I -u -c "' + $script:protectionProgram.Replace("`r`n", "`n") + '"'
-	$start.RedirectStandardInput  = $start.RedirectStandardOutput = $start.RedirectStandardError = $true
+	$start.RedirectStandardOutput = $start.RedirectStandardError = $true
 	$start.StandardOutputEncoding = $start.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
-	$process                      = [Diagnostics.Process]::Start($start)
+	$process                      = Start-AgentsPipeProcess $start
 
 	try {
 		return @{ Process = $process; Input = $process.StandardInput; Output = $process.StandardOutput

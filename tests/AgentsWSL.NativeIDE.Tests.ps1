@@ -1,6 +1,7 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
 . (Join-Path $PSScriptRoot '..\app\AgentsWSL.NativeIDE.ps1')
+. (Join-Path $PSScriptRoot '..\app\AgentsWSL.Wsl.ps1')
 $fixture = Join-Path ([IO.Path]::GetTempPath()) ('agentswsl-native-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($fixture)
 
@@ -83,7 +84,6 @@ try {
 	$probe.FileName              = $adapter
 	$probe.UseShellExecute       = $false
 	$probe.CreateNoWindow        = $true
-	$probe.RedirectStandardInput = $true
 	$probe.RedirectStandardError = $true
 	$probe.EnvironmentVariables['AGENTSWSL_SSH_CONFIG'] = $config
 
@@ -93,7 +93,7 @@ try {
 		@('-v -T -D 41000 agentswsl-antigravity "bash -s"', 255, 'bad configuration option|Bad configuration option')
 	) ) {
 		$probe.Arguments = $case[0]
-		$process         = [Diagnostics.Process]::Start($probe)
+		$process         = Start-AgentsPipeProcess $probe
 
 		try {
 			$process.StandardInput.Close()

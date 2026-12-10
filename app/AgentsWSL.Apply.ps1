@@ -89,15 +89,12 @@ function Invoke-WslRoot {
 	$start.Arguments = if ( $RegistrationId -ne [guid]::Empty ) {
 		'--distribution-id ' + $RegistrationId.ToString('B') + ' -u root --cd / --exec /bin/bash -s'
 	} else { '-d ' + $script:DistroName + ' -u root -- /bin/bash -s' }
-	$start.RedirectStandardInput  = $true
 	$start.RedirectStandardOutput = $true
 	$start.RedirectStandardError  = $true
 	$start.StandardOutputEncoding = $start.StandardErrorEncoding = (New-Object Text.UTF8Encoding $false)
-	$proc                         = New-Object Diagnostics.Process
-	$proc.StartInfo               = $start
+	$proc                         = Start-AgentsPipeProcess $start
 
 	try {
-		[void]$proc.Start()
 		$stdout = $proc.StandardOutput.ReadToEndAsync()
 		$stderr = $proc.StandardError.ReadToEndAsync()
 		$bytes  = [Text.Encoding]::UTF8.GetBytes(($Bash -replace "`r`n", "`n") + "`n")

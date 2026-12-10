@@ -102,8 +102,8 @@ public static class LateDriveFixture {
 		$arguments = '--distribution-id ' + ([guid]$owner.Id).ToString('B') +
 			' -u agent --cd /home/agent --exec /usr/local/bin/agentswsl-launch /bin/bash -s'
 		$start = New-AgentsProcessStartInfo -Arguments $arguments
-		$start.RedirectStandardInput = $start.RedirectStandardOutput = $true
-		$shell = [Diagnostics.Process]::Start($start)
+		$start.RedirectStandardOutput = $true
+		$shell = Start-AgentsPipeProcess $start
 		$shell.StandardInput.NewLine = [char]10
 		$shell.StandardInput.AutoFlush = $true
 

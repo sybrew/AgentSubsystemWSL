@@ -158,13 +158,11 @@ function ConvertTo-AgentsEd25519Key {
 function Invoke-AgentsSshTool {
 	param([string] $Executable, [string] $Arguments, [string] $InputText, [int] $TimeoutSeconds = 30)
 
-	$start                       = New-AgentsProcessStartInfo -Program $Executable -Arguments $Arguments
-	$start.RedirectStandardInput = $start.RedirectStandardOutput = $start.RedirectStandardError = $true
-	$process                     = New-Object Diagnostics.Process
-	$process.StartInfo           = $start
+	$start                        = New-AgentsProcessStartInfo -Program $Executable -Arguments $Arguments
+	$start.RedirectStandardOutput = $start.RedirectStandardError = $true
+	$process                      = Start-AgentsPipeProcess $start
 
 	try {
-		[void] $process.Start()
 		$stdout = $process.StandardOutput.ReadToEndAsync()
 		$stderr = $process.StandardError.ReadToEndAsync()
 

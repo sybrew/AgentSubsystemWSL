@@ -19,6 +19,36 @@ function New-AgentsProcessStartInfo {
 	return $start
 }
 
+function Start-AgentsPipeProcess {
+	param([Parameter(Mandatory)][Diagnostics.ProcessStartInfo] $StartInfo)
+
+	# Process.Start creates and flushes a text writer before callers can access
+	# BaseStream. A preamble would become input, even on an otherwise empty pipe.
+	$StartInfo.RedirectStandardInput = $true
+
+	if ( $StartInfo.PSObject.Properties['StandardInputEncoding'] ) {
+		$StartInfo.StandardInputEncoding = [Text.UTF8Encoding]::new( $false )
+
+		return [Diagnostics.Process]::Start( $StartInfo )
+	}
+
+	# Windows PowerShell 5.1 uses Console.InputEncoding for the writer.
+	# Keep the console code page and scope the no-BOM encoding to Start only.
+	$original = [Console]::InputEncoding
+
+	if ( $original.CodePage -ne 65001 -or -not $original.GetPreamble().Length ) {
+		return [Diagnostics.Process]::Start( $StartInfo )
+	}
+
+	try {
+		[Console]::InputEncoding = [Text.UTF8Encoding]::new( $false )
+
+		return [Diagnostics.Process]::Start( $StartInfo )
+	} finally {
+		[Console]::InputEncoding = $original
+	}
+}
+
 function Invoke-AgentsWslText {
 	param([string] $Arguments, [string] $Failure)
 

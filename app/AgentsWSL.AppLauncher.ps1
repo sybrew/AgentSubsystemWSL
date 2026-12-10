@@ -302,9 +302,9 @@ function Start-AgentsAppProbe {
 	$start                        = New-AgentsProcessStartInfo
 	$target                       = if ( $RegistrationId -ne [guid]::Empty ) { '--distribution-id ' + $RegistrationId.ToString('B') } else { '-d agents' }
 	$start.Arguments              = $target + ' -u agent --cd /home/agent --exec ' + ( Get-AgentsInventoryArguments )
-	$start.RedirectStandardInput  = $start.RedirectStandardOutput = $start.RedirectStandardError = $true
+	$start.RedirectStandardOutput = $start.RedirectStandardError = $true
 	$start.StandardOutputEncoding = $start.StandardErrorEncoding = New-Object Text.UTF8Encoding $false
-	$process                      = [Diagnostics.Process]::Start($start)
+	$process                      = Start-AgentsPipeProcess $start
 
 	try {
 		$output      = $process.StandardOutput.ReadToEndAsync()
