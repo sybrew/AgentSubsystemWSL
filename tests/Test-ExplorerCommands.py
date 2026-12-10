@@ -244,9 +244,11 @@ def verify_dll(path):
 
     try:
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
-            folder = Path(temp) / 'Example project \u03a9 & %TEMP%; [1]'
+            # Explorer expands 8.3 aliases in TEMP. Keep the recorded arguments exact.
+            directory = Path(temp).resolve(strict=True)
+            folder = directory / 'Example project \u03a9 & %TEMP%; [1]'
             folder.mkdir()
-            launcher = build_recorder(Path(temp) / 'Example installation \u03a9')
+            launcher = build_recorder(directory / 'Example installation \u03a9')
             document = folder / 'example.txt'
             document.touch()
             compressed = folder / 'example.zip'
@@ -254,7 +256,7 @@ def verify_dll(path):
             with ZipFile(compressed, 'w') as archive:
                 archive.writestr('example.txt', 'example')
             selected = stack.enter_context(shell_selection([folder], shell, free))
-            root = stack.enter_context(shell_selection([Path(temp).anchor], shell, free))
+            root = stack.enter_context(shell_selection([directory.anchor], shell, free))
             file = stack.enter_context(shell_selection([document], shell, free))
             zip_file = stack.enter_context(shell_selection([compressed], shell, free))
             multiple = stack.enter_context(shell_selection([folder, document], shell, free))
@@ -289,7 +291,7 @@ def verify_dll(path):
                             winreg.DeleteValue(settings, 'LegacyDisable')
                         invoke = method(command, 8, PTR, PTR)
                         check(invoke(command, root, None), S_OK, 'quote trailing backslash')
-                        check_recording(launcher, app, Path(temp).anchor)
+                        check_recording(launcher, app, directory.anchor)
 
                         with command_site(command, view):
                             check(invoke(command, None, None), E_INVALIDARG, 'selected-folder verb needs a selection even with a site')
@@ -319,7 +321,7 @@ def verify_dll(path):
                         check(invoke(command, None, None), S_OK, 'invoke with current folder from site')
                         check_recording(launcher, app, folder)
                         check(invoke(command, root, None), S_OK, 'explicit folder precedes view fallback')
-                        check_recording(launcher, app, Path(temp).anchor)
+                        check_recording(launcher, app, directory.anchor)
 
                         for item in (file, multiple, zip_file):
                             check(invoke(command, item, None), E_INVALIDARG, 'never substitute current folder for invalid selection')

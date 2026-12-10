@@ -336,7 +336,8 @@ try {
 				}
 
 				# Reinstall the identical product from a new cache with the setup EXE's original filename.
-				$requested = Join-Path ( Split-Path -Parent $cached ) 'Other Cache'
+				# Keep the second cache outside the digest directory to avoid exceeding MSI path limits.
+				$requested = Join-Path $work 'Other Cache'
 				[void] [IO.Directory]::CreateDirectory( $requested )
 				$copy = Join-Path $requested ( [IO.Path]::GetFileName( $cached ) )
 				[IO.File]::Copy( $rebuilt, $copy )
