@@ -94,6 +94,17 @@ try {
 		Start-Sleep -Milliseconds 25
 	} while ( $clock.Elapsed.TotalSeconds -lt 3 )
 	Assert-Placement ($stored[4] -eq [string]$width -and $stored[5] -eq [string]$height) 'Resizing did not persist while the window remained open.'
+	$flags = [Reflection.BindingFlags]'Instance,NonPublic'
+	$begin = [Windows.Forms.Form].GetMethod('OnResizeBegin', $flags)
+	$end   = [Windows.Forms.Form].GetMethod('OnResizeEnd', $flags)
+	$begin.Invoke($form, @([EventArgs]::Empty))
+	$form.Width += 12
+	Start-Sleep -Milliseconds 450
+	[Windows.Forms.Application]::DoEvents()
+	Assert-Placement ($key.GetValue('PlacementV1')[4] -eq [string]$width) 'An intermediate drag size was saved.'
+	$end.Invoke($form, @([EventArgs]::Empty))
+	Assert-Placement ($key.GetValue('PlacementV1')[4] -eq [string]($width + 12)) 'Finishing the drag did not save its final size.'
+	$form.Bounds = $expected
 	$form.Hide()
 	$stored = $key.GetValue('PlacementV1')
 	Assert-Placement ($stored[4] -eq [string]$width -and $stored[5] -eq [string]$height) ("Hiding lost the last resized geometry: " + ($stored -join ', '))

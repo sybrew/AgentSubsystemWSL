@@ -7,9 +7,14 @@ $script:workspaceAutoStartPaused = $false
 $script:workspacePowerHold      = $false
 
 function Get-UiWorkspacePowerState {
+	param([switch]$ForSetup)
+
+	# A deferred inventory may wait indefinitely for the Software tab to reopen.
+	# Setup can discard that read. The new window obtains a fresh inventory.
+	$deferred = $script:softwareDeferredAction -and (-not $ForSetup -or $script:softwareDeferredAction -ne 'Inventory')
 	if ( $script:workspacePowerJob -or $script:wslShutdownJob -or $script:mountBusy -or $script:mountProcess -or
 		$script:mountChangeQueued -or $script:waitingForExplorer -or $script:displayModeJob -or
-		$script:softwareJob -or $script:softwareBatch -or $script:softwareDeferredAction -or
+		($script:softwareJob -and -not (Test-UiBackgroundPublisherCheck)) -or $script:softwareBatch -or $deferred -or
 		$script:pendingSshLaunches.Count -or $script:editorLaunchJobs.Count -or $script:pendingAppSetup -or
 		$script:claudeEnrollment -or $script:claudeCliInstall -or (Test-UiExternalWorker) ) {
 		return 'Busy'
@@ -51,6 +56,7 @@ function Start-UiWorkspacePowerAction {
 	param([ValidateSet('Start', 'Stop', 'Restart')][string]$Action, [switch]$ExitAfterStop)
 
 	try {
+		Stop-UiBackgroundPublisherCheck
 		$job = Start-UiWorkspacePowerWorker $Action
 		$job.Action        = $Action
 		$job.ExitAfterStop = $ExitAfterStop.IsPresent -and $Action -eq 'Stop'

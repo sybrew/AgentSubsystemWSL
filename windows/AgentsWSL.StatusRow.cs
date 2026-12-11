@@ -18,6 +18,7 @@ namespace AgentsWSL {
 		private string actionText   = String.Empty;
 		private string actionDetail = String.Empty;
 		private string actionKind   = "Info";
+		private string downloadText = String.Empty;
 
 		public StatusRow() {
 
@@ -34,7 +35,7 @@ namespace AgentsWSL {
 			Controls.AddRange( new Control[] { vm, folder, resource, action } );
 			copyTimer.Tick += delegate {
 				copyTimer.Stop();
-				UpdateItem( action, actionText, actionDetail, actionKind );
+				RefreshAction();
 			};
 		}
 
@@ -75,7 +76,25 @@ namespace AgentsWSL {
 			actionText   = text;
 			actionDetail = detail;
 			actionKind   = kind;
-			UpdateItem( action, text, detail, kind );
+			RefreshAction();
+		}
+
+		public void SetDownloadProgress( string text ) {
+
+			if ( downloadText == text ) return;
+			downloadText = text;
+
+			if ( !copyTimer.Enabled && String.IsNullOrEmpty( actionText ) )
+				RefreshAction();
+		}
+
+		private void RefreshAction() {
+
+			if ( String.IsNullOrEmpty( actionText ) && !String.IsNullOrEmpty( downloadText ) ) {
+				UpdateItem( action, downloadText, downloadText, "Busy" );
+			} else {
+				UpdateItem( action, actionText, actionDetail, actionKind );
+			}
 		}
 
 		public void ShowCopyFeedback( string text ) {

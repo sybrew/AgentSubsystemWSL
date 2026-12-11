@@ -32,8 +32,36 @@ public static class ReadmeDisplay {
 	[DllImport( "user32.dll" )]
 	private static extern bool PrintWindow( IntPtr window, IntPtr context, uint flags );
 
+	[DllImport( "user32.dll" )]
+	private static extern bool ShowWindow( IntPtr window, int command );
+
 	[DllImport( "dwmapi.dll" )]
 	private static extern int DwmSetWindowAttribute( IntPtr window, int attribute, ref int value, int size );
+
+	public static void ShowFixture( Form form ) {
+		const int SW_SHOWNOACTIVATE = 4;
+		ShowWindow( form.Handle, SW_SHOWNOACTIVATE );
+	}
+
+	private static void RemovePrintSeam( Bitmap window, int clientTop ) {
+
+		// PrintWindow adds a frame pixel where the matching caption and tab backgrounds meet.
+		// Only replace a solid stripe if both of its neighbors are the same solid color.
+		if ( clientTop <= 0 || clientTop >= window.Height - 1 ) return;
+		Color background = window.GetPixel( 0, clientTop + 1 );
+		Color stripe = window.GetPixel( 0, clientTop );
+		if ( stripe == background ) return;
+
+		for ( int x = 0; x < window.Width; ++x ) {
+			if ( window.GetPixel( x, clientTop ) != stripe
+				|| window.GetPixel( x, clientTop - 1 ) != background
+				|| window.GetPixel( x, clientTop + 1 ) != background )
+				return;
+		}
+
+		for ( int x = 0; x < window.Width; ++x )
+			window.SetPixel( x, clientTop, background );
+	}
 
 	public static void SaveWindow( Form form, string path ) {
 
@@ -61,10 +89,13 @@ public static class ReadmeDisplay {
 			// Keep the caption and client area, excluding the native resize frame.
 			Rectangle visible = form.RectangleToScreen( form.ClientRectangle );
 			visible.Offset( -form.Left, -form.Top );
+
 			visible = Rectangle.FromLTRB( visible.Left, SystemInformation.BorderSize.Height, visible.Right, visible.Bottom );
 
-			using ( var window = image.Clone( visible, image.PixelFormat ) )
+			using ( var window = image.Clone( visible, image.PixelFormat ) ) {
+				RemovePrintSeam( window, window.Height - form.ClientSize.Height );
 				window.Save( path, ImageFormat.Png );
+			}
 		}
 	}
 }
@@ -169,7 +200,8 @@ try {
 	$script:form.ClientSize    = [Drawing.Size]::new( 840, 555 )
 	$script:form.StartPosition = 'Manual'
 	$script:form.Location      = [Drawing.Point]::new( -16000, -16000 )
-	$script:form.Show()
+	[ReadmeDisplay]::ShowFixture( $script:form )
+	$script:folders.UpdateMetrics( [int]$script:form.MonitorDpi )
 	Set-UiVmIndicator 'Online'
 
 	if ( $script:folders.Rows.Count -ne $script:config.Folders.Count -or

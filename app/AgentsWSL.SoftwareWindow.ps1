@@ -45,6 +45,29 @@ function Set-UiRecentUpdateTheme ([bool]$Dark) {
 	}
 }
 
+function Set-UiUpdateDialogSize ( $Dialog, [Drawing.Rectangle] $WorkingArea ) {
+
+	$layout   = $Dialog.Controls['UpdateLayout']
+	$body     = $layout.Controls['UpdateViewport'].Controls['UpdateContent']
+	$footer   = $Dialog.CancelButton.Parent
+	$details  = $body.Controls['PublisherFileDetails']
+	$frame    = $Dialog.Size - $Dialog.ClientSize
+	$outer    = $layout.Padding.Horizontal + $frame.Width
+	$minWidth = [Math]::Min( $WorkingArea.Width, $footer.PreferredSize.Width + $outer )
+	$width    = [Math]::Min( $WorkingArea.Width, [Math]::Max( $minWidth, $Dialog.Width ) )
+	$space    = [Drawing.Size]::new( [Math]::Max( 1, $width - $outer ), 0 )
+
+	if ( $details ) {
+		$details.Height = $details.PreferredHeight + 4 * $details.Font.Height
+	}
+	$fixed = $frame.Height + $layout.Padding.Vertical + $footer.GetPreferredSize( $space ).Height + $footer.Margin.Vertical
+	$Dialog.MinimumSize = [Drawing.Size]::new( $minWidth, [Math]::Min( $WorkingArea.Height, $fixed + 3 * $Dialog.Font.Height ) )
+	$height = [Math]::Min( $WorkingArea.Height, $fixed + $body.GetPreferredSize( $space ).Height )
+	$Dialog.Size = [Drawing.Size]::new( $width, $height )
+	$Dialog.Left = [Math]::Max( $WorkingArea.Left, [Math]::Min( $Dialog.Left, $WorkingArea.Right - $Dialog.Width ) )
+	$Dialog.Top  = [Math]::Max( $WorkingArea.Top, [Math]::Min( $Dialog.Top, $WorkingArea.Bottom - $Dialog.Height ) )
+}
+
 function Confirm-UiSoftwareUpdates ($Entries) {
 
 	$choices        = @($Entries | ForEach-Object { '{0} {1} ({2} old)' -f $_.Name, $_.Latest, $_.AgeText }) -join [Environment]::NewLine
@@ -59,24 +82,27 @@ function Confirm-UiSoftwareUpdates ($Entries) {
 	$script:recentUpdateDialog = $dialog
 
 	try {
-		$dialog.Name                = 'RecentSoftwareUpdate'
-		$dialog.Text                = if ( $publisherTrust.Count ) { 'Trust publisher downloads?' } else { 'Install recent updates?' }
-		$dialog.FormBorderStyle     = 'FixedDialog'
-		$dialog.StartPosition       = 'CenterParent'
-		$dialog.MinimizeBox         = $dialog.MaximizeBox = $dialog.ShowInTaskbar = $false
-		$dialog.Font                = $script:uiFont
-		$dialog.Icon                = $script:form.Icon
-		$dialog.AutoScaleDimensions = [Drawing.SizeF]::new(96, 96)
-		$dialog.AutoScaleMode       = 'Dpi'
-		$dialog.AutoSize            = $true
-		$dialog.AutoSizeMode        = 'GrowAndShrink'
-		$layout                     = New-Object Windows.Forms.TableLayoutPanel
-		$layout.AutoSize            = $true
-		$layout.AutoSizeMode        = 'GrowAndShrink'
-		$layout.Dock                = 'Fill'
-		$layout.Padding             = [Windows.Forms.Padding]::new(12)
-		$layout.ColumnCount         = 1
-		$paragraphs                 = @('Install in the agents distro?', $choices)
+		$title = if ( $publisherTrust.Count ) { 'Trust publisher downloads?' } else { 'Install recent updates?' }
+		Initialize-UiHomeDialog $dialog $title
+		$dialog.Name         = 'RecentSoftwareUpdate'
+		$dialog.ClientSize   = [Drawing.Size]::new( 490, 250 )
+		$layout              = New-UiHomeDialogLayout
+		$layout.Name         = 'UpdateLayout'
+		$viewport            = [Windows.Forms.Panel]::new()
+		$viewport.Name       = 'UpdateViewport'
+		$viewport.Dock       = 'Fill'
+		$viewport.AutoScroll = $true
+		$viewport.Margin     = [Windows.Forms.Padding]::Empty
+		Add-UiLine $layout $viewport -Fill
+		$body              = [Windows.Forms.TableLayoutPanel]::new()
+		$body.Name         = 'UpdateContent'
+		$body.Dock         = 'Top'
+		$body.ColumnCount  = 1
+		$body.AutoSize     = $true
+		$body.AutoSizeMode = 'GrowAndShrink'
+		[void] $body.ColumnStyles.Add( [Windows.Forms.ColumnStyle]::new( 'Percent', 100 ) )
+		$viewport.Controls.Add( $body )
+		$paragraphs = @('Install in the agents distro?', $choices)
 
 		if ( $recent ) {
 			$paragraphs += 'We recommend waiting 72 hours after publication. You can install these updates now.'
@@ -89,8 +115,9 @@ function Confirm-UiSoftwareUpdates ($Entries) {
 		$message                      = $paragraphs -join ([Environment]::NewLine + [Environment]::NewLine)
 		$dialog.AccessibleDescription = $message
 		$label                        = New-UiLabel $message
-		$label.MaximumSize            = [Drawing.Size]::new(410, 0)
-		Add-UiLine $layout $label
+		$label.Dock                   = 'Top'
+		$label.Margin                 = [Windows.Forms.Padding]::Empty
+		Add-UiLine $body $label
 
 		if ( $publisherTrust.Count ) {
 			$files = foreach ( $entry in $publisherTrust ) {
@@ -102,22 +129,33 @@ function Confirm-UiSoftwareUpdates ($Entries) {
 			$details.AccessibleName = 'Publisher download URLs, sizes and file identifiers'
 			$details.Multiline      = $details.ReadOnly = $details.WordWrap = $true
 			$details.ScrollBars     = 'Vertical'
-			$details.Size           = [Drawing.Size]::new(410, 96)
+			$details.Dock           = 'Top'
+			$details.Margin         = [Windows.Forms.Padding]::new( 0, 12, 0, 0 )
 			$details.Text           = $files -join ([Environment]::NewLine + [Environment]::NewLine)
-			Add-UiLine $layout $details
+			Add-UiLine $body $details
 		}
-		$actions               = New-UiLine
-		$actions.FlowDirection = 'RightToLeft'
+		$actions               = New-UiHomeDialogActions
+		$actions.WrapContents  = $true
 		$cancel                = New-UiButton '&Cancel' 'CancelRecentSoftware'
 		$cancel.DialogResult   = 'Cancel'
 		$confirmText           = if ( $publisherTrust.Count ) { '&Trust and install' } else { '&Install anyway' }
 		$install               = New-UiButton $confirmText 'ConfirmRecentSoftware'
 		$install.DialogResult  = 'OK'
-		$actions.Controls.AddRange(@($cancel, $install))
+		Set-UiHomeDialogActionStyle $cancel -Trailing
+		Set-UiHomeDialogActionStyle $install
+		$install.TabIndex = 0
+		$cancel.TabIndex  = 1
+		$actions.Controls.AddRange( @($cancel, $install) )
 		Add-UiLine $layout $actions
 		$dialog.Controls.Add($layout)
 		$dialog.AcceptButton  = $dialog.CancelButton = $cancel
 		$dialog.ActiveControl = $cancel
+		$fit = {
+			param( $sender, $eventArgs )
+			Set-UiUpdateDialogSize $sender ([Windows.Forms.Screen]::GetWorkingArea( $sender ))
+		}
+		$dialog.Add_Load( $fit )
+		$dialog.Add_MonitorMetricsChanged( $fit )
 		Set-UiRecentUpdateTheme ((Get-UiThemeMode) -eq 'Dark')
 
 		return $dialog.ShowDialog($script:form) -eq [Windows.Forms.DialogResult]::OK
@@ -309,8 +347,50 @@ function Set-UiUpdateSelection {
 	}
 }
 
+function Format-UiDownloadSize ([long]$Bytes) {
+
+	$units = 'B', 'KiB', 'MiB', 'GiB'
+	$value = [double]$Bytes
+	$unit  = 0
+
+	while ( $value -ge 999.5 -and $unit -lt $units.Count - 1 ) {
+		$value /= 1024
+		$unit++
+	}
+	$format = if ( $value -lt 10 ) { '0.##' } elseif ( $value -lt 100 ) { '0.#' } else { '0' }
+
+	return $value.ToString($format, [Globalization.CultureInfo]::CurrentCulture) + ' ' + $units[$unit]
+}
+
+function Set-UiDownloadProgress ($Job, [string]$Line) {
+
+	if ( $Line -cnotmatch '\Adownload ([0-9]{1,10}) ([0-9]{1,10})\z' ) { return }
+	$received = [long]$Matches[1]
+	$total    = [long]$Matches[2]
+
+	if ( $received -gt 2GB -or $total -gt 2GB -or ($total -and $received -gt $total) ) { return }
+	$item = $script:softwareList.Items[[string]$Job.Entry.Id]
+	if ( -not $item ) { return }
+
+	$text   = Format-UiDownloadSize $received
+	$status = 'Downloading'
+
+	if ( $total ) {
+		$text += ' of ' + (Format-UiDownloadSize $total)
+		$percent = [Math]::Floor(100.0 * $received / $total)
+		$status = if ( $received -eq $total ) { 'Downloaded (100%)' } else { "Downloading ($percent%)" }
+	}
+	$text += ' downloaded'
+
+	if ( $item.SubItems[3].Text -cne $status ) { $item.SubItems[3].Text = $status }
+	if ( $Job['DownloadStatus'] -cne $text ) {
+		$Job.DownloadStatus = $text
+		$script:statusRow.SetDownloadProgress($text)
+	}
+}
+
 function Start-UiSoftwareProcess {
-	param([string] $Arguments)
+	param([string] $Arguments, [switch]$StreamProgress, [string]$InstructionLine)
 
 	$start                        = New-Object Diagnostics.ProcessStartInfo
 	$start.FileName               = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -319,14 +399,29 @@ function Start-UiSoftwareProcess {
 	$start.UseShellExecute        = $false
 	$start.CreateNoWindow         = $true
 	$start.RedirectStandardOutput = $start.RedirectStandardError = $true
+	$start.RedirectStandardInput  = $PSBoundParameters.ContainsKey('InstructionLine')
 	$start.StandardOutputEncoding = $start.StandardErrorEncoding = New-Object Text.UTF8Encoding $false
-	$process                      = [Diagnostics.Process]::Start($start)
+	$process = if ( $start.RedirectStandardInput ) {
+		Start-AgentsPipeProcess $start
+	} else {
+		[Diagnostics.Process]::Start($start)
+	}
 
-	return @{ Process = $process; Output = $process.StandardOutput.ReadToEndAsync(); Error = $process.StandardError.ReadToEndAsync() }
+	if ( $StreamProgress ) {
+		return @{ Process = $process; Reader = [AgentsWSL.TelemetryReader]::new($process)
+			Report = ''; Error = $process.StandardError.ReadToEndAsync() }
+	}
+
+	$job = @{ Process = $process; Output = $process.StandardOutput.ReadToEndAsync(); Error = $process.StandardError.ReadToEndAsync() }
+	if ( $start.RedirectStandardInput ) {
+		# A long note can exceed the pipe capacity before the worker finishes loading.
+		$job.InputWrite = $process.StandardInput.WriteLineAsync($InstructionLine)
+	}
+	return $job
 }
 
 function Start-UiSoftwareWorker {
-	param([string]$Action, $Entry)
+	param([string]$Action, $Entry, [switch]$Background)
 
 	$arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Action {1}' -f (Join-Path $PSScriptRoot 'AgentsWSL.UpdateWorker.ps1'), $Action
 
@@ -343,9 +438,18 @@ function Start-UiSoftwareWorker {
 	} elseif ( $Action -in 'Inventory', 'Check' -and (Test-UiSoftwareGuestBusy) ) {
 		$arguments += ' -SkipGuest'
 	}
-	$job                          = Start-UiSoftwareProcess $arguments
+
+	if ( $Background ) {
+		$arguments += ' -Background'
+	}
+	$inputOptions = @{}
+	if ( $Action -eq 'Instructions' ) {
+		$inputOptions.InstructionLine = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$Entry))
+	}
+	$job                          = Start-UiSoftwareProcess $arguments @inputOptions -StreamProgress:($Action -eq 'Install' -or $Background)
 	$job.Action                   = $Action
 	$job.Entry                    = $Entry
+	$job.Background               = $Background.IsPresent
 	$script:softwareJob           = $job
 	$script:checkUpdates.Enabled  = $false
 	$script:installUpdate.Enabled = $false
@@ -354,6 +458,27 @@ function Start-UiSoftwareWorker {
 function Test-UiSoftwareGuestBusy {
 
 	return ($script:wslShutdownJob -or $script:mountBusy -or $script:mountProcess -or (Test-UiExternalWorker) -or $script:workspacePowerJob)
+}
+
+function Test-UiBackgroundPublisherCheck {
+	$job = $script:softwareJob
+	return ($job -and $job['Background'] -and $job['PublishersOnly'] -and -not $job['QueuedRestriction'])
+}
+
+function Stop-UiBackgroundPublisherCheck {
+	if ( -not (Test-UiBackgroundPublisherCheck) ) { return }
+	$job = $script:softwareJob
+
+	try {
+		if ( -not $job.Process.HasExited ) { $job.Process.Kill() }
+	} catch [InvalidOperationException] {
+		# The worker exited between HasExited and Kill.
+	} finally {
+		$job.Process.Dispose()
+		$script:softwareJob = $null
+	}
+	$script:softwareNextCheckUtc = [datetime]::MinValue
+	Set-UiUpdateSelection
 }
 
 function Reset-UiSoftwareOffers {
@@ -376,12 +501,79 @@ function Reset-UiSoftwareOffers {
 	}
 }
 
-function Start-UiSoftwareCheck {
+function Update-UiSoftwareAges ( [datetime] $Now = [datetime]::UtcNow ) {
 
-	Reset-UiSoftwareOffers
+	foreach ( $item in $script:softwareList.Items ) {
+		$row = $item.Tag
+		if ( -not $row -or $row.Status -cnotin 'Available', 'Current' -or
+			-not $row.PSObject.Properties['PublishedUtc'] -or -not $row.PublishedUtc -or
+			-not $row.PSObject.Properties['AgeText'] -or -not $row.PSObject.Properties['IsRecent'] ) { continue }
+
+		$published = [datetimeoffset]::MinValue
+		if ( -not [datetimeoffset]::TryParse([string]$row.PublishedUtc, [cultureinfo]::InvariantCulture,
+			[Globalization.DateTimeStyles]::AssumeUniversal, [ref]$published) ) { continue }
+		$age = $Now - $published.UtcDateTime
+		if ( $age -lt [timespan]::Zero ) { continue }
+		$label = Get-AgentsReleaseAgeText $age
+
+		if ( $label -cne $row.AgeText ) {
+			$row.AgeText = $label
+			$item.SubItems[3].Text = "$($row.Status) ($label old)"
+		}
+		if ( $row.IsRecent -and $age.TotalHours -ge 72 ) {
+			$row.IsRecent = $false
+			$row.Message = $row.Message.Replace(' We recommend waiting 72 hours after publication. You can install earlier.', '')
+		}
+	}
+	$script:softwareNextAgeUtc = $Now.AddMinutes(1)
+}
+
+function Update-UiScheduledSoftwareCheck ( [datetime] $Now = [datetime]::UtcNow ) {
+
+	# A fresh session checks on its first timer tick, including tray-only startup.
+	$online = $script:vmObserved -eq 'Online'
+
+	if ( $script:softwareCheckAwaitingInventory -and $online -and -not $script:softwareCheckWasOnline ) {
+		$script:softwareNextCheckUtc = [datetime]::MinValue
+	}
+	$script:softwareCheckWasOnline = $online
+	if ( $script:softwareList.Visible -and $Now -ge $script:softwareNextAgeUtc ) {
+		Update-UiSoftwareAges $Now
+	}
+
+	if ( $Now -lt $script:softwareNextCheckUtc -or $script:quitting -or $script:exitAfterSoftware -or
+		$script:softwareJob -or $script:softwareBatch -or $script:softwareConfirming -or $script:softwareDeferredAction -or
+		(Test-UiSoftwareGuestBusy) ) {
+		return
+	}
+	$script:softwareOutcome = ''
+	Start-UiSoftwareCheck -Background -Now $Now
+}
+
+function Start-UiSoftwareCheck {
+	param([switch]$Background, [datetime]$Now = [datetime]::UtcNow)
+
+	# Manual checks and the post-install check also refresh the session cache.
+	$script:softwareNextCheckUtc = $Now.AddHours(24)
+	$script:softwareCheckAwaitingInventory = $false
+	$selected = @{}
+
+	if ( $Background ) {
+		foreach ( $item in $script:softwareList.Items ) {
+			if ( $item.Checked -and $item.CanCheck ) { $selected[$item.Name] = $item.Tag.ReleaseToken }
+		}
+	}
+	Reset-UiSoftwareOffers -KeepResults
 	try {
-		Start-UiSoftwareWorker Check
-		Set-UiStatus 'Checking software updates...' 'Busy'
+		Start-UiSoftwareWorker Check -Background:$Background
+		if ( $selected.Count ) {
+			$script:softwareJob.SelectedOffers = $selected
+			$script:softwareJob.SelectedOwner  = $script:softwareGuestOwner
+		}
+
+		if ( (-not $Background -and -not $script:softwareOutcome) -or ($script:softwareList.Visible -and -not $script:actionText) ) {
+			Set-UiStatus 'Checking software updates...' 'Busy'
+		}
 	} catch {
 		Set-UiSoftwareFailure $_.Exception.Message
 		Set-UiUpdateSelection
@@ -412,8 +604,17 @@ function Sync-UiSoftwareInventory ($Inventory) {
 	$owner     = if ( $Inventory.PSObject.Properties['GuestOwner'] ) { [string]$Inventory.GuestOwner }
 	$sameOwner = $owner -and $script:softwareGuestOwner -ceq $owner
 
+	if ( -not $partial -and $script:softwareCheckAwaitingInventory ) {
+		# Revalidate offline offers and any unconfirmed installation once the guest returns.
+		$script:softwareNextCheckUtc = [datetime]::MinValue
+		$script:softwareCheckAwaitingInventory = $false
+	}
+
 	if ( $script:softwareGuestOwner -and -not $sameOwner ) {
 		Reset-UiSoftwareOffers
+		if ( $owner -and (-not $script:softwareJob -or $script:softwareJob.Action -ne 'Check') ) {
+			$script:softwareNextCheckUtc = [datetime]::MinValue
+		}
 		$script:softwareSummary = 'Check for updates to compare the managed versions with publisher releases.'
 		$script:softwareOutcome = ''
 
@@ -421,6 +622,9 @@ function Sync-UiSoftwareInventory ($Inventory) {
 			$script:softwareCatalog[$entry.Name].SubItems[1].Text = [string]$entry.Version
 		}
 	} elseif ( $partial ) {
+		if ( $script:softwareOffersLive -and $sameOwner -and @($list.Items | Where-Object CanCheck).Count ) {
+			$script:softwareCheckAwaitingInventory = $true
+		}
 		Reset-UiSoftwareOffers -KeepResults:$sameOwner
 	}
 	$script:softwareGuestOwner = $owner
@@ -491,7 +695,7 @@ function Sync-UiSoftwareInventory ($Inventory) {
 
 function Set-UiSoftwareFailure ([string]$Failure) {
 
-	Reset-UiSoftwareOffers
+	Reset-UiSoftwareOffers -KeepResults
 	$script:softwareInventoryMessage = 'Could not refresh installed software. Choose Check for updates to retry.'
 	$script:softwareSummary          = $script:softwareInventoryMessage + ' ' + $Failure
 	Set-UiSoftwareGuide
@@ -579,6 +783,7 @@ function Start-UiSoftwareJob {
 		return
 	}
 
+	Update-UiSoftwareAges
 	$entries = @(foreach ( $item in $script:softwareList.Items ) {
 		if ( $item.Checked -and $item.CanCheck -and (Test-UiInstallableUpdate $item.Tag) ) {
 			$item.Tag
@@ -587,7 +792,13 @@ function Start-UiSoftwareJob {
 
 	if ( -not $entries.Count ) { return }
 
-	if ( -not (Confirm-UiSoftwareUpdates $entries) ) { return }
+	$script:softwareConfirming = $true
+
+	try {
+		if ( -not (Confirm-UiSoftwareUpdates $entries) ) { return }
+	} finally {
+		$script:softwareConfirming = $false
+	}
 
 	$script:softwareBatch = @{
 		Queue     = [Collections.Generic.Queue[object]]::new()
@@ -626,7 +837,31 @@ function Update-UiSoftwareJob {
 		return
 	}
 
-	if ( -not $job.Process.HasExited -or -not $job.Output.IsCompleted -or -not $job.Error.IsCompleted ) {
+	if ( $job['Reader'] ) {
+		# Capture EOF first so a final report arriving during Drain is read on this or the next tick.
+		$ready    = $job.Reader.Closed
+		$progress = ''
+
+		foreach ( $line in $job.Reader.Drain() ) {
+			if ( $job['Background'] -and $line.Text -ceq 'publishers-only' ) {
+				$job.PublishersOnly = $true
+			} elseif ( $line.Text.StartsWith('download ', [StringComparison]::Ordinal) ) {
+				$progress = $line.Text
+			} else {
+				$job.Report = $line.Text
+			}
+		}
+
+		if ( $progress ) { Set-UiDownloadProgress $job $progress }
+		if ( $script:exitAfterSoftware -and (Test-UiBackgroundPublisherCheck) ) {
+			Close-UiAfterSoftware
+			return
+		}
+	} else {
+		$ready = $job.Output.IsCompleted
+	}
+
+	if ( -not $ready -or -not $job.Process.HasExited -or -not $job.Error.IsCompleted ) {
 		return
 	}
 
@@ -635,7 +870,7 @@ function Update-UiSoftwareJob {
 	$inventoryAccepted = $false
 
 	try {
-		$result    = $job.Output.GetAwaiter().GetResult()
+		$result    = if ( $job['Reader'] ) { $job.Report } else { $job.Output.GetAwaiter().GetResult() }
 		$errorText = $job.Error.GetAwaiter().GetResult()
 
 		if ( $job.Process.ExitCode -ne 0 ) {
@@ -644,6 +879,7 @@ function Update-UiSoftwareJob {
 			}
 			throw $errorText.Trim()
 		}
+		if ( $job['InputWrite'] ) { $job.InputWrite.GetAwaiter().GetResult() }
 		$report = $result | ConvertFrom-Json -ErrorAction Stop
 
 		if ( -not $report -or -not $report.PSObject.Properties['Message'] -or -not $report.PSObject.Properties['Rows'] -or $report.Rows -isnot [array] ) {
@@ -658,7 +894,12 @@ function Update-UiSoftwareJob {
 			Sync-UiSoftwareInventory $report.Inventory
 			$inventoryAccepted = $true
 			if ( $report.Inventory.PSObject.Properties['GuestState'] -and $report.Inventory.GuestState -eq 'Busy' ) {
-				$script:softwareDeferredAction = $job.Action
+				if ( $job['Background'] ) {
+					# The guest became busy after dispatch. Retry once it is idle, still without waking it.
+					$script:softwareNextCheckUtc = [datetime]::UtcNow.AddSeconds(15)
+				} else {
+					$script:softwareDeferredAction = $job.Action
+				}
 			}
 		}
 
@@ -692,6 +933,10 @@ function Update-UiSoftwareJob {
 				}
 			}
 
+			if ( $live -or $cached ) {
+				Reset-UiSoftwareOffers
+			}
+
 			foreach ( $row in $report.Rows ) {
 				if ( $row.Id -cnotin $script:softwareAgentIds ) { continue }
 
@@ -719,8 +964,14 @@ function Update-UiSoftwareJob {
 					default { [string]$row.Status }
 				}
 				$item.CanCheck = $live -and (Test-UiInstallableUpdate $row)
+				if ( $item.CanCheck -and $job['SelectedOffers'] -and $job.SelectedOwner -ceq $script:softwareGuestOwner -and
+					$job.SelectedOffers[$row.Id] -ceq $row.ReleaseToken ) {
+					$item.Checked = $true
+				}
 			}
 			$script:softwareOffersLive = $live
+			$script:softwareCheckAwaitingInventory = ($report.Inventory.GuestState -eq 'Stopped' -and -not $cached) -or
+				($cached -and @($report.Rows | Where-Object { $_.Status -in 'Available', 'Check installation' }).Count -gt 0)
 			$script:softwareSummary    = [string]$report.Message
 			Set-UiSoftwareGuide
 			if ( $cached -or (-not $script:softwareInventoryMessage -and
@@ -732,7 +983,11 @@ function Update-UiSoftwareJob {
 				@($script:softwareList.Items | Where-Object CanCheck).Count ) {
 				Set-UiSoftwareGuide
 			} elseif ( -not $script:softwareOffersLive -and @($script:softwareList.Items | Where-Object { $_.Tag -and $_.Tag.Status -ceq 'Available' }).Count ) {
-				$script:softwareGuide.Text = 'Check for updates again to install a listed release.'
+				$script:softwareGuide.Text = if ( $script:softwareNextCheckUtc -eq [datetime]::MinValue ) {
+					'Verifying available updates...'
+				} else {
+					'Check for updates again to install a listed release.'
+				}
 			} else {
 				$script:softwareGuide.Text = 'Select a tool for update details.'
 			}
@@ -744,12 +999,15 @@ function Update-UiSoftwareJob {
 		$script:softwareJob = $null
 	}
 
-	if ( $job.Action -in 'GitOn', 'GitOff', 'GitStatus' ) {
-		Complete-UiRestrictionWorker $job.Action $report $failure
+	if ( $job.Action -in 'GitOn', 'GitOff', 'GitStatus', 'Instructions' ) {
+		Complete-UiRestrictionWorker $job.Action $report $failure $job.Entry
 		Set-UiUpdateSelection
 		# Software may have opened while the shared worker was still occupied.
 		Start-UiSoftwareInventory
 	} elseif ( $job.Action -eq 'Install' ) {
+		if ( $job['DownloadStatus'] ) {
+			$script:statusRow.SetDownloadProgress('')
+		}
 		Set-UiInstallOutcome $job.Entry $failure
 		Start-UiNextSoftwareInstall
 	} else {
@@ -784,6 +1042,11 @@ function Update-UiSoftwareJob {
 
 function New-UiSoftwarePage {
 
+	$script:softwareNextCheckUtc           = [datetime]::MinValue
+	$script:softwareNextAgeUtc             = [datetime]::MinValue
+	$script:softwareCheckAwaitingInventory = $false
+	$script:softwareCheckWasOnline         = $false
+	$script:softwareConfirming             = $false
 	$script:softwareJob              = $null
 	$script:softwareBatch            = $null
 	$script:softwareOutcome          = ''

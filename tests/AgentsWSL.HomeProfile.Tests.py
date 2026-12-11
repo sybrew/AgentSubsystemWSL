@@ -108,6 +108,23 @@ class ClaudeInventoryTests(unittest.TestCase):
         binary.chmod(0o700)
         self.assertEqual(self.inventory(['claude'], self.home)['available'], ['claude'])
 
+    def test_inventory_recognizes_each_old_helper_without_executing_it(self):
+        paths = tuple(self.home / name for name in ('entry', 'core', 'gate'))
+
+        with patch.dict(self.inventory.__globals__, GIT_GATE_PATHS=paths):
+            self.assertFalse(self.inventory([], self.home)['legacyGitGate'])
+            revision = paths[-1].with_suffix('.revision')
+            revision.write_text('2\n')
+
+            for path in paths:
+                path.write_bytes(b'disposable fixture')
+                path.chmod(0o4755)
+                self.assertTrue(self.inventory([], self.home)['legacyGitGate'])
+                path.chmod(0o2755)
+                self.assertFalse(self.inventory([], self.home)['legacyGitGate'])
+            revision.unlink()
+            self.assertTrue(self.inventory([], self.home)['legacyGitGate'])
+
 
 @unittest.skipUnless(os.name == 'posix', 'requires the Linux launcher shell')
 class ExplorerWorkspaceTests(unittest.TestCase):

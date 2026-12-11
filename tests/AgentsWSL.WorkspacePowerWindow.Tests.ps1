@@ -101,9 +101,19 @@ $script:startExternalDuringPrompt = $script:externalWorker = $false
 $script:softwareJob = @{ Action = 'Install' }
 Invoke-UiWorkspacePower Stop
 Assert-PowerWindow ($script:actions.Count -eq 0 -and $script:prompts.Count -eq 2) 'Power may not interrupt the package worker.'
-$script:softwareJob = $null
+$passive = [pscustomobject]@{ HasExited = $false; Disposed = $false }
+$passive | Add-Member ScriptMethod Kill { $this.HasExited = $true }
+$passive | Add-Member ScriptMethod Dispose { $this.Disposed = $true }
+$script:softwareJob = @{ Action = 'Check'; Background = $true; Process = $passive }
+function Set-UiUpdateSelection {}
+Assert-PowerWindow ((Get-UiWorkspacePowerState) -ceq 'Busy') 'Guest inventory and migration must finish before the worker can be canceled.'
+$script:softwareJob.PublishersOnly = $true
+$script:softwareJob.QueuedRestriction = 'GitOn'
+Assert-PowerWindow ((Get-UiWorkspacePowerState) -ceq 'Busy') 'A restriction requested during a scheduled check must be allowed to finish.'
+$script:softwareJob.Remove('QueuedRestriction')
 
 Invoke-UiWorkspacePower Stop
+Assert-PowerWindow ($passive.HasExited -and $passive.Disposed -and -not $script:softwareJob) 'Explicit shutdown must cancel a publisher-only read before sending the power command.'
 Invoke-UiWorkspacePower Stop
 Assert-PowerWindow (($script:actions -join ',') -ceq 'Stop' -and (Get-UiWorkspacePowerState) -ceq 'Busy') 'Repeated clicks started multiple workers.'
 Complete-PowerWorker 0
@@ -185,3 +195,36 @@ Assert-PowerWindow ($script:actions.Count -eq ($before + 3)) 'Exit started anoth
 Complete-PowerWorker 0
 Assert-PowerWindow ($script:exitCount -eq 4 -and $script:closedWorkers -eq $script:actions.Count) 'A pending stop did not complete the exit.'
 'PASS  Opt-in tray shutdown, deferred exit, busy workspace, failure and retry.'
+
+# The installer targets this GUI process. It may retry while the UI finishes work.
+$script:form.HasModalDialog = $false
+$script:softwareConfirming = $false
+$script:setupClose = New-UiSetupCloseEvent
+$sender = [Threading.EventWaitHandle]::OpenExisting(
+	"Local\AgentSubSystem.Setup.Close.$PID", [Security.AccessControl.EventWaitHandleRights]::Modify
+)
+try {
+	$beforeActions = $script:actions.Count
+	$beforeExit    = $script:exitCount
+	foreach ( $reason in 'dialog', 'mount', 'software', 'external' ) {
+		$script:form.HasModalDialog = $reason -eq 'dialog'
+		$script:mountBusy           = $reason -eq 'mount'
+		$script:softwareConfirming  = $reason -eq 'software'
+		$script:externalWorker      = $reason -eq 'external'
+		[void]$sender.Set()
+		Update-UiSetupClose
+		Assert-PowerWindow ($script:exitCount -eq $beforeExit) "Setup interrupted a pending $reason operation."
+	}
+	$script:externalWorker = $false
+	Update-UiSetupClose
+	Assert-PowerWindow ($script:exitCount -eq $beforeExit) 'A canceled setup request closed the app after the worker finished.'
+	$script:softwareDeferredAction = 'Inventory'
+	[void]$sender.Set()
+	Update-UiSetupClose
+	Assert-PowerWindow ($script:exitCount -eq ($beforeExit + 1) -and $script:actions.Count -eq $beforeActions -and
+		$script:config.StopAgentsOnExit -eq $true) 'Installer handoff must exit without changing the saved preference or dispatching a WSL power action.'
+} finally {
+	$sender.Dispose()
+	$script:setupClose.Dispose()
+}
+'PASS  Process-scoped installer exit, busy retry, and session preservation with Stop agents on exit enabled.'

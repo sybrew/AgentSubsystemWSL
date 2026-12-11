@@ -104,7 +104,7 @@ function Update-UiRestrictionsDialog {
 	$state  = $script:restrictionsDialog.Tag
 	$action = if ( $script:softwareJob ) { $script:softwareJob.Action }
 	$queued = $script:softwareJob -and $script:softwareJob['QueuedRestriction']
-	$busy   = $queued -or $action -in 'Install', 'GitOn', 'GitOff', 'GitStatus' -or
+	$busy   = $queued -or $action -in 'Install', 'GitOn', 'GitOff', 'GitStatus', 'Instructions' -or
 		$script:softwareBatch -or (Test-UiSoftwareGuestBusy)
 
 	if ( $state.NeedsRead -and -not $busy -and -not $action ) {
@@ -119,6 +119,9 @@ function Update-UiRestrictionsDialog {
 		}
 	}
 	$state.Box.Enabled = -not ($busy -or $state.NeedsRead) -and $state.Value -is [bool]
+	$state.Editor.ReadOnly = $action -eq 'Instructions'
+	$canSave = (-not $action -or (Test-UiBackgroundPublisherCheck)) -and -not $busy
+	$state.Save.Enabled = $canSave -and $state.Editor.Text -cne $state.SavedText
 	$state.Box.CheckState = if ( $state.Value -isnot [bool] ) { 'Indeterminate' } elseif ( $state.Value ) { 'Checked' } else { 'Unchecked' }
 	$message = if ( $action -in 'GitOn', 'GitOff' ) {
 		(Get-UiRestrictionProgress $action) + ' You can close this window.'
@@ -137,11 +140,24 @@ function Update-UiRestrictionsDialog {
 	if ( $state.Feedback.Text -cne $message ) { $state.Feedback.Text = $message }
 }
 
-function Complete-UiRestrictionWorker ($Action, $Report, [string]$Failure) {
+function Complete-UiRestrictionWorker ($Action, $Report, [string]$Failure, [string]$SubmittedText) {
 
 	# A write belongs to the launcher. Its dialog may have been closed or reopened.
 	$dialog = $script:restrictionsDialog
 	$state  = if ( $dialog ) { $dialog.Tag }
+
+	if ( $Action -eq 'Instructions' ) {
+		if ( $Failure ) {
+			Set-UiStatus 'Could not save agent instructions.' 'Error'
+			$owner = if ( $dialog ) { $dialog } else { $script:form }
+			Show-UiError -Message $Failure -Operation 'Save agent instructions' -Owner $owner
+		} else {
+			if ( $state ) { $state.SavedText = $SubmittedText }
+			Set-UiStatus 'Agent instructions saved.' 'Ready'
+		}
+		Update-UiRestrictionsDialog
+		return
+	}
 
 	if ( $Action -eq 'GitStatus' ) {
 		$valid = -not $Failure -and $Report -and $Report.PSObject.Properties['Restricted'] -and
@@ -207,7 +223,7 @@ function Show-UiRestrictionsDialog {
 	try {
 		Initialize-UiHomeDialog $dialog 'Restrictions'
 		$dialog.Name        = 'Restrictions'
-		$dialog.ClientSize  = [Drawing.Size]::new( 430, 236 )
+		$dialog.ClientSize  = [Drawing.Size]::new( 464, 420 )
 		$dialog.MinimumSize = [Drawing.Size]::new( 304, 166 )
 		$layout              = New-UiHomeDialogLayout
 		$viewport            = [Windows.Forms.Panel]::new()
@@ -230,26 +246,68 @@ function Show-UiRestrictionsDialog {
 		$heading.Add_Disposed({ param( $sender, $eventArgs ) $sender.Font.Dispose() })
 		Add-UiLine $list $heading
 		$help = 'Blocks direct use of commit, merge, rebase, cherry-pick, revert, am and push.'
-		$purpose = 'Limits history changes and pushes in agents.'
+		$purpose = 'Also adds a rule asking agents to leave these commands to you.'
 		$git = New-UiRestrictionRow 'RestrictGitCommands' 'Restrict Git commands' $purpose $help
 		Add-UiLine $list $git
 		$box                             = $git.Tag.Box
 		$git.Tag.Feedback.Name           = 'RestrictionStatus'
 		$git.Tag.Feedback.AccessibleName = 'Git restriction status'
 		$git.Tag.Commands.Name           = 'RestrictedCommands'
+		$title        = New-UiLabel 'Agent instructions'
+		$title.Font   = $heading.Font
+		$title.Margin = [Windows.Forms.Padding]::new( 0, 4, 0, 4 )
+		Add-UiLine $list $title
+		$hint = New-UiLabel 'Write instructions for new agent chats.'
+		$hint.Dock = 'Top'
+		$hint.Margin = [Windows.Forms.Padding]::new( 0, 0, 0, 8 )
+		Add-UiLine $list $hint
+		$editor = [Windows.Forms.TextBox]::new()
+		$editor.Name                  = 'AgentInstructions'
+		$editor.AccessibleName        = $title.Text
+		$editor.AccessibleDescription = $hint.Text
+		$editor.Multiline             = $true
+		$editor.AcceptsReturn         = $true
+		$editor.ScrollBars            = 'Vertical'
+		$editor.Dock                  = 'Top'
+		$editor.Height                = 6 * $dialog.Font.Height
+		$editor.MaxLength             = 8192
+		$editor.Margin                = [Windows.Forms.Padding]::Empty
+		$savedText = ([string](Get-AgentsInstructionText -ConfigPath $script:configPath)) -replace '\r?\n', [Environment]::NewLine
+		$editor.Text = if ( $script:softwareJob -and $script:softwareJob.Action -eq 'Instructions' ) { $script:softwareJob.Entry } else { $savedText }
+		Add-UiLine $list $editor
 		$actions                         = New-UiHomeDialogActions
 		$close                           = New-UiButton 'Close' 'CloseRestrictions'
 		$close.DialogResult              = 'Cancel'
 		Set-UiHomeDialogActionStyle $close -Trailing
 		$actions.Controls.Add($close)
+		$save = New-UiButton 'Save instructions' 'SaveAgentInstructions'
+		$save.Enabled = $false
+		Set-UiHomeDialogActionStyle $save
+		$actions.Controls.Add($save)
 		Add-UiLine $layout $actions
 		$dialog.CancelButton = $close
 		$dialog.Tag          = @{
 			Purpose = $purpose; List = $list; Box = $box; Feedback = $git.Tag.Feedback; Commands = $git.Tag.Commands
 			NeedsRead = $true; Value = $null; Owner = [guid]::Empty; Message = ''
+			Editor = $editor; SavedText = $savedText; Save = $save
 		}
 		Initialize-UiRestrictionState $dialog.Tag
 		$script:restrictionsDialog = $dialog
+		$editor.Add_TextChanged({ Update-UiRestrictionsDialog })
+		$save.Add_Click({
+			$state = $script:restrictionsDialog.Tag
+			Stop-UiBackgroundPublisherCheck
+			Update-UiRestrictionsDialog
+			if ( -not $state.Save.Enabled ) { return }
+			try {
+				Start-UiSoftwareWorker Instructions $state.Editor.Text
+				Set-UiStatus 'Saving agent instructions...' 'Busy'
+				Update-UiSoftwareExitAction
+				Update-UiRestrictionsDialog
+			} catch {
+				Show-UiError $_.Exception.Message -Failure $_ -Operation 'Save agent instructions' -Owner $script:restrictionsDialog
+			}
+		})
 		$box.Add_Click({
 			$state = $script:restrictionsDialog.Tag
 			Update-UiRestrictionsDialog

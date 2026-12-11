@@ -40,6 +40,8 @@ wsl.exe --list --verbose
 
 ## Home, folder access and inbox
 
+To check instruction discovery after a client update, open a guest shell in a shared source checkout and run `python3 -B tests/Test-InstalledAgentInstructions.py`. This requires Codex CLI, Grok CLI and bubblewrap. It also checks the Codex desktop SSH backend once installed. The checks use a temporary home and an empty workspace, with external networking disabled.
+
 Use the disposable distro on a working snapshot. Close any running agent sessions before testing permission changes.
 
 1. Open **Home** and check that each configured app appears once in its assigned section. A missing optional app should offer the relevant setup actions. Launch **Shell** and run `id -un`. Expect `agent`. Open each installed command-line app and verify its prompt or sign-in screen appears.

@@ -123,9 +123,14 @@ internal static class SetupLauncher {
 	}
 
 	[STAThread]
-	private static int Main() {
+	private static int Main( string[] args ) {
 
 		try {
+			// A source installation also provisions the guest. Its final stage opens the app.
+			bool deferOpen = args.Length == 1 && args[0] == "--defer-open";
+			if ( args.Length != 0 && !deferOpen )
+				throw new ArgumentException( "Open the setup executable without arguments to install AgentSubSystem." );
+
 			string cacheRoot = Path.Combine(
 				Environment.GetFolderPath( Environment.SpecialFolder.LocalApplicationData ),
 				"AgentsWSL", "InstallerCache"
@@ -134,7 +139,7 @@ internal static class SetupLauncher {
 			using ( var package = CacheInstaller( cacheRoot ) ) {
 				var start = new ProcessStartInfo {
 					FileName        = Path.Combine( Environment.SystemDirectory, "msiexec.exe" ),
-					Arguments       = GetInstallerArguments( package.Name ),
+					Arguments       = GetInstallerArguments( package.Name ) + ( deferOpen ? " AGENTSUBSYSTEM_DEFEROPEN=1" : "" ),
 					UseShellExecute = false
 				};
 

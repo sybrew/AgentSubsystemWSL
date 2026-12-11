@@ -8,10 +8,10 @@ You’ll need Windows 11 x64 with virtualization enabled, an internet connection
 
 1. Open [GitHub Releases](https://github.com/sybrew/AgentSubsystemWSL/releases) and choose a Windows x64 download.
 2. Set up your workspace using the download you chose.
-   - **Setup EXE or MSI** — Run the installer, then open **Set up AgentSubSystem** from Start. Use the EXE for a typical installation or the MSI for scripted deployment.
+   - **Setup EXE or MSI** — Run the installer. AgentSubSystem opens when it finishes. On a new installation, choose **Set up workspace**. Use the EXE for a typical installation or the MSI for scripted deployment.
    - **Portable ZIP** — Extract the entire ZIP into a permanent local folder and run `Setup.cmd` there.
    - **Source checkout** — Run `.\Setup.cmd` to build and install in `%LOCALAPPDATA%\Programs\AgentsWSL`. See the [build requirements and upgrade instructions](docs/Guide.md#setup-and-repair).
-3. When setup finishes, open **AgentSubSystem** from Start. On **Home**, choose **Shell** and run `whoami`. You should see `agent`.
+3. When your workspace is ready, choose **Shell** on **Home** and run `whoami`. You should see `agent`.
 
 If setup reports that WSL components are missing, open PowerShell in the installation folder and run `.\Setup.cmd -InstallPrerequisites`. Sign back in after any required Windows restart so setup can resume. [Installation and repair guide](docs/Guide.md#setup-and-repair)
 
@@ -27,7 +27,9 @@ If setup reports that WSL components are missing, open PowerShell in the install
 
 ## Share a project
 
-On **Folder access**, select **+ Add folder** and choose one or more projects. New folders are read-only. Choose **Read-write** under **Requested access** to let tools save changes. **Verified access** shows the permission that took effect. All agents in the distro share those permissions.
+On **Folder access**, select **+ Add folder** and choose one or more projects. New folders are read-only. Choose **Read-write** under **Requested access** to let tools save changes. **Verified access** shows the permission that took effect.
+
+**Who can access a shared folder?** Every remote editor session and CLI runs as the same Linux user, `agent`. They can all read the folders you share. Read-only access prevents changes through that share. Tools with network access can still send what they read to a provider. The Windows editor and extensions running locally keep your usual Windows permissions.
 
 ![Folder access shows a read-only reference folder and a read-write website, each with a Linux path](.github/assets/folder-access.png)
 
@@ -48,8 +50,8 @@ Open **WSL resources** to monitor CPU usage, memory pressure, and disk and netwo
 ![Two graphs show a burst of CPU and disk activity above the virtual CPU and memory limit controls](.github/assets/wsl-resources.png)
 
 - **WSL resources** lets you enable Linux GUI apps for this workspace, which runs headless by default. CPU and memory limits apply to all WSL 2 distributions. Applying those limits shuts down all distros for your Windows account.
-- **Software** lists installed packages, their versions and sources. Choose **Check for updates**, select the supported packages to update, then choose **Install selected updates**.
-- **Home → Restrictions** lets you block selected Git commands for the Linux agent. [What this covers](docs/Guide.md#manage-restrictions)
+- **Software** lists installed packages, versions and sources. AgentSubSystem checks supported tools for updates at launch and every 24 hours while running. Choose **Check for updates** to refresh sooner, or select packages and choose **Install selected updates**.
+- **Home → Restrictions** lets you write instructions for new agent chats and block selected Git commands to help prevent accidental commits and pushes. Other tools can still change a writable project and its history. [Where to find the default prompts](docs/Guide.md#where-to-find-the-default-prompts)
 
 ## License and support
 

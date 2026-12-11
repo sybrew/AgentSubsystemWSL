@@ -5,9 +5,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -19,13 +19,10 @@ static const char *blocked[] =
 
 static int option_eats_next( const char *arg ) {
 
-	if ( strchr( arg, '=' ) != NULL )
-		return 0;
-
 	return strcmp( arg, "-C" ) == 0 || strcmp( arg, "-c" ) == 0 || strcmp( arg, "--git-dir" ) == 0
 		|| strcmp( arg, "--work-tree" ) == 0 || strcmp( arg, "--namespace" ) == 0
-		|| strcmp( arg, "--super-prefix" ) == 0 || strcmp( arg, "--config-env" ) == 0
-		|| strcmp( arg, "--exec-path" ) == 0;
+		|| strcmp( arg, "--attr-source" ) == 0 || strcmp( arg, "--config-env" ) == 0
+		|| strcmp( arg, "--shallow-file" ) == 0;
 }
 
 static const char *subcommand( int argc, char **argv ) {
@@ -44,6 +41,11 @@ static const char *subcommand( int argc, char **argv ) {
 
 		if ( arg[0] != '-' )
 			return arg;
+
+		if ( strcmp( arg, "--exec-path" ) == 0 || strcmp( arg, "--version" ) == 0
+			|| strcmp( arg, "-v" ) == 0 || strcmp( arg, "--help" ) == 0 || strcmp( arg, "-h" ) == 0 ) {
+			return NULL;
+		}
 
 		if ( option_eats_next( arg ) )
 			i++;
@@ -66,69 +68,59 @@ static int is_blocked( const char *name ) {
 	return 0;
 }
 
-static int copy_to_memfd( void ) {
+static int open_package( void ) {
 
-	int in;
-	int out;
-	char buf[65536];
-	ssize_t n;
-	in = open( real_path, O_RDONLY );
+	struct stat info;
+	int fd = open( real_path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC );
 
-	if ( in < 0 )
+	if ( fd < 0 )
 		return -1;
-	out = memfd_create( "git-real", MFD_CLOEXEC );
 
-	if ( out < 0 ) {
-		close( in );
-
-		return -1;
+	/* Inspect the same inode we execute. A package replacement cannot race a pathname check. */
+	if ( fstat( fd, &info ) == 0 && S_ISREG( info.st_mode ) && info.st_uid == 0
+		&& ( info.st_mode & ( S_ISUID | S_ISGID | S_IWGRP | S_IWOTH ) ) == 0
+		&& fgetxattr( fd, "security.capability", NULL, 0 ) < 0
+		&& ( errno == ENODATA || errno == ENOTSUP ) ) {
+		return fd;
 	}
 
-	while ( ( n = read( in, buf, sizeof buf ) ) > 0 ) {
-		ssize_t off = 0;
+	close( fd );
+	errno = EACCES;
 
-		while ( off < n ) {
-			ssize_t wrote = write( out, buf + off, (size_t)( n - off ) );
-
-			if ( wrote < 0 ) {
-				close( in );
-				close( out );
-
-				return -1;
-			}
-			off += wrote;
-		}
-	}
-	close( in );
-
-	if ( n < 0 ) {
-		close( out );
-
-		return -1;
-	}
-
-	if ( lseek( out, 0, SEEK_SET ) < 0 ) {
-		close( out );
-
-		return -1;
-	}
-
-	return out;
+	return -1;
 }
 
 int main( int argc, char **argv ) {
 
-	uid_t ruid      = getuid();
-	gid_t rgid      = getgid();
-	const char *sub = subcommand( argc, argv );
+	uid_t ruid = getuid();
+	gid_t rgid = getgid();
+	char *name;
+	int dashed;
+	int transport;
+	const char *sub;
 	int fd;
 
-	if ( ruid != 0 && is_blocked( sub ) ) {
-		fprintf( stderr, "git: '%s' is refused in the agents distro.\n", sub );
+	if ( argc < 1 || argv[0] == NULL || geteuid() != ruid ) {
+		fputs( "git: invalid command wrapper installation or invocation.\n", stderr );
+
+		return 126;
+	}
+
+	name      = strrchr( argv[0], '/' );
+	name      = name ? name + 1 : argv[0];
+	dashed    = strncmp( name, "git-", 4 ) == 0;
+	sub       = dashed ? name + 4 : subcommand( argc, argv );
+	transport = dashed && ( strcmp( sub, "send-pack" ) == 0 || strcmp( sub, "receive-pack" ) == 0 );
+
+	/* Package helpers invoke Git built-ins by name. Apply the same decision to that verb. */
+	if ( ruid != 0 && ( is_blocked( sub ) || transport ) ) {
+		fprintf( stderr, "AgentSubSystem: '%s' is refused because the operator enabled Restrict Git commands.\n"
+			"Leave the work as it is and report what is ready for review. Do not retry through a script or another tool.\n", sub );
 
 		return 1;
 	}
-	fd = copy_to_memfd();
+	/* Only the wrapper's group can traverse the directory holding the package binary. */
+	fd = open_package();
 
 	if ( fd < 0 ) {
 		perror( "git" );
@@ -136,12 +128,14 @@ int main( int argc, char **argv ) {
 		return 127;
 	}
 
-	if ( ruid != 0 )
-		if ( setgid( rgid ) != 0 || setuid( ruid ) != 0 ) {
-			perror( "git" );
+	if ( setresgid( rgid, rgid, rgid ) != 0 ) {
+		perror( "git" );
+		close( fd );
 
-			return 127;
-		}
+		return 126;
+	}
+
+	argv[0] = dashed ? name : "git";
 	fexecve( fd, argv, environ );
 	perror( "git" );
 

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 
 # Private stdout protocol used by Software and Restrictions. All network and guest I/O happens off the UI thread.
-param([ValidateSet('Inventory', 'Check', 'Install', 'GitOn', 'GitOff', 'GitStatus')] [string] $Action = 'Check', [string] $Id, [string] $Version,
-	  [string] $ExpectedRelease, [switch] $AllowRecent, [switch] $AllowPublisherTrust, [switch] $SkipGuest)
+param([ValidateSet('Inventory', 'Check', 'Install', 'GitOn', 'GitOff', 'GitStatus', 'Instructions')] [string] $Action = 'Check', [string] $Id, [string] $Version,
+	  [string] $ExpectedRelease, [switch] $AllowRecent, [switch] $AllowPublisherTrust, [switch] $SkipGuest, [switch] $Background)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
@@ -17,11 +17,17 @@ try {
 	if ( $Action -in 'GitOn', 'GitOff' ) {
 		Set-AgentsGitRestriction ($Action -eq 'GitOn')
 		$result = @{ Message = 'Git preference applied.'; Rows = @() }
+	} elseif ( $Action -eq 'Instructions' ) {
+		$line = [Console]::ReadLine()
+		if ( $null -eq $line ) { throw 'The worker did not receive agent instructions.' }
+		$bytes = [Convert]::FromBase64String($line)
+		Set-AgentsInstructionText ([Text.UTF8Encoding]::new($false, $true).GetString($bytes))
+		$result = @{ Message = 'Agent instructions saved.'; Rows = @() }
 	} elseif ( $Action -eq 'Install' ) {
-		Install-AgentsSoftwareUpdate -Id $Id -Version $Version -ExpectedRelease $ExpectedRelease -AllowRecent:$AllowRecent -AllowPublisherTrust:$AllowPublisherTrust 6>$null
+		Install-AgentsSoftwareUpdate -Id $Id -Version $Version -ExpectedRelease $ExpectedRelease -AllowRecent:$AllowRecent -AllowPublisherTrust:$AllowPublisherTrust -ReportProgress 6>$null
 		$result = @{ Message = "Updated $Id to $Version."; Rows = @() }
 	} else {
-		foreach ( $module in 'NativeIDE', 'SshEditors', 'AppLauncher', 'Telemetry' ) {
+		foreach ( $module in 'NativeIDE', 'SshEditors', 'AppLauncher', 'Telemetry', 'WorkspacePower' ) {
 			. (Join-Path $PSScriptRoot ("AgentsWSL.$module.ps1"))
 		}
 
@@ -32,7 +38,7 @@ try {
 		}
 		$inventory = Get-AgentsSoftwareInventory -SkipGuest:$SkipGuest
 
-		if ( $Action -eq 'Check' -and $inventory.GuestState -eq 'Stopped' -and -not $inventory.Cached ) {
+		if ( $Action -eq 'Check' -and -not $Background -and $inventory.GuestState -eq 'Stopped' -and -not $inventory.Cached ) {
 			$inventory = Get-AgentsSoftwareInventory -StartGuest
 		}
 		$result  = @{ Inventory = $inventory; Message = $inventory.Message; Rows = @() }
@@ -42,7 +48,7 @@ try {
 			$ids = @($inventory.Installed | Where-Object { $_ -cin @('codex', 'grok', 'grok-build', 'agy', 'antigravity') })
 
 			if ( $ids.Count ) {
-				$result.Rows = @(Get-AgentsSoftwareUpdates -Id $ids -Offline:$offline 6>$null)
+				$result.Rows = @(Get-AgentsSoftwareUpdates -Id $ids -Offline:$offline -ReportPublisherPhase:$Background 6>$null)
 			}
 
 			$failed = @($result.Rows | Where-Object Status -eq 'Unavailable').Count
@@ -55,7 +61,7 @@ try {
 				$result.Message = 'No installed tools use the built-in version check.'
 			}
 			if ( $offline ) {
-				$result.Message += ' Used the last Linux inventory. Start agents and check again to install updates.'
+				$result.Message += ' Used the last Linux inventory. Available updates will be verified when agents starts.'
 			}
 		}
 	}

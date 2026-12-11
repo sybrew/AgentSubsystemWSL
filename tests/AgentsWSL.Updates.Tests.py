@@ -10,6 +10,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 
@@ -113,6 +114,97 @@ class ActivationTests(unittest.TestCase):
                 artifact['Hash'] = hashlib.sha512(body).hexdigest()
                 update.download(artifact, path)
                 self.assertIn('--max-time', run.call_args.args[0])
+
+    def test_streamed_download_reports_real_bytes_and_keeps_checksum_check(self):
+        body = b'fixture archive'
+        asset = request()['Artifacts'][0]
+        asset['Hash'] = hashlib.sha512(body).hexdigest()
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(update.subprocess, 'Popen') as launch:
+            path = Path(temp) / 'archive'
+            process = launch.return_value.__enter__.return_value
+
+            def wait(timeout):
+                if not path.exists():
+                    path.write_bytes(body[:3])
+                    raise subprocess.TimeoutExpired('fixture', timeout)
+                path.write_bytes(body)
+                return 0
+
+            process.wait.side_effect = wait
+            seen = []
+            update.download(asset, path, seen.append)
+            self.assertEqual(seen, [3, len(body)])
+            self.assertIn('--max-filesize', launch.call_args.args[0])
+            asset['Hash'] = '0' * 128
+
+            with self.assertRaisesRegex(ValueError, 'checksum'):
+                update.download(asset, path, seen.append)
+
+            process.wait.side_effect = None
+            process.wait.return_value = 22
+
+            with self.assertRaises(subprocess.CalledProcessError):
+                update.download(asset, path, seen.append)
+
+    def test_totals_include_previous_archives_and_windows_verification(self):
+        for tool, sizes, initial, expected in (
+            ('codex', (7, 11), 0, 18),
+            ('codex', (7, None), 0, 0),
+            ('antigravity', (7,), 7, 14),
+        ):
+            assets = [{'Size': size} for size in sizes]
+
+            def receive(asset, path, progress):
+                length = 11 if asset is assets[-1] and len(assets) == 2 else 7
+                path.write_bytes(b'x' * length)
+                progress(length)
+
+            result = io.StringIO()
+            with (
+                self.subTest(tool=tool, sizes=sizes), tempfile.TemporaryDirectory() as temp,
+                patch.object(update, 'download', receive), patch.object(update, 'unpack'),
+                patch.object(update, 'stage_desktop', create=True, return_value=Path('bin/antigravity-ide')),
+                redirect_stdout(result),
+            ):
+                if tool == 'codex':
+                    # The empty fixture archives have no package manifest.
+                    with self.assertRaises(FileNotFoundError):
+                        update.layout(tool, '1.0.1', assets, Path(temp), report=True)
+                else:
+                    update.layout(tool, '1.0.1', assets, Path(temp), report=True)
+
+                counts = [initial, initial + 7]
+                if len(assets) == 2:
+                    counts.append(18)
+                lines = [f'download {n} {expected}' for n in counts]
+                if expected == 0:
+                    lines.append('download 18 18')
+                self.assertEqual(result.getvalue().splitlines(), lines)
+
+    def test_existing_guest_release_only_counts_windows_transfer(self):
+        trial = {
+            'Id': 'grok', 'Version': '1.2.3', 'ReportProgress': True,
+            'Artifacts': [{
+                'Url': 'https://storage.googleapis.com/grok-build-public-artifacts/cli/grok-1.2.3-linux-x86_64.gz?generation=123',
+                'Hash': '1' * 64, 'Size': 51,
+            }],
+        }
+        key = hashlib.sha256(('1' * 64).encode()).hexdigest()
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / f'grok-1.2.3-{key}').mkdir()
+            result = io.StringIO()
+            with (
+                patch.object(update, 'ROOT', root), patch.object(update, 'require_installed'),
+                patch.object(update, 'layout') as transfer,
+                patch.object(update, 'check_cli', side_effect=ValueError('fixture check')),
+                redirect_stdout(result), self.assertRaisesRegex(ValueError, 'fixture check'),
+            ):
+                update.activate(trial)
+            transfer.assert_not_called()
+            self.assertEqual(result.getvalue(), 'download 51 51\n')
 
     def test_archive_layout(self):
         with tempfile.TemporaryDirectory() as temp:

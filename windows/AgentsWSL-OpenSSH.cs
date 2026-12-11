@@ -33,9 +33,42 @@ internal static class AgentsOpenSsh {
 	private static async Task SendInput( Stream destination ) {
 		using ( destination ) {
 			try {
-				await Console.OpenStandardInput().CopyToAsync( destination );
+				var source = Console.OpenStandardInput();
+				var buffer = new byte[81920];
+				int count;
+
+				while ( ( count = await source.ReadAsync( buffer, 0, buffer.Length ) ) != 0 ) {
+					await destination.WriteAsync( buffer, 0, count );
+					// The editor can wait for a reply before sending its next byte.
+					await destination.FlushAsync();
+				}
 			} catch ( IOException ) { /* SSH can exit before the sender closes its pipe. */
 			}
+		}
+	}
+
+	private static int RunSsh( string program, string arguments ) {
+		var start = new ProcessStartInfo {
+			FileName               = program,
+			Arguments              = arguments,
+			UseShellExecute        = false,
+			CreateNoWindow         = true,
+			RedirectStandardInput  = true,
+			RedirectStandardOutput = true,
+			RedirectStandardError  = true
+		};
+
+		using ( var child = StartSsh( start ) ) {
+			var output = child.StandardOutput.BaseStream.CopyToAsync( Console.OpenStandardOutput() );
+			var errors = child.StandardError.BaseStream.CopyToAsync( Console.OpenStandardError() );
+			var input  = SendInput( child.StandardInput.BaseStream );
+			child.WaitForExit();
+			Task.WaitAll( output, errors );
+
+			if ( input.IsFaulted )
+				throw input.Exception.GetBaseException();
+
+			return child.ExitCode;
 		}
 	}
 
@@ -92,31 +125,8 @@ internal static class AgentsOpenSsh {
 					+ args[i]
 					+ "\"";
 			}
-			var start = new ProcessStartInfo {
-				FileName               = Path.Combine(
-					Environment.SystemDirectory,
-					@"OpenSSH\ssh.exe"
-				),
-				Arguments              = arguments,
-				UseShellExecute        = false,
-				CreateNoWindow         = true,
-				RedirectStandardInput  = true,
-				RedirectStandardOutput = true,
-				RedirectStandardError  = true
-			};
 
-			using ( var child = StartSsh( start ) ) {
-				var output = child.StandardOutput.BaseStream.CopyToAsync( Console.OpenStandardOutput() );
-				var errors = child.StandardError.BaseStream.CopyToAsync( Console.OpenStandardError() );
-				var input  = SendInput( child.StandardInput.BaseStream );
-				child.WaitForExit();
-				Task.WaitAll( output, errors );
-
-				if ( input.IsFaulted )
-					throw input.Exception.GetBaseException();
-
-				return child.ExitCode;
-			}
+			return RunSsh( Path.Combine( Environment.SystemDirectory, @"OpenSSH\ssh.exe" ), arguments );
 		} catch ( Exception e ) {
 			Console.Error.WriteLine( "AgentSubSystem SSH: " + e.Message );
 

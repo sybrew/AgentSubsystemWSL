@@ -127,11 +127,14 @@ try {
 		ProductLanguage        = '1033'
 		# A rebuilt version can have different binaries with the same file version.
 		REINSTALLMODE          = 'amus'
+		# The handoff closes only this tray UI. Let Restart Manager detect any
+		# new file locks without shutting down editors, terminals or SSH sessions.
+		MSIRESTARTMANAGERCONTROL = 'DisableShutdown'
 		ProductCode            = [guid]::NewGuid().ToString( 'B' ).ToUpperInvariant()
 		UpgradeCode            = $upgrade
 		ARPPRODUCTICON         = 'AppIcon'
 		ARPURLINFOABOUT        = 'https://github.com/sybrew/AgentSubsystemWSL'
-		SecureCustomProperties = 'OLDERPRODUCTS;NEWERPRODUCTS;SYSTEMBUILD'
+		SecureCustomProperties = 'OLDERPRODUCTS;NEWERPRODUCTS;SYSTEMBUILD;AGENTSUBSYSTEM_DEFEROPEN'
 	}
 
 	foreach ( $entry in $properties.GetEnumerator() ) {
@@ -237,6 +240,11 @@ try {
 	# after a successful uninstall, with the current user's token. A major upgrade
 	# keeps all registrations pointing at the shared install location.
 	Add-Row CustomAction @( 'ClearStartup', 1538, 'CleanupExe', '"[INSTALLDIR]."' )
+	# CheckRuntimeFiles calls this action again on Retry if the tray app was busy.
+	Add-Row CustomAction @( 'CloseRunningTray', 2, 'CleanupExe', '--close "[INSTALLDIR]."' )
+	Add-Row CustomAction @( 'OpenInstalledApp', 2, 'CleanupExe', '--open "[INSTALLDIR]."' )
+	# Immediate, before InstallValidate can ask Restart Manager to close a running session.
+	Add-Row CustomAction @( 'CheckRuntimeFiles', 1, 'RuntimeCheckDll', 'CheckRuntimeFiles' )
 	$execute = [ordered]@{
 		FindRelatedProducts    = 25
 		AppSearch              = 50
@@ -245,6 +253,7 @@ try {
 		CostInitialize         = 800
 		FileCost               = 900
 		CostFinalize           = 1000
+		CheckRuntimeFiles      = 1300
 		InstallValidate        = 1400
 		InstallInitialize      = 1500
 		ProcessComponents      = 1600
@@ -265,6 +274,7 @@ try {
 		PublishProduct         = 6400
 		ClearStartup           = 6500
 		InstallFinalize        = 6600
+		OpenInstalledApp       = 6700
 	}
 
 	foreach ( $table in 'InstallExecuteSequence', 'AdminExecuteSequence' ) {
@@ -276,7 +286,12 @@ try {
 				continue
 			}
 
-			$condition = if ( $action.Key -eq 'ClearStartup' ) { 'REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' } else { '' }
+			$condition = switch ( $action.Key ) {
+				'ClearStartup'       { 'REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' }
+				'CheckRuntimeFiles'  { 'NOT UPGRADINGPRODUCTCODE' }
+				'OpenInstalledApp'   { 'NOT REMOVE AND NOT UPGRADINGPRODUCTCODE AND NOT AGENTSUBSYSTEM_DEFEROPEN AND NOT (&Runtime=2)' }
+				default              { '' }
+			}
 			Add-Row $table @( $action.Key, $condition, $action.Value )
 		}
 
@@ -303,14 +318,17 @@ try {
 		Pop-Location
 	}
 
+	& ( Join-Path $PSScriptRoot 'Invoke-NativeCompiler.ps1' ) -ScriptName 'Compile-Msi.cmd' -WorkingDirectory $work
 	$compiler = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 	$cleanup  = Join-Path $work 'cleanup.exe'
 	$sources = @(
 		( Join-Path $PSScriptRoot 'MsiCleanup.cs' )
+		( Join-Path $PSScriptRoot 'MsiTrayHandoff.cs' )
+		( Join-Path $root 'windows/AgentsWSL.SetupLaunch.cs' )
 		( Join-Path $root 'windows/Shortcut.cs' )
 		( Join-Path $root 'windows/AgentsWSL.ExplorerMenus.cs' )
 	)
-	& $compiler /nologo /target:winexe /platform:x64 /optimize+ /reference:Microsoft.CSharp.dll "/out:$cleanup" @sources
+	& $compiler /nologo /target:winexe /platform:x64 /optimize+ /reference:Microsoft.CSharp.dll /reference:System.Management.dll "/out:$cleanup" @sources
 
 	if ( $LASTEXITCODE ) {
 		throw 'Could not compile uninstall registration cleanup.'
@@ -334,6 +352,7 @@ try {
 
 	Add-Stream '_Streams' 'Data' 'payload.cab' ( Join-Path $work 'payload.cab' )
 	Add-Stream 'Binary'   'Data' 'CleanupExe' $cleanup
+	Add-Stream 'Binary'   'Data' 'RuntimeCheckDll' ( Join-Path $work 'MsiRuntimeCheck.dll' )
 	Add-Stream 'Icon'     'Data' 'AppIcon' ( Join-Path $payload 'assets/AgentsWSL.ico' )
 
 	$summary = $db.SummaryInformation( 10 )

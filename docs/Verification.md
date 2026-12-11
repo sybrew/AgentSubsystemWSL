@@ -26,6 +26,8 @@ On a disposable installation, enable **Shell** and an enrolled SSH editor. Right
 
 On Linux, run `python3 -IB tests/AgentsWSL.Installer.Tests.py` to exercise cached setup, package repair and download failures. The tests use temporary files and stand-ins for the package manager and network.
 
+Run `python3 -IB tests/AgentsWSL.GitPolicy.Tests.py` as an ordinary Linux user, then run `sudo python3 -IB tests/AgentsWSL.GitPolicy.Tests.py GateCredentialTests`. The latter uses a temporary directory on a Linux filesystem with set-ID support. An inert executable reports the credentials it receives when the restriction is enabled and after a simulated package upgrade. Neither test runs Git or changes the system installation.
+
 ## Live folder changes
 
 On Windows, run `.\tests\Test-DisposableDistro.ps1 -FixtureParent <local-NTFS-folder> -LateDrive` using a folder on the Windows system drive. The test assigns a free drive letter to two temporary directories in turn. It verifies that the replacement cannot inherit either share or the inbox and that the original folders return in the same Linux session. It also checks a normal WSL launch before and after a managed launch using a harmless test variable. A second boot checks saved paths with the other folder offline. The test removes its drive mapping and disposable distro. To reuse a downloaded Ubuntu image, pass `-CachedRootfs <archive>`. Setup checks the image against the release's pinned digest.

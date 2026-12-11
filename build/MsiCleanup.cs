@@ -122,15 +122,22 @@ internal static class MsiCleanup {
 		}
 	}
 
-	// Windows Installer invokes this as the installing user after a successful full uninstall.
+	// Windows Installer invokes these actions as the installing user.
 	[STAThread]
 	private static int Main( string[] args ) {
 
-		if ( args.Length != 1 || !Path.IsPathRooted( args[0] ) )
+		if ( args.Length < 1 || args.Length > 2 || !Path.IsPathRooted( args[args.Length - 1] ) )
 			return 1;
 
 		try {
-			string directory = Path.GetFullPath( args[0] ).TrimEnd( Path.DirectorySeparatorChar );
+			string directory = Path.GetFullPath( args[args.Length - 1] ).TrimEnd( Path.DirectorySeparatorChar );
+			if ( args.Length == 2 ) {
+				if ( args[0] == "--close" ) MsiTrayHandoff.Close( directory );
+				else if ( args[0] == "--open" ) MsiTrayHandoff.Open( directory );
+				else return 1;
+
+				return 0;
+			}
 			ClearModernMenu( directory );
 			AgentsWSL.ExplorerMenus.Uninstall( Registry.CurrentUser, Path.Combine( directory, "AgentsWSL.exe" ) );
 			ClearResume( directory );

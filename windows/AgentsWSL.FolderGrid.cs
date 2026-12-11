@@ -20,6 +20,14 @@ namespace AgentsWSL {
 		[DllImport( "user32.dll" )]
 		private static extern uint GetDpiForWindow( IntPtr handle );
 
+		[DllImport( "user32.dll" )]
+		private static extern bool IsWindowEnabled( IntPtr handle );
+
+		// Native folder pickers and message boxes disable the owner outside WinForms.
+		public bool HasModalDialog {
+			get { return IsHandleCreated && !IsWindowEnabled( Handle ); }
+		}
+
 		[DllImport( "dwmapi.dll" )]
 		private static extern int DwmSetWindowAttribute(
 			IntPtr window,
@@ -69,6 +77,20 @@ namespace AgentsWSL {
 
 		public event EventHandler MonitorMetricsChanging;
 		public event EventHandler MonitorMetricsChanged;
+		public event EventHandler MinimizedChanged;
+		private bool minimized;
+
+		protected override void OnResize( EventArgs e ) {
+
+			base.OnResize( e );
+			bool next = WindowState == FormWindowState.Minimized;
+
+			if ( next == minimized ) return;
+			minimized = next;
+
+			if ( MinimizedChanged != null )
+				MinimizedChanged( this, EventArgs.Empty );
+		}
 
 		public int MonitorDpi { get; private set; }
 		private bool managedTransition;

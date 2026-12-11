@@ -3,6 +3,7 @@
 
 # Windows PowerShell 5.1 / native WinForms presentation layer.
 . (Join-Path $PSScriptRoot 'AgentsWSL.UiControls.ps1')
+. (Join-Path $PSScriptRoot 'AgentsWSL.FirstRun.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.SoftwareWindow.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.RestrictionsWindow.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.About.ps1')
@@ -974,7 +975,7 @@ function New-AgentsMainForm {
 	$form.Size                = [AgentsWSL.MainWindowPlacement]::DefaultVisibleSize
 	$form.MinimumSize         = [Drawing.Size]::new(640, 350)
 	$script:tabs              = New-Object AgentsWSL.ThemeTabControl
-	$main                     = [AgentsWSL.MainWindowLayout]::new( $script:tabs )
+	$main                     = [AgentsWSL.MainWindowLayout]::new( $script:tabs, $form )
 	$main.Dock                = 'Fill'
 	$main.ColumnCount         = 1
 	$main.Padding             = [Windows.Forms.Padding]::new(8)
@@ -1153,9 +1154,11 @@ function Show-UiMainWindow {
 }
 
 function Test-UiInstallInProgress {
-	# The post-install version check is part of the same requested operation.
+	# Live inventory can also be applying an upgrade to an older guest.
 	return ($script:claudeCliInstall -or $script:softwareBatch -or ($script:softwareJob -and
-		($script:softwareJob['QueuedRestriction'] -or $script:softwareJob.Action -in 'GitOn', 'GitOff' -or ($script:softwareJob.Action -eq 'Check' -and $script:softwareOutcome))))
+		($script:softwareJob['QueuedRestriction'] -or $script:softwareJob.Action -in 'GitOn', 'GitOff', 'Instructions' -or
+		($script:softwareJob.Action -eq 'Check' -and ($script:softwareOutcome -or
+		($script:softwareJob['Background'] -and -not $script:softwareJob['PublishersOnly']))))))
 }
 
 function Update-UiSoftwareExitAction {
@@ -1187,6 +1190,35 @@ function Close-UiLauncher {
 	$script:form.Close()
 }
 
+function New-UiSetupCloseEvent {
+
+	$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+	try {
+		$security = [Security.AccessControl.EventWaitHandleSecurity]::new()
+		$security.AddAccessRule([Security.AccessControl.EventWaitHandleAccessRule]::new(
+			$identity.User, 'FullControl', 'Allow'
+		))
+		$created = $false
+		return [Threading.EventWaitHandle]::new(
+			$false, [Threading.EventResetMode]::AutoReset, "Local\AgentSubSystem.Setup.Close.$PID", [ref]$created, $security
+		)
+	} finally {
+		$identity.Dispose()
+	}
+}
+
+function Update-UiSetupClose {
+
+	if ( -not $script:setupClose.WaitOne(0) ) { return }
+
+	# Setup repeats its request while it waits. Discard a busy request so canceling
+	# the installer cannot leave a shutdown queued behind a dialog or a worker.
+	if ( $script:form.HasModalDialog -or $script:softwareConfirming -or (Get-UiWorkspacePowerState -ForSetup) -eq 'Busy' ) { return }
+
+	Stop-UiBackgroundPublisherCheck
+	Close-UiLauncher
+}
+
 function Confirm-UiExitWithoutStop ( [string] $Reason ) {
 
 	Update-UiSoftwareExitAction
@@ -1202,6 +1234,7 @@ function Close-UiAfterSoftware {
 
 	# Only the tray Exit action and its deferred completion reach this point.
 	$script:exitAfterSoftware = $false
+	Stop-UiBackgroundPublisherCheck
 
 	if ( -not (Test-AgentsStopOnExit $script:config) ) {
 		Close-UiLauncher
@@ -1347,6 +1380,7 @@ function Start-AgentsWindow {
 
 	$script:showWindow = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::AutoReset, 'Local\AgentsWSL-ShowWindow')
 	$script:mutex      = [Threading.Mutex]::new($false, 'Local\AgentsWSL')
+	$script:setupClose = $null
 	$owns              = $false
 
 	try {
@@ -1362,15 +1396,13 @@ function Start-AgentsWindow {
 			return
 		}
 
+		$script:setupClose = New-UiSetupCloseEvent
 		$script:configPath = Get-AgentsConfigPath
 
 		if ( -not [IO.File]::Exists($script:configPath) ) {
 			if ( $Startup ) { return }
 
-			[void][Windows.Forms.MessageBox]::Show(
-				'Open "Set up AgentSubSystem" from Start. For the portable version, run Setup.cmd in the extracted folder.',
-				'Set up AgentSubSystem', 'OK', 'Information'
-			)
+			Show-UiFirstRun
 
 			return
 		}
@@ -1409,10 +1441,12 @@ function Start-AgentsWindow {
 				Update-UiHomeStatus
 			})
 			$script:form.Add_VisibleChanged({ Sync-UiResourceSampling -VisibilityOnly })
-			$script:form.Add_Resize({ Sync-UiResourceSampling -VisibilityOnly })
+			$script:form.Add_MinimizedChanged({ Sync-UiResourceSampling -VisibilityOnly })
 			$script:timer          = New-Object Windows.Forms.Timer
 			$script:timer.Interval = 1200
 			$script:timer.Add_Tick({
+				Update-UiSetupClose
+				if ( $script:quitting ) { return }
 				Update-UiTheme
 				Update-UiStatusTimeout
 				Update-UiWorkspacePower
@@ -1434,6 +1468,7 @@ function Start-AgentsWindow {
 				Update-UiRestrictionsDialog
 				Update-UiWslShutdown
 				Update-UiVmStatus
+				Update-UiScheduledSoftwareCheck
 			})
 			$script:timer.Start()
 
@@ -1479,6 +1514,7 @@ function Start-AgentsWindow {
 			$script:form.Dispose()
 		}
 	} finally {
+		if ( $script:setupClose ) { $script:setupClose.Dispose() }
 		if ( $owns ) {
 			[void]$script:mutex.ReleaseMutex()
 		}

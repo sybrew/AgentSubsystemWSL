@@ -34,12 +34,8 @@ if ( -not $Fixture ) {
 }
 
 . ( Join-Path $PSScriptRoot '..\app\AgentsWSL.SshKeys.ps1' )
-$proxy   = ( Join-Path $PSScriptRoot '..\AgentsWSL.SshProxy.ps1' ).Replace( "'", "''" )
-$adapter = Join-Path $PSScriptRoot '..\AgentsWSL-OpenSSH.exe'
-$binary  = [Reflection.Assembly]::Load( [IO.File]::ReadAllBytes( $adapter ) )
-# Exercise the compiled adapter's private launch path with an inert echo process.
-# The production entry point still accepts only the system OpenSSH executable.
-$startSsh = $binary.GetType( 'AgentsOpenSsh', $true ).GetMethod( 'StartSsh', [Reflection.BindingFlags]'Static,NonPublic' )
+$proxy       = ( Join-Path $PSScriptRoot '..\AgentsWSL.SshProxy.ps1' ).Replace( "'", "''" )
+$adapterPath = ( Join-Path $PSScriptRoot '..\AgentsWSL-OpenSSH.exe' ).Replace( "'", "''" )
 
 function Get-FixtureArguments( [string] $Code ) {
 	$payload = [Convert]::ToBase64String( [Text.Encoding]::Unicode.GetBytes( $Code ) )
@@ -74,22 +70,37 @@ $bytes = [IO.MemoryStream]::new()
 }
 
 function Test-SshTransport( [switch] $Adapter ) {
-	$echoArgs = Get-FixtureArguments '[Console]::OpenStandardInput().CopyTo( [Console]::OpenStandardOutput() )'
-	$info     = New-AgentsProcessStartInfo -Program $engine -Arguments $echoArgs
-	$info.RedirectStandardOutput = $info.RedirectStandardError = $true
+	$echoArgs    = Get-FixtureArguments '[Console]::OpenStandardInput().CopyTo( [Console]::OpenStandardOutput() )'
+	$childEngine = $engine.Replace( "'", "''" )
 
 	if ( $Adapter ) {
-		$info.RedirectStandardInput = $true
-		$child = $startSsh.Invoke( $null, @( $info ) )
+		# Exercise the entire compiled transport, using an inert byte echo as the child.
+		$encoding = [Console]::InputEncoding
+		$codePage = $encoding.CodePage
+		$preamble = $encoding.GetPreamble().Length
+		$command  = @"
+`$ErrorActionPreference = 'Stop'
+if ( $codePage -eq 65001 ) {
+	[Console]::InputEncoding = [Text.UTF8Encoding]::new( $preamble -gt 0 )
+} else {
+	[Console]::InputEncoding = [Text.Encoding]::GetEncoding( $codePage )
+}
+`$binary = [Reflection.Assembly]::Load( [IO.File]::ReadAllBytes( '$adapterPath' ) )
+`$run = `$binary.GetType( 'AgentsOpenSsh', `$true ).GetMethod( 'RunSsh', [Reflection.BindingFlags]'Static,NonPublic' )
+`$result = `$run.Invoke( `$null, @( '$childEngine', '$echoArgs' ) )
+if ( [Console]::InputEncoding.CodePage -ne $codePage -or [Console]::InputEncoding.GetPreamble().Length -ne $preamble ) { exit 1 }
+exit `$result
+"@
 	} else {
 		$command = @"
 . '$proxy'
-`$s = [Diagnostics.ProcessStartInfo]::new( '$($engine.Replace( "'", "''" ))', '$echoArgs' )
+`$s = [Diagnostics.ProcessStartInfo]::new( '$childEngine', '$echoArgs' )
 exit (Invoke-AgentsSshByteStream `$s)
 "@
-		$info.Arguments = Get-FixtureArguments $command
-		$child = Start-AgentsPipeProcess $info
 	}
+	$info = New-AgentsProcessStartInfo -Program $engine -Arguments ( Get-FixtureArguments $command )
+	$info.RedirectStandardOutput = $info.RedirectStandardError = $true
+	$child   = Start-AgentsPipeProcess $info
 	$capture = [IO.MemoryStream]::new()
 
 	try {
@@ -98,8 +109,8 @@ exit (Invoke-AgentsSshByteStream `$s)
 		$stdout = $child.StandardOutput.BaseStream
 		$header = [Text.Encoding]::ASCII.GetBytes( "SSH-2.0-fixture`r`n" )
 		$reply  = [byte[]]::new( $header.Length )
-		# Withhold the rest of the proxy greeting until its first fragment comes back.
-		$sent     = if ( $Adapter ) { $header.Length } else { 4 }
+		# Wait for the first byte to come back before sending any more or closing stdin.
+		$sent     = 1
 		$received = 0
 		$clock    = [Diagnostics.Stopwatch]::StartNew()
 		$stdin.Write( $header, 0, $sent )
@@ -114,7 +125,7 @@ exit (Invoke-AgentsSshByteStream `$s)
 			}
 
 			if ( -not $read.Result ) {
-				throw "Unexpected EOF after $received SSH banner bytes."
+				throw "Unexpected EOF after $received SSH banner bytes (adapter: $Adapter). $($errors.Result)"
 			}
 			$received += $read.Result
 

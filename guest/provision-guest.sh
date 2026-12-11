@@ -100,9 +100,49 @@ claim)
 	chmod 600 "$state/owner"
 	;;
 ownership) validate_owner "$@" ;;
+agent-rules)
+	validate_owner "$@"
+	[[ $# == 4 ]]
+	mode=off
+	if cmp -s /usr/bin/git /usr/local/sbin/agentswsl-git-gate; then mode=on; fi
+	printf '%s' "$3" | base64 -d | runuser -u agent -- /usr/bin/python3 -I -B -c "$(printf '%s' "$4" | base64 -d)" rules "$mode"
+	;;
+git-gate-version)
+	validate_owner "$@"
+	[[ $# == 2 ]]
+	gate=/usr/local/sbin/agentswsl-git-gate
+	if [[ -u "$gate" || -u /usr/bin/git || -u /usr/lib/git-core/git ]]; then
+		# A 1.0.0 upgrade can stop between replacing the public entries and the marker.
+		if [[ ! -e "$gate" && ! -L "$gate" ]]; then
+			store=/usr/lib/agentswsl
+			[[ -d "$store" && ! -L "$store" && $(stat -c '%u:%a' "$store") =~ ^0:(700|710)$ ]] ||
+				fail 'The original Git helper directory could not be verified.'
+
+			for entry in /usr/bin/git /usr/lib/git-core/git; do
+				[[ -u "$entry" ]] || continue
+				original=$store/git-real
+				if [[ "$entry" == /usr/lib/git-core/git ]]; then original=$store/core-original; fi
+				[[ $(dpkg-divert --listpackage "$entry") == LOCAL &&
+				   $(dpkg-divert --truename "$entry") == "$original" && ( -e "$original" || -L "$original" ) ]] ||
+					fail 'The privileged Git command is outside the managed package diversion.'
+			done
+			exit 76
+		fi
+		[[ -f "$gate" && ! -L "$gate" && $(stat -c %u "$gate") == 0 ]] ||
+			fail 'The Git restriction marker has unexpected ownership or type.'
+		if cmp -s /usr/bin/git "$gate" || cmp -s /usr/lib/git-core/git "$gate"; then exit 76; fi
+		if [[ -g /usr/bin/git && -g /usr/lib/git-core/git ]] && cmp -s /usr/bin/git /usr/lib/git-core/git; then exit 76; fi
+		fail 'The Git restriction does not match the installed commands. Run Setup.cmd to repair it.'
+	fi
+	if [[ -g "$gate" && ( ! -f "$gate.revision" || $(<"$gate.revision") != 2 ) ]]; then
+		[[ -f "$gate" && ! -L "$gate" && $(stat -c %u "$gate") == 0 ]] && cmp -s /usr/bin/git "$gate" ||
+			fail 'The Git restriction does not match the installed commands. Run Setup.cmd to repair it.'
+		exit 76
+	fi
+	;;
 git-policy)
 	validate_owner "$@"
-	[[ $# == 6 && ( $3 == on || $3 == off ) && $4 =~ ^[0-9]{8}T[0-9]{6}Z$ ]]
+	[[ $# == 7 && ( $3 == on || $3 == off ) && $4 =~ ^[0-9]{8}T[0-9]{6}Z$ ]]
 	store=/usr/lib/agentswsl
 	gate=/usr/local/sbin/agentswsl-git-gate
 	helper=$store/git-policy.py
@@ -111,14 +151,15 @@ git-policy)
 	[[ -x /usr/bin/git ]] || fail 'The installed Git command is missing. Run setup to repair it.'
 	# Refresh the root-owned helper once per release. Legacy adoption also uses this marker.
 	if [[ -L "$helper" || ! -f "$helper" || $(stat -c '%u:%a' "$helper") != 0:600 ]] ||
-	   ! cmp -s -- "$helper" <(printf '%s' "$6" | base64 -d); then
+	   ! cmp -s -- "$helper" <(printf '%s' "$7" | base64 -d); then
 		stage=$(mktemp "$store/.git-policy.XXXXXXXX")
 		trap 'rm -f -- "$stage"' EXIT
-		printf '%s' "$6" | base64 -d >"$stage"
+		printf '%s' "$7" | base64 -d >"$stage"
 		mv -fT -- "$stage" "$helper"
 	fi
 	snapshot=$4
 	source=$5
+	instructions=$6
 	current_mode() {
 		if cmp -s /usr/bin/git "$gate"; then printf on; else printf off; fi
 	}
@@ -135,7 +176,7 @@ git-policy)
 	}
 	sync_rules() {
 		# Root opens the trusted helper. Only the agent account edits its own rule files.
-		runuser -u agent -- /usr/bin/python3 -I -B - rules "$1" <"$helper"
+		printf '%s' "$instructions" | base64 -d | runuser -u agent -- /usr/bin/python3 -I -B -c "$(<"$helper")" rules "$1"
 	}
 	previous=$(current_mode)
 	failure=0

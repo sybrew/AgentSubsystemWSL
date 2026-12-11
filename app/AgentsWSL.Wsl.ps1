@@ -108,10 +108,28 @@ function New-AgentsTerminalStartInfo {
 	return $start
 }
 
+function Initialize-AgentsTerminalWorkspace ($StartInfo) {
+
+	$owner = Get-AgentsOwner (Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath))
+	$id    = ([guid]$owner.Id).ToString('B')
+
+	if ( $StartInfo.Arguments.StartsWith('-d agents ', [StringComparison]::Ordinal) ) {
+		$StartInfo.Arguments = '--distribution-id ' + $id + $StartInfo.Arguments.Substring('-d agents'.Length)
+	} elseif ( -not $StartInfo.Arguments.StartsWith(('--distribution-id ' + $id + ' '), [StringComparison]::OrdinalIgnoreCase) ) {
+		throw 'Workspace ownership changed before the terminal could open.'
+	}
+	Repair-AgentsGitGate $owner
+}
+
 if ( $MyInvocation.InvocationName -ne '.' ) {
 	$ErrorActionPreference = 'Stop'
+	$env:PSModulePath      = Join-Path $PSHOME 'Modules'
 	$start                 = New-AgentsTerminalStartInfo $args[0]
-	$child                 = [Diagnostics.Process]::Start( $start )
+	. (Join-Path $PSScriptRoot 'AgentsWSL.Portable.ps1')
+	. (Join-Path $PSScriptRoot 'AgentsWSL.Apply.ps1')
+	$script:DistroName = 'agents'
+	Initialize-AgentsTerminalWorkspace $start
+	$child = [Diagnostics.Process]::Start( $start )
 
 	try {
 		$child.WaitForExit()

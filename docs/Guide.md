@@ -4,9 +4,11 @@
 
 Run setup while signed in to the Windows account that will use the workspace. The setup EXE and MSI install per user. Their default installation folder is `%LOCALAPPDATA%\Programs\AgentsWSL`.
 
+The installer opens AgentSubSystem when it finishes. On a new PC, choose **Set up workspace** to provision Linux. During an app update, setup closes the tray app and reopens it afterward. WSL and active SSH connections keep running, even with **Stop agents on exit** enabled. If setup is waiting for an operation or an open dialog, finish it and choose **Retry**.
+
 **From source**, run `.\Setup.cmd` in the checkout to build and install for the current Windows user, then provision the workspace. You need Python 3.11 or later on PATH, Visual Studio Build Tools with Desktop development with C++, and the Windows SDK. The launcher, shortcuts and SSH connections use the installed copy. You can keep the checkout inside a shared folder.
 
-To update the Windows app from source while keeping a provisioned distro running, close the tray app and run `.\Setup.cmd -Repair` from the checkout. If **Stop agents on exit** is enabled, turn it off before exiting to keep sessions open. Use full setup when a change requires guest provisioning.
+To update the Windows app from source while keeping a provisioned distro running, run `.\Setup.cmd -Repair` from the checkout. Use full setup when a change requires guest provisioning.
 
 **Portable upgrades** run in place. Quit the tray app and extract the ZIP over the existing installation. Keep the installation separate from shared folders and the inbox. Run the following commands in PowerShell from the installation folder.
 
@@ -79,13 +81,37 @@ On **Home**, open the power menu in the upper right to start, shut down or resta
 
 AgentSubSystem omits `WSLENV` when it starts a WSL process. Windows variables listed there stay out of those Linux sessions. Ordinary WSL launches and other distributions keep their own settings. Existing shells keep the environment they started with.
 
-Open **Home → Restrictions** to block direct Git commands such as commit, merge, rebase and push for the Linux agent. The switch is off on new installs. Upgrades keep your choice, and changing it leaves running sessions open.
+Open **Home → Restrictions** to block direct Git commands such as commit, merge, rebase and push for the Linux agent. The switch is off on new installs. Upgrades keep your choice and update the helper automatically the next time AgentSubSystem connects to the workspace.
 
 The full list appears below **Restrict Git commands**. You can close the dialog while a change is running. Once confirmed, the change applies to the next command in existing sessions. No WSL restart is required.
 
+Use **Agent instructions** in the same dialog to tell agents how you work. For example, “Run the relevant tests and summarize any failures.” Choose **Save instructions** and start a new chat. Clear the editor and save to remove your custom text.
+
+Enabling **Restrict Git commands** adds a rule asking agents to stop after a refusal and leave the work for your review. Turning the switch off removes that generated rule and keeps your own text. The instructions are guidance for the agent. The command restriction works independently, including in Shell.
+
+| Launcher | Where a new chat gets the instructions |
+|---|---|
+| Codex CLI and Codex desktop over SSH | The Linux Codex backend reads `~/.codex/AGENTS.md`. AgentSubSystem also updates an existing nonempty `AGENTS.override.md`. |
+| Grok CLI | Reads `~/.grok/AGENTS.md` across projects. |
+| Antigravity CLI and Antigravity IDE over SSH | The CLI reads `~/.gemini/GEMINI.md`. The IDE's Linux backend lists it as a global user rule. [Antigravity rules](https://antigravity.google/docs/rules/) |
+| VS Code over SSH | The remote Copilot agent reads `~/.copilot/copilot-instructions.md`. Other extensions use their own instruction settings. [VS Code instruction formats](https://code.visualstudio.com/docs/agents/reference/custom-instructions-reference) |
+| Claude Code and Claude desktop over SSH | AgentSubSystem writes the documented `~/.claude/CLAUDE.md` for sessions running in Linux. [Claude Code instructions](https://code.claude.com/docs/en/memory) |
+| Grok Build | The managed `.cursor/rules/agentswsl.mdc` is a project rule for the Linux home workspace. A shared folder opened as its own project has its own rules. [Grok Build rules](https://docs.grok.com/build/agents-window/rules) |
+
+These files live in the Linux agent's home directory. Saving instructions preserves existing user text and leaves your shared projects untouched.
+
 On older installs, the first change may need to restore files from the original Ubuntu package. AgentSubSystem uses a verified local copy when available and downloads the matching package only if needed.
 
-Use **Folder access** for read-only shares and filename exclusions. A command restriction alone cannot prevent an agent from editing files in a writable share.
+The switch helps prevent accidental changes through the system Git client. A writable repository can still be changed through other clients or direct file writes. Choose **Read-only** under **Folder access** to prevent writes through a share. To control who can publish to a remote repository, set permissions on its host.
+
+### Where to find the default prompts
+
+| What you want to see | Where to look |
+|---|---|
+| The instructions Codex reads in `agents` | Open `\\wsl.localhost\agents\home\agent\.codex\AGENTS.md` in File Explorer. A nonempty `AGENTS.override.md` beside it takes precedence. |
+| The default Git prompt | [GIT_INSTRUCTION in git-policy.py](../guest/git-policy.py#L31). The switch adds this text to the agent instructions. |
+| The default workspace prompt | [The workspace description in AgentsWSL.Apply.ps1](../app/AgentsWSL.Apply.ps1#L883) builds the Inbox and folder guidance from your settings. |
+| Your own prompt | **Home → Restrictions → Agent instructions**. Your first save creates `%LOCALAPPDATA%\AgentsWSL\agent-instructions.md`. |
 
 ## Monitor WSL resources
 
@@ -103,7 +129,9 @@ The separate **Start the agents distro in the background** option prepares the g
 
 ## Update installed software
 
-On **Software**, select a package to see its source, installed version and update instructions. **Check for updates** compares supported Linux tools with publisher releases. Select the updates you want and choose **Install selected updates**. Open a new tool session afterward.
+AgentSubSystem checks for software updates when it opens, including at sign-in, and every 24 hours while it runs. Results stay in memory until the next check or until you quit. When the workspace is stopped, the automatic check uses its last known package list. On a new installation it waits until the workspace starts.
+
+On **Software**, select a package to see its source, installed version and update instructions. Choose **Check for updates** for a fresh comparison at any time. Select the updates you want and choose **Install selected updates**. Open a new tool session afterward.
 
 Setup uses pinned downloads. For direct updates AgentSubSystem checks published package digests where available. If a publisher supplies a download without a digest, **Trust and install** shows the file details for your approval. The suggested 72-hour waiting period is optional. **Install anyway** lets you proceed earlier. Other setup dependencies follow the pins in the AgentSubSystem release. Windows clients use their own update channels.
 

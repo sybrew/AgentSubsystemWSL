@@ -14,6 +14,7 @@ import sys
 
 
 EDITOR_FOLDERS = {'grok-build': 'Cursor', 'antigravity': 'Antigravity IDE'}
+GIT_GATE_PATHS = ('/usr/bin/git', '/usr/lib/git-core/git', '/usr/local/sbin/agentswsl-git-gate')
 
 
 def check_editor_profile(command, home, config_root=None):
@@ -58,6 +59,22 @@ def check_editor_profile(command, home, config_root=None):
         check_directory(target)
 
 
+def needs_git_gate_upgrade():
+    for path in GIT_GATE_PATHS:
+        try:
+            if os.stat(path).st_mode & stat.S_ISUID:
+                return True
+        except FileNotFoundError:
+            continue
+    gate = Path(GIT_GATE_PATHS[-1])
+    if gate.is_file() and gate.stat().st_mode & stat.S_ISGID:
+        try:
+            return gate.with_suffix('.revision').read_text().strip() != '2'
+        except FileNotFoundError:
+            return True
+    return False
+
+
 def inventory(commands, home, config_root=None):
     # Anthropic's native installer puts its executable in the user's bin
     # directory. WSL launches this inventory without loading a shell profile.
@@ -78,7 +95,7 @@ def inventory(commands, home, config_root=None):
             except (OSError, RuntimeError) as error:
                 problems[command] = str(error)
 
-    result = {'available': found, 'profileIssues': problems}
+    result = {'available': found, 'profileIssues': problems, 'legacyGitGate': needs_git_gate_upgrade()}
 
     if '/usr/bin/git' in commands:
         gate = '/usr/local/sbin/agentswsl-git-gate'

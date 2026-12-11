@@ -1438,14 +1438,27 @@ function Invoke-UiSoftwareChecks {
 		return $script:testConfirm
 	}
 
+	$realSoftwareProcess = (Get-Command Start-UiSoftwareProcess).ScriptBlock
+	$echoLine = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('[Console]::WriteLine([Console]::ReadLine())'))
+	foreach ( $line in ('YWJj' * 8192), '' ) {
+		$probe = & $realSoftwareProcess "-NoProfile -NonInteractive -EncodedCommand $echoLine" -InstructionLine $line
+		try {
+			Assert-Ui ($probe.Process.WaitForExit(10000) -and $probe.Process.ExitCode -eq 0 -and
+				$probe.Output.Result.TrimEnd() -ceq $line) 'Private worker input handles large and empty notes before EOF'
+		} finally {
+			if ( -not $probe.Process.HasExited ) { $probe.Process.Kill() }
+			$probe.Process.Dispose()
+		}
+	}
 	function Start-UiSoftwareProcess {
-		param($Arguments)
+		param($Arguments, [switch]$StreamProgress, [string]$InstructionLine)
 
 		if ( $script:testSoftwareStartFailure ) {
 			throw 'Fixture launch failure.'
 		}
 		$script:testSoftwareStarts++
 		$script:testSoftwareArgs = $Arguments
+		$script:testInstructionLine = $InstructionLine
 		$process                 = [pscustomobject]@{ HasExited = $false; ExitCode = 0; Disposed = $false }
 		$process | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $this.Disposed = $true }
 		$unread = [pscustomobject]@{ IsCompleted = $false }
@@ -1550,6 +1563,7 @@ function Invoke-UiSoftwareChecks {
 
 				try {
 					$script:testRecentPrompt = $dialog.AccessibleDescription
+					Assert-Ui $script:form.HasModalDialog 'setup must wait while a publisher confirmation owns the main window'
 					$anyway                  = $dialog.Controls.Find('ConfirmRecentSoftware', $true)[0]
 					$cancel                  = $dialog.Controls.Find('CancelRecentSoftware', $true)[0]
 					Assert-Ui ($cancel.Focused -and $dialog.AcceptButton -eq $cancel -and $dialog.CancelButton -eq $cancel) 'recent-update warning defaults to Cancel'
@@ -1560,6 +1574,17 @@ function Invoke-UiSoftwareChecks {
 						$files = $dialog.Controls.Find('PublisherFileDetails', $true)[0]
 						Assert-Ui ($files.ReadOnly -and $files.TabStop -and $files.Text.Contains('https://storage.googleapis.com/') -and $files.Text.Contains('ETag "fixture-v2"') -and $files.Text.Contains('bytes')) 'the operator can inspect and copy the exact publisher file identity'
 						Assert-Ui ($dialog.AccessibleDescription.Contains('without a SHA-256 or SHA-512 checksum')) 'limited publisher integrity metadata needs clear disclosure'
+
+						foreach ( $dpi in @( 144, 192, 96, $dialog.MonitorDpi ) ) {
+							[AgentsTestMonitor]::Change( $dialog.Handle, $dpi, $dialog.Left, $dialog.Top, $dialog.Width, $dialog.Height )
+							[Windows.Forms.Application]::DoEvents()
+							$client = $dialog.RectangleToScreen( $dialog.ClientRectangle )
+							Assert-Ui ($dialog.MonitorDpi -eq $dpi -and $files.ClientSize.Height -ge 4 * $files.Font.Height) "publisher details reflow at $dpi DPI"
+
+							foreach ( $button in $anyway, $cancel ) {
+								Assert-Ui ($client.Contains( $button.Parent.RectangleToScreen( $button.Bounds ) )) "publisher actions fit at $dpi DPI"
+							}
+						}
 					}
 
 					if ( $script:testRecentChoice -eq 'Install' ) {
@@ -1589,6 +1614,7 @@ function Invoke-UiSoftwareChecks {
 			$timer.Dispose()
 		}
 		Assert-Ui (-not $script:testRecentError) $script:testRecentError
+		Assert-Ui (-not $script:form.HasModalDialog) 'closing the confirmation releases the main window for setup'
 
 		if ( -not $PublisherTrust ) {
 			Assert-Ui ($script:testRecentPrompt.Contains('72 hours')) 'recent-update dialog gives the waiting recommendation'
@@ -1832,15 +1858,17 @@ function Invoke-UiSoftwareChecks {
 		function Get-AgentsOwner { [pscustomobject]@{ Id = $script:testOwnerId } }
 		function Get-AgentsCachedGitRestriction { return $script:testLegacyValue }
 		function Read-UiConfig { return $script:config }
+		function Get-AgentsInstructionText { return "Operator fixture`nSecond line" }
 		$script:testLegacyValue = $true
 
 		try {
-			foreach ( $scenario in 'Saved', 'Snapshot', 'ReadAndClose', 'Reopen', 'Queue', 'AfterWrite', 'DirectOn', 'DirectOff', 'Stopped', 'FailedRead' ) {
+			foreach ( $scenario in 'Saved', 'Snapshot', 'ReadAndClose', 'Reopen', 'Queue', 'AfterWrite', 'DirectOn', 'DirectOff', 'Stopped', 'FailedRead', 'Instructions' ) {
 				$script:testRestrictionScenario = $scenario
 				$script:testRestrictionError = $null
 
 				switch ($scenario) {
 					Saved        { $script:config.RestrictGitCommands = $false }
+					Instructions { $script:config.RestrictGitCommands = $false }
 					Snapshot     { $script:config.Remove('RestrictGitCommands') }
 					ReadAndClose { $script:testLegacyValue = $null }
 					Queue        { Start-UiSoftwareWorker Inventory }
@@ -1871,9 +1899,10 @@ function Invoke-UiSoftwareChecks {
 								{ $_ -in 'Saved', 'Snapshot', 'Reopen', 'AfterWrite' } {
 									$expected = $_ -in 'Snapshot', 'Reopen'
 									Assert-Ui (-not $script:softwareJob -and $box.Enabled -and $box.Checked -eq $expected) 'Opening a known preference must not start a check or change its value'
-									Assert-Ui ($state.Feedback.Text -ceq 'Limits history changes and pushes in agents.') 'A known state includes the purpose of the restriction'
+								Assert-Ui ($state.Feedback.Text -ceq 'Also adds a rule asking agents to leave these commands to you.') 'The switch explains its effect on agent instructions'
 								}
 								Saved {
+									Assert-Ui ($state.Editor.Text -ceq "Operator fixture`r`nSecond line" -and -not $state.Save.Enabled) 'Saved instructions open as editable Windows text without a pending write'
 									$list = $state.List
 									$viewport = $list.Parent
 									Assert-Ui ( $dialog.FormBorderStyle -eq 'Sizable' -and $box.Parent.Controls.Count -eq 3 -and
@@ -1940,6 +1969,20 @@ function Invoke-UiSoftwareChecks {
 									Update-UiRestrictionsDialog
 									Assert-Ui (-not $box.Enabled -and $box.CheckState -eq 'Indeterminate' -and $dialog.Tag.Feedback.Text -like '*retry*') 'A failed check offers recovery'
 								}
+								Instructions {
+									$note = "Leave edits for review.`r`n" + [char]0x03BB
+									$state.Editor.Text = $note
+									Assert-Ui ($state.Save.Enabled -and $state.Editor.AccessibleName -eq 'Agent instructions') 'Editing guidance enables its own Save button'
+									$state.Save.PerformClick()
+									Assert-Ui ($script:softwareJob.Action -eq 'Instructions' -and -not $state.Save.Enabled -and
+										$state.Editor.ReadOnly -and -not $box.Checked) 'Saving prevents duplicate writes and leaves the Git rule off'
+									function Show-UiError {}
+									Complete-TestSoftwareJob '' 1 'Fixture save unavailable.'
+									Assert-Ui ($state.Save.Enabled -and $state.Editor.Text -ceq $note) 'A failed save preserves edits for retry'
+									$state.Save.PerformClick()
+									Complete-TestSoftwareJob '{"Message":"Agent instructions saved.","Rows":[]}'
+									Assert-Ui (-not $state.Save.Enabled -and -not $state.Editor.ReadOnly -and $state.SavedText -ceq $note) 'A successful save resets the dirty state'
+								}
 							}
 							Assert-Ui ($dialog.Bounds -eq $bounds) 'Progress must not move the dialog'
 							Assert-Ui ( $state.Commands.Visible -and $state.Commands.Bounds -eq $commandBounds ) 'Status changes leave the command list in place'
@@ -1972,7 +2015,16 @@ function Invoke-UiSoftwareChecks {
 					}
 				} finally { $timer.Dispose() }
 			}
-			Assert-Ui ($script:testSoftwareStarts -eq $beforePolicyProbe + 7) 'Ten openings need only three unknown-state checks, one fixture inventory and three writes'
+			Assert-Ui ($script:testSoftwareStarts -eq $beforePolicyProbe + 9) 'Opening Restrictions performs reads only for unknown Git states and writes only on request'
+
+			# Send private notes through stdin, including a deliberate empty save.
+			foreach ( $note in ("Quoted 'note'`r`n" + [char]0x03BB), '' ) {
+				Start-UiSoftwareWorker Instructions $note
+				Assert-Ui ((Test-UiInstallInProgress) -and $script:testSoftwareArgs -notlike '*Quoted*' -and
+					[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($script:testInstructionLine)) -ceq $note) 'A private note or empty reset reaches the worker intact'
+				Complete-TestSoftwareJob '{"Message":"Agent instructions saved.","Rows":[]}'
+				Assert-Ui ($script:actionText -ceq 'Agent instructions saved.' -and -not (Test-UiInstallInProgress)) 'Saving finishes independently of the Git preference'
+			}
 
 			# An ambiguous change must ignore the old saved preference and any old snapshot.
 			function Show-UiError {}
@@ -2156,11 +2208,25 @@ function Invoke-UiSoftwareChecks {
 	$script:testSoftwareInventory.Cached = $false
 	Start-UiSoftwareWorker Inventory
 	Complete-TestSoftwareJob (@{ Message = ''; Rows = @(); Inventory = $script:testSoftwareInventory } | ConvertTo-Json -Depth 4)
-	Assert-Ui ($codex.Tag -eq $offlineRow -and -not $codex.CanCheck -and $script:softwareGuide.Text -like '*Check for updates again*') 'a live inventory preserves read-only results until an explicit publisher check'
-	$script:checkUpdates.PerformClick()
+	Assert-Ui ($codex.Tag -eq $offlineRow -and -not $codex.CanCheck -and $script:softwareGuide.Text -like 'Verifying*') 'a returning workspace keeps offline offers read-only until revalidation'
+	$beforeLiveCheck = $script:testSoftwareStarts
+	Update-UiScheduledSoftwareCheck
+	Update-UiScheduledSoftwareCheck
+	Assert-Ui ($script:testSoftwareStarts -eq ($beforeLiveCheck + 1) -and $script:testSoftwareArgs -match '-Action Check -Background') 'the first live inventory must revalidate offline offers exactly once'
 	Complete-TestSoftwareJob $offer
+	Update-UiScheduledSoftwareCheck
+	Assert-Ui ($script:testSoftwareStarts -eq ($beforeLiveCheck + 1) -and $codex.CanCheck) 'the revalidated offer stays eligible without another publisher request'
 	Click-UpdateCheckbox $codex
 	Assert-Ui ($codex.Checked -and $codex.CanCheck) 'a fresh live publisher check enables the current offer'
+	Update-UiScheduledSoftwareCheck $script:softwareNextCheckUtc
+	Complete-TestSoftwareJob $offer
+	Assert-Ui ($codex.Checked -and $codex.CanCheck) 'the daily refresh must preserve a checked offer for the same owner and identical publisher files'
+	$changedOffer = $available.Clone()
+	$changedOffer.ReleaseToken = 'c' * 64
+	Update-UiScheduledSoftwareCheck $script:softwareNextCheckUtc
+	Complete-TestSoftwareJob (@{ Message = 'Publisher replaced a file.'; Rows = @($changedOffer) } | ConvertTo-Json -Depth 4)
+	Assert-Ui (-not $codex.Checked -and $codex.CanCheck) 'a replaced release must require a new selection'
+	Click-UpdateCheckbox $codex
 	$script:testSoftwareInventory.GuestState = 'Stopped'
 	$script:testSoftwareInventory.Cached = $true
 	Start-UiSoftwareWorker Inventory
@@ -2231,6 +2297,36 @@ function Invoke-UiSoftwareChecks {
 	Assert-Ui ($prompt -match 'Codex CLI' -and $prompt.Contains('1.1.0') -and $prompt -match 'Antigravity CLI' -and $prompt.Contains('2.0.0')) 'confirmation identifies both packages and exact versions'
 	Assert-Ui ($script:testSoftwareArgs -match '-Action Install -Id agy -Version 2\.0\.0 -ExpectedRelease b{64}$' -and -not $script:installUpdate.Enabled -and -not $script:checkUpdates.Enabled) 'batch starts with the first checked row in display order'
 	Assert-Ui ($script:softwareNote.Text -match 'Antigravity CLI.*1 of 2') 'the batch identifies its first package and progress'
+	Set-UiStatus ''
+	$widths = @($list.Columns | ForEach-Object Width) -join ','
+	$fixture = "'download 878592 1048576'; [Console]::WriteLine('fixture result')"
+	$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($fixture))
+	$stream = & $realSoftwareProcess "-NoProfile -NonInteractive -EncodedCommand $encoded" -StreamProgress
+	try {
+		$timer = [Diagnostics.Stopwatch]::StartNew()
+		while ( -not $stream.Reader.Closed -and $timer.Elapsed.TotalSeconds -lt 8 ) {
+			[Threading.Thread]::Sleep(10)
+		}
+		Assert-Ui $stream.Reader.Closed 'The private update stream reaches EOF.'
+		$script:softwareJob.Reader = $stream.Reader
+		Update-UiSoftwareJob
+		Assert-Ui ($script:statusRow.ActionText -ceq '858 KiB of 1 MiB downloaded' -and
+			$agy.SubItems[3].Text -ceq 'Downloading (83%)' -and $script:softwareJob.Report -ceq 'fixture result') 'Streamed bytes update the footer and release percentage before the install result.'
+		$script:softwareJob.Remove('Reader')
+	} finally {
+		$stream.Process.Dispose()
+	}
+	Set-UiDownloadProgress $script:softwareJob 'download 1024 1024'
+	Assert-Ui ($agy.SubItems[3].Text -ceq 'Downloaded (100%)') 'Completed downloads use the same parenthesized percentage.'
+	Set-UiDownloadProgress $script:softwareJob 'download 1024 0'
+	Assert-Ui ($script:statusRow.ActionText -ceq '1 KiB downloaded' -and $agy.SubItems[3].Text -ceq 'Downloading') 'An unknown size displays actual downloaded bytes.'
+	Set-UiDownloadProgress $script:softwareJob 'download 1234567890 100'
+	Assert-Ui ($script:statusRow.ActionText -ceq '1 KiB downloaded') 'Invalid byte reports cannot overwrite the footer.'
+	foreach ( $size in 0, 9, 999, 1000, 1024, 10239, 102399, 1023488, 999999, 1073741824 ) {
+		$digits = (Format-UiDownloadSize $size) -replace '\D', ''
+		Assert-Ui ($digits.Length -ge 1 -and $digits.Length -le 3) 'A byte figure exceeds the three-digit budget.'
+	}
+	Assert-Ui ((@($list.Columns | ForEach-Object Width) -join ',') -ceq $widths) 'Download progress moved a column divider.'
 	Start-UiSoftwareJob Install
 	Start-UiSoftwareJob Check
 	Update-UiSoftwareJob
@@ -2238,6 +2334,7 @@ function Invoke-UiSoftwareChecks {
 	Complete-TestSoftwareJob '' 1 'AGY fixture rejected by publisher.'
 	Assert-Ui ($script:testSoftwareArgs -match '-Action Install -Id codex -Version 1\.1\.0 -ExpectedRelease a{64}$' -and $script:testSoftwareStarts -eq ($beforeBatch+2)) 'an independent checked update still runs exactly once after a failed package'
 	Assert-Ui ($script:softwareNote.Text -match 'Codex CLI.*2 of 2') 'progress advances to the second package'
+	Assert-Ui ($script:statusRow.ActionText -cne '1 KiB downloaded' -and $agy.SubItems[3].Text -ceq 'Failed') 'A failed transfer cannot leave stale progress on the next package.'
 	Complete-TestSoftwareJob '{"Message":"Installed.","Rows":[]}'
 	Assert-Ui ($script:softwareJob.Action -eq 'Check' -and -not $script:installUpdate.Enabled -and $script:testSoftwareStarts -eq ($beforeBatch+3) -and $script:testSoftwareConfirmations.Count -eq ($beforeConfirm+2)) 'a mixed batch performs one post-install check without additional confirmations'
 	$current         = $available.Clone()

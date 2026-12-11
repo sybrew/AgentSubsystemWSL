@@ -5,9 +5,88 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
 $windows = Join-Path $PSScriptRoot '..\windows'
 Add-Type -Path @((Join-Path $windows 'AgentsWSL.Theme.cs'), (Join-Path $windows 'AgentsWSL.FolderGrid.cs')) -ReferencedAssemblies 'System.Windows.Forms.dll','System.Drawing.dll','System.dll','Accessibility.dll'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class TabTestInput {
+	[DllImport( "user32.dll" )]
+	public static extern IntPtr SendMessage( IntPtr window, int message, IntPtr wparam, IntPtr lparam );
+}
+'@
 . (Join-Path $PSScriptRoot '..\app\AgentsWSL.Window.ps1')
 
 function Assert-Navigation ($Condition, [string]$Message) { if ( -not $Condition ) { throw $Message } }
+
+function Test-ResizeLayout {
+
+	$initial = $script:form.ClientSize
+	$script:layoutPasses = 0
+	$script:minimizeEvents = 0
+	$layout.Add_Layout({ ++$script:layoutPasses })
+	$script:form.Add_MinimizedChanged({ ++$script:minimizeEvents })
+	[void][TabTestInput]::SendMessage( $script:form.Handle, 0x0231, 0, 0 )
+
+	try {
+		$before = $script:layoutPasses
+
+		for ( $i = 1; $i -le 40; $i++ ) {
+			$script:form.ClientSize = [Drawing.Size]::new( $initial.Width + $i, $initial.Height + $i )
+		}
+		Assert-Navigation ($script:layoutPasses -eq $before) 'Every drag notification laid out the child controls.'
+		$clock = [Diagnostics.Stopwatch]::StartNew()
+
+		while ( $script:layoutPasses -eq $before -and $clock.ElapsedMilliseconds -lt 1500 ) {
+			[Windows.Forms.Application]::DoEvents()
+			Start-Sleep -Milliseconds 8
+		}
+		Assert-Navigation ($script:layoutPasses -gt $before) 'A long drag did not update its contents.'
+		$width = $script:tabs.Width
+		$script:form.Width += 12
+	} finally {
+		[void][TabTestInput]::SendMessage( $script:form.Handle, 0x0232, 0, 0 )
+	}
+	Assert-Navigation ($script:tabs.Width -eq $width + 12) 'The last drag position was not laid out immediately.'
+	Assert-Navigation ($script:minimizeEvents -eq 0) 'Resizing invoked the minimize/restore observer.'
+	$script:form.ClientSize = $initial
+}
+
+function Get-HeaderPixels {
+
+	$tabs = $script:tabs
+	$image = [Drawing.Bitmap]::new( $tabs.Width, $tabs.Height )
+
+	try {
+		$tabs.DrawToBitmap( $image, $tabs.ClientRectangle )
+		$rect = $tabs.GetTabRect( $tabs.SelectedIndex )
+		$bits = foreach ( $y in $rect.Top..($rect.Bottom - 1) ) {
+			for ( $x = $rect.Left; $x -lt $rect.Right; $x++ ) { $image.GetPixel( $x, $y ).ToArgb() }
+		}
+
+		return ($bits -join ',')
+	} finally {
+		$image.Dispose()
+	}
+}
+
+function Test-HeaderInput {
+
+	if ( [Windows.Forms.SystemInformation]::HighContrast ) { return }
+	$tabs = $script:tabs
+	[void]$tabs.Focus()
+	[void][TabTestInput]::SendMessage( $tabs.Handle, 0x0100, [int][Windows.Forms.Keys]::Right, 0 )
+	Assert-Navigation $tabs.Focused 'Keyboard focus must remain on the tab strip.'
+	$keyboard = Get-HeaderPixels
+	$index = $tabs.SelectedIndex
+	$rect = $tabs.GetTabRect( $index )
+	$point = (($rect.Top + 5) -shl 16) -bor ($rect.Left + 5)
+	[void][TabTestInput]::SendMessage( $tabs.Handle, 0x0201, 1, $point )
+	[void][TabTestInput]::SendMessage( $tabs.Handle, 0x0202, 0, $point )
+	$pointer = Get-HeaderPixels
+	Assert-Navigation ($tabs.Focused -and $tabs.SelectedIndex -eq $index -and $pointer -cne $keyboard) 'Clicking should hide only the keyboard focus outline.'
+	[void][TabTestInput]::SendMessage( $tabs.Handle, 0x0100, [int][Windows.Forms.Keys]::Left, 0 )
+	[void][TabTestInput]::SendMessage( $tabs.Handle, 0x0100, [int][Windows.Forms.Keys]::Right, 0 )
+	Assert-Navigation ($tabs.SelectedIndex -eq $index -and (Get-HeaderPixels) -ceq $keyboard) 'Keyboard navigation did not restore the tab focus outline.'
+}
 
 function Test-HeaderLayout {
 
@@ -83,7 +162,7 @@ $script:form.ShowInTaskbar = $false
 $script:form.Opacity       = 0
 $script:tabs               = [AgentsWSL.ThemeTabControl]::new()
 $script:tabs.Dock          = 'Fill'
-$layout                    = [AgentsWSL.MainWindowLayout]::new( $script:tabs )
+$layout                    = [AgentsWSL.MainWindowLayout]::new( $script:tabs, $script:form )
 $layout.Dock               = 'Fill'
 $layout.Padding            = [Windows.Forms.Padding]::new( 8 )
 $layout.Controls.Add( $script:tabs )
@@ -100,6 +179,9 @@ try {
 	$script:form.Show()
 	[Windows.Forms.Application]::DoEvents()
 	Test-HeaderLayout
+	Test-ResizeLayout
+	Test-HeaderInput
+	$script:tabs.SelectTab('Home')
 	$script:overlap     = $false
 	$script:transitions = 0
 
@@ -201,7 +283,7 @@ try {
 			$image.Dispose()
 		}
 	}
-	'PASS  Matching light and dark headers, tab transitions, cancellation, header-only repaint and deferred resource sampling.'
+	'PASS  Light and dark headers, pointer and keyboard focus, resize throttling and final layout, tab transitions, cancellation, header-only repaint and deferred resource sampling.'
 } finally {
 	$script:resourceTimer.Dispose()
 	$script:form.Dispose()

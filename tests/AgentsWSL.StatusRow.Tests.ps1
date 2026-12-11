@@ -186,26 +186,39 @@ try {
 
 	# Pump real WinForms timers for two receipts on the same UI thread.
 	$other = [AgentsWSL.StatusRow]::new()
+	$transfer = [AgentsWSL.StatusRow]::new()
 
 	try {
 		$row.SetAction( 'Checking updates', 'Waiting for the catalog.', 'Busy' )
 		$row.ShowCopyFeedback( 'Copied the folder path' )
 		$other.ShowCopyFeedback( 'Copied the folder path' )
 		$other.SetAction( 'Update failed', 'Read the error details.', 'Error' )
+		$other.SetDownloadProgress( '42 MiB downloaded' )
+		$transfer.SetDownloadProgress( '1 MiB downloaded' )
+		$transfer.ShowCopyFeedback( 'Copied the folder path' )
+		$transfer.SetDownloadProgress( '2 MiB downloaded' )
+		Assert-Status ( $transfer.ActionText -ceq 'Copied the folder path' ) 'Download samples must preserve the active copy receipt.'
 		$row.SetAction( 'Checking updates', 'Waiting for the catalog.', 'Busy' )
 		Assert-Status ( $row.ActionText -ceq 'Copied the folder path' ) 'An unchanged background action must preserve copy feedback.'
 		$clock = [Diagnostics.Stopwatch]::StartNew()
 
-		while ( $row.ActionText -ceq 'Copied the folder path' -and $clock.ElapsedMilliseconds -lt 6000 ) {
+		while ( ($row.ActionText -ceq 'Copied the folder path' -or $transfer.ActionText -ceq 'Copied the folder path') -and $clock.ElapsedMilliseconds -lt 6000 ) {
 			[Windows.Forms.Application]::DoEvents()
 			Start-Sleep -Milliseconds 15
 		}
 		Assert-Status ( $clock.ElapsedMilliseconds -ge 2900 -and $row.ActionText -ceq 'Checking updates' -and
 			$action.AccessibleDescription -ceq 'Waiting for the catalog.' ) 'The three-second copy receipt must restore the preceding action and its details.'
 		Assert-Status ( $other.ActionText -ceq 'Update failed' ) 'An older copy receipt must never erase a newer action.'
+		Assert-Status ( $transfer.ActionText -ceq '2 MiB downloaded' ) 'When a receipt expires the footer must show the latest download sample.'
+		$other.SetAction( '', '', 'Info' )
+		Assert-Status ( $other.ActionText -ceq '42 MiB downloaded' ) 'An error must retain priority until dismissed or expired.'
+		$other.ShowCopyFeedback( 'Copied again' )
+		$other.SetDownloadProgress( '' )
+		Assert-Status ( $other.ActionText -ceq 'Copied again' ) 'Finishing a transfer must preserve newer operator feedback.'
 		Assert-Status ( $page.Bounds -eq $body ) 'A copy receipt must preserve page geometry.'
 	} finally {
 		$other.Dispose()
+		$transfer.Dispose()
 		$row.SetAction( '', '', 'Info' )
 	}
 

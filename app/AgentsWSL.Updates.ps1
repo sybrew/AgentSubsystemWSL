@@ -42,7 +42,7 @@ function Assert-AgentsStableVersion ([string] $Version) {
 	}
 }
 
-function Read-AgentsArtifactIdentity ([string]$Url, $Expected, [switch]$DateOnly) {
+function Read-AgentsArtifactIdentity ([string]$Url, $Expected, [switch]$DateOnly, [switch]$ReportProgress) {
 
 	# Current publisher endpoints serve these bytes directly. Keep HEAD and GET
 	# on the approved HTTPS origin, and bind operator trust to that representation.
@@ -86,6 +86,7 @@ function Read-AgentsArtifactIdentity ([string]$Url, $Expected, [switch]$DateOnly
 			$received = [long]0
 			$buffer   = New-Object byte[] 131072
 			$clock    = [Diagnostics.Stopwatch]::StartNew()
+			$nextReport = 0L
 
 			while ( ($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0 ) {
 				$received += $read
@@ -94,6 +95,12 @@ function Read-AgentsArtifactIdentity ([string]$Url, $Expected, [switch]$DateOnly
 					throw 'Publisher download exceeded its limits.'
 				}
 				[void]$hash.TransformBlock($buffer, 0, $read, $buffer, 0)
+
+				if ( $ReportProgress -and ($clock.ElapsedMilliseconds -ge $nextReport -or $received -eq $size) ) {
+					# Publisher trust downloads the approved bytes once here and again in Linux.
+					[Console]::WriteLine(('download {0} {1}' -f $received, (2 * $size)))
+					$nextReport = $clock.ElapsedMilliseconds + 500
+				}
 			}
 
 			if ( $received -ne $size ) {
@@ -160,7 +167,9 @@ function Get-AgentsPublisherRelease {
 					$asset[0].browser_download_url -cne $url -or $asset[0].digest -cnotmatch '^sha256:([a-f0-9]{64})$' ) {
 					throw 'A Codex Linux release asset or its SHA-256 is missing.'
 				}
-				$release.Artifacts += @{ Url = $url; Hash = $Matches[1] }
+				$artifact = @{ Url = $url; Hash = $Matches[1] }
+				if ( $asset[0].PSObject.Properties['size'] ) { $artifact.Size = [long]$asset[0].size }
+				$release.Artifacts += $artifact
 				$date = ConvertTo-AgentsReleaseDate $asset[0].updated_at
 
 				if ( $date -gt $release.Published ) {
@@ -189,7 +198,9 @@ function Get-AgentsPublisherRelease {
 			}
 			$release.Version   = $v
 			$release.Published = ConvertTo-AgentsReleaseDate $metadata.updated
-			$release.Artifacts = @(@{ Url = $manifest.url; Hash = $manifest.sha512 })
+			$artifact = @{ Url = $manifest.url; Hash = $manifest.sha512 }
+			if ( $metadata.PSObject.Properties['size'] ) { $artifact.Size = [long]$metadata.size }
+			$release.Artifacts = @($artifact)
 		}
 		'grok' {
 			$v = (Get-AgentsReleaseText 'https://x.ai/cli/stable').Trim()
@@ -237,9 +248,10 @@ function Get-AgentsPublisherRelease {
 			}
 			$digest            = $Matches[1]
 			$url               = 'https://downloads.cursor.com/aptrepo/' + $file
-			$release.Published = (Read-AgentsArtifactIdentity $url -DateOnly).Published
+			$identity          = Read-AgentsArtifactIdentity $url -DateOnly
+			$release.Published = $identity.Published
 			$release.Version   = $v
-			$release.Artifacts = @(@{ Url = $url; Hash = $digest })
+			$release.Artifacts = @(@{ Url = $url; Hash = $digest; Size = $identity.Size })
 		}
 		'antigravity' {
 			$page = Get-AgentsReleaseText 'https://antigravity.google/releases'
@@ -429,7 +441,7 @@ function Get-AgentsInstalledWindowsSoftware {
 	}
 }
 
-function Get-AgentsRunningSoftwarePaths ($Config, $Owner, [switch]$StartGuest, [string[]]$Commands) {
+function Get-AgentsRunningSoftwarePaths ($Config, $Owner, [switch]$StartGuest, [string[]]$Commands, [switch]$AfterGateUpgrade) {
 
 	if ( Test-AgentsWorkerActive ) { return @{ State = 'Busy'; Paths = @() } }
 
@@ -481,6 +493,13 @@ function Get-AgentsRunningSoftwarePaths ($Config, $Owner, [switch]$StartGuest, [
 			throw 'WSL returned an incomplete software inventory.'
 		}
 
+		# The startup inventory also upgrades an existing running workspace.
+		if ( $report.PSObject.Properties['legacyGitGate'] -and $report.legacyGitGate -is [bool] -and $report.legacyGitGate ) {
+			if ( $AfterGateUpgrade ) { throw 'The previous Git helper is still active after the workspace upgrade.' }
+			Repair-AgentsGitGate $Owner -LegacyObserved -RunningOnly
+			# A queued shutdown or toggle can change both the guest state and the reported setting.
+			return Get-AgentsRunningSoftwarePaths $Config $Owner -Commands $Commands -AfterGateUpgrade
+		}
 		$gitRestricted = if ( $report.PSObject.Properties['gitRestricted'] ) { $report.gitRestricted }
 		return @{ State = 'Running'; Paths = @($report.available); GitRestricted = $gitRestricted }
 	} finally {
@@ -570,7 +589,8 @@ function Get-AgentsSoftwareInventory ([switch]$SkipGuest, [switch]$StartGuest) {
 }
 
 function Get-AgentsSoftwareUpdates {
-	param([ValidateSet('codex', 'grok', 'grok-build', 'agy', 'antigravity')][string[]] $Id = @('codex', 'grok', 'grok-build', 'agy', 'antigravity'), [switch]$Offline)
+	param([ValidateSet('codex', 'grok', 'grok-build', 'agy', 'antigravity')][string[]] $Id = @('codex', 'grok', 'grok-build', 'agy', 'antigravity'),
+		[switch]$Offline, [switch]$ReportPublisherPhase)
 
 	$defaults = Import-PowerShellDataFile -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'config\sandbox.psd1')
 	$lock     = Import-PowerShellDataFile -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'config\AgentsWSL.Software.lock.psd1')
@@ -589,7 +609,8 @@ function Get-AgentsSoftwareUpdates {
 	$ownerPath = Get-AgentsOwnerPath
 	$ownerId   = if ( [IO.File]::Exists($ownerPath) ) { ([IO.File]::ReadAllText($ownerPath) | ConvertFrom-Json).Id } else { '' }
 
-	foreach ( $key in $Id ) {
+	# Finish all guest work before contacting publishers. The UI can cancel the network phase on exit or shutdown.
+	$rows = foreach ( $key in $Id ) {
 		$row = [ordered]@{ Id = $key; Name = $names[$key]; Current = $current[$key]; Latest = ''; Status = 'Unavailable'; Message = ''; Artifacts = @()
 			PublishedUtc = ''; AgeText = ''; IsRecent = $false; IsPublisherTrustRequired = $false; ReleaseToken = '' }
 
@@ -605,16 +626,35 @@ function Get-AgentsSoftwareUpdates {
 
 				if ( -not $Offline -and (Test-AgentsPendingActivation $saved $key) -and [version]$saved.PendingVersion -gt [version]$row.Current ) {
 					$row.Current = $saved.PendingVersion
+				} elseif ( $Offline -and $saved.PSObject.Properties['PendingVersion'] ) {
+					$row.Current = 'Unverified'
 				}
 			}
+		} catch {
+			$row.Message = $_.Exception.Message
+		}
+		$row
+	}
+
+	if ( $ReportPublisherPhase ) {
+		[Console]::WriteLine('publishers-only')
+	}
+
+	foreach ( $row in $rows ) {
+		$key = $row.Id
+
+		if ( $row.Message ) {
+			[pscustomobject]$row
+			continue
+		}
+		try {
 			$r                            = Get-AgentsPublisherRelease $key
 			$row.Latest                   = $r.Version
 			$row.IsPublisherTrustRequired = $r.IsPublisherTrustRequired
 
-			if ( $Offline -and $saved -and $saved.PSObject.Properties['PendingVersion'] ) {
-				$row.Current = 'Unverified'
+			if ( $row.Current -ceq 'Unverified' ) {
 				$row.Status  = 'Check installation'
-				$row.Message = 'Start agents and check again to see which version the last installation activated.'
+				$row.Message = 'The installed version will be verified when agents starts.'
 				[pscustomobject]$row
 				continue
 			}
@@ -666,7 +706,7 @@ function Get-AgentsSoftwareUpdates {
 
 function Install-AgentsSoftwareUpdate {
 	param([Parameter(Mandatory)][ValidateSet('codex', 'agy', 'grok', 'grok-build', 'antigravity')][string] $Id, [Parameter(Mandatory)][string] $Version,
-		  [string] $ExpectedRelease, [switch] $AllowRecent, [switch] $AllowPublisherTrust)
+		  [string] $ExpectedRelease, [switch] $AllowRecent, [switch] $AllowPublisherTrust, [switch] $ReportProgress)
 
 	Assert-AgentsStableVersion $Version
 	$guard = Enter-AgentsWorker
@@ -710,10 +750,10 @@ function Install-AgentsSoftwareUpdate {
 			}
 
 			foreach ( $artifact in $row.Artifacts ) {
-				$artifact.Hash = Read-AgentsArtifactIdentity $artifact.Url $artifact
+				$artifact.Hash = Read-AgentsArtifactIdentity $artifact.Url $artifact -ReportProgress:$ReportProgress
 			}
 		}
-		$request    = @{ Id = $Id; Version = $Version; Artifacts = $row.Artifacts } | ConvertTo-Json -Depth 5 -Compress
+		$request    = @{ Id = $Id; Version = $Version; Artifacts = $row.Artifacts; ReportProgress = [bool]$ReportProgress } | ConvertTo-Json -Depth 5 -Compress
 		$data       = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($request))
 		$scriptText = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) 'guest\activate-agent-update.py'))
 
@@ -725,7 +765,7 @@ function Install-AgentsSoftwareUpdate {
 		$fingerprint = Get-AgentsReleaseFingerprint $hashes
 		$intent      = @{ Owner = $owner.Id; Version = $row.Current; PendingVersion = $Version; Fingerprint = $fingerprint }
 		Write-AgentsAtomicText $path ($intent | ConvertTo-Json)
-		Invoke-WslRoot ("set -eu`ncd /`n/usr/bin/python3 -I - '$data' <<'AGENTS_UPDATE_PY'`n" + $scriptText + "`nAGENTS_UPDATE_PY`n") -RegistrationId $owner.Id
+		Invoke-WslRoot ("set -eu`ncd /`n/usr/bin/python3 -I - '$data' <<'AGENTS_UPDATE_PY'`n" + $scriptText + "`nAGENTS_UPDATE_PY`n") -RegistrationId $owner.Id -ForwardDownloadProgress:$ReportProgress
 
 		try {
 			Write-AgentsAtomicText $path (@{ Owner = $owner.Id; Version = $Version } | ConvertTo-Json)

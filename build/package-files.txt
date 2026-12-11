@@ -22,6 +22,7 @@ app/AgentsWSL.EditorWorker.ps1
 app/AgentsWSL.ExplorerLaunch.ps1
 app/AgentsWSL.ExplorerMenu.ps1
 app/AgentsWSL.ExplorerShareDialog.ps1
+app/AgentsWSL.FirstRun.ps1
 app/AgentsWSL.GitPolicy.ps1
 app/AgentsWSL.HomeWindow.ps1
 app/AgentsWSL.ModernMenu.ps1
@@ -54,12 +55,17 @@ assets/GitHubSponsors.png
 assets/Octicons-LICENSE.txt
 build/Build-Launcher.ps1
 build/Compile-Explorer.cmd
+build/Compile-Msi.cmd
 build/draft.py
 build/ExplorerHost.cpp
 build/ExplorerPackage.xml
 build/Export-ReadmeImages.ps1
 build/install.py
+build/Invoke-NativeCompiler.ps1
 build/MsiCleanup.cs
+build/MsiTrayHandoff.cs
+build/MsiRuntimeCheck.cpp
+build/MsiSshAdapter.h
 build/New-AgentsIcon.ps1
 build/New-ExplorerPackage.ps1
 build/New-ReleaseMsi.ps1
@@ -153,9 +159,11 @@ tests/AgentsWSL.WindowPlacement.Tests.ps1
 tests/AgentsWSL.WorkspacePower.Tests.ps1
 tests/AgentsWSL.WorkspacePowerWindow.Tests.ps1
 tests/AgentsWSL.WslEnvironment.Tests.ps1
+tests/policy-recorder.c
 tests/Test-DisposableDistro.ps1
 tests/Test-ExplorerCommands.py
 tests/Test-ExplorerPackage.py
+tests/Test-InstalledAgentInstructions.py
 tests/Test-LateDrive.ps1
 tests/Test-LegacyUpgrade.ps1
 tests/Test-LiveFolderAddition.sh
@@ -173,6 +181,7 @@ windows/AgentsWSL.FolderDialog.cs
 windows/AgentsWSL.FolderGrid.cs
 windows/AgentsWSL.FolderPath.cs
 windows/AgentsWSL.ResourceCharts.cs
+windows/AgentsWSL.SetupLaunch.cs
 windows/AgentsWSL.StatusRow.cs
 windows/AgentsWSL.TelemetryReader.cs
 windows/AgentsWSL.Theme.cs

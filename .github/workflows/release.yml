@@ -34,6 +34,8 @@ jobs:
           sudo python3 -IB tests/AgentsWSL.FolderMounts.Tests.py \
             FolderMountTests.test_setup_reserves_only_empty_protected_linux_directories
           sudo python3 -IB tests/AgentsWSL.Profile.Tests.py
+          # Check real Linux credentials using a temporary package and an inert executable.
+          sudo python3 -IB tests/AgentsWSL.GitPolicy.Tests.py GateCredentialTests
 
   windows:
     if: github.event_name == 'workflow_dispatch' || github.event.created

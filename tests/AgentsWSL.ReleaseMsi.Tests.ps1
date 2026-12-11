@@ -47,6 +47,23 @@ function Get-DbValue( $Database, [string] $Sql ) {
 	}
 }
 
+function Get-FixtureFile( $Database, [string] $FileName ) {
+
+	$view = $Database.OpenView( 'SELECT `File`, `Component_`, `FileName` FROM `File`' )
+	[void] $view.Execute()
+	try {
+		while ( $record = $view.Fetch() ) {
+			if ( $record.StringData(3).EndsWith( '|' + $FileName, [StringComparison]::Ordinal ) ) {
+				return @{ Id = $record.StringData(1); Component = $record.StringData(2) }
+			}
+		}
+		throw "Missing package file $FileName."
+	} finally {
+		[void] $view.Close()
+		[void] [Runtime.InteropServices.Marshal]::FinalReleaseComObject( $view )
+	}
+}
+
 function Invoke-DbQuery( $Database, [string] $Sql ) {
 
 	$view = $Database.OpenView( $Sql )
@@ -55,14 +72,51 @@ function Invoke-DbQuery( $Database, [string] $Sql ) {
 	[void] [Runtime.InteropServices.Marshal]::FinalReleaseComObject( $view )
 }
 
-function Invoke-Installer( [string] $Options, [int] $Expected = 0 ) {
+# Drive the Windows Installer Cancel button against the private package without desktop automation.
+function Test-CancelInstall( [string] $Fixture, [string] $Directory ) {
+
+	Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CancelMsiFixture {
+	delegate int Handler( IntPtr context, uint type, IntPtr message );
+	[DllImport( "msi", CharSet = CharSet.Unicode )]
+	static extern IntPtr MsiSetExternalUI( Handler callback, uint filter, IntPtr context );
+	[DllImport( "msi" )]
+	static extern uint MsiSetInternalUI( uint level, IntPtr owner );
+	[DllImport( "msi", CharSet = CharSet.Unicode )]
+	static extern uint MsiInstallProduct( string package, string properties );
+
+	public static uint Run( string package, string directory ) {
+		const uint Progress = 1u << 10;
+		Handler cancel = delegate { return 2; }; // IDCANCEL on a progress message
+		uint previous = MsiSetInternalUI( 2, IntPtr.Zero );
+		MsiSetExternalUI( cancel, Progress, IntPtr.Zero );
+		try {
+			return MsiInstallProduct( package, "REBOOT=ReallySuppress INSTALLDIR=\"" + directory + "\"" );
+		} finally {
+			MsiSetExternalUI( null, 0, IntPtr.Zero );
+			MsiSetInternalUI( previous, IntPtr.Zero );
+			GC.KeepAlive( cancel );
+		}
+	}
+}
+'@
+	Assert-Msi ( [CancelMsiFixture]::Run( $Fixture, $Directory ) -eq 1602 ) 'expected Windows Installer to report user cancellation'
+	Assert-Msi ( @(Get-ChildItem -LiteralPath $Directory -Filter 'started-*').Count -eq 0 ) 'canceling setup opened the app'
+}
+
+function Invoke-Installer( [string] $Options, [int] $Expected = 0, [string] $BusyMessage ) {
 
 	$log     = Join-Path $work ( [guid]::NewGuid().ToString( 'N' ) + '.log' )
 	$elapsed = [Diagnostics.Stopwatch]::StartNew()
+	$script:lastInstallerLog = $log
 
 	# Windows Installer serializes transactions across the whole machine.
 	do {
-		$run = Start-Process -FilePath "$env:SystemRoot/System32/msiexec.exe" -WindowStyle Hidden -Wait -PassThru -ArgumentList "$Options /qn /norestart /l*v `"$log`""
+		$run = Start-Process -FilePath "$env:SystemRoot/System32/msiexec.exe" -WindowStyle Hidden -PassThru -ArgumentList "$Options /qn /norestart /l*v `"$log`""
+
+		[void] $run.WaitForExit()
 
 		if ( $run.ExitCode -ne 1618 -or $elapsed.Elapsed.TotalSeconds -ge 90 ) { break }
 		Start-Sleep -Seconds 3
@@ -76,6 +130,132 @@ function Invoke-Installer( [string] $Options, [int] $Expected = 0 ) {
 	if ( $Options.Contains( 'TESTROLLBACK=1' ) ) {
 		Assert-Msi ( Select-String -LiteralPath $log -SimpleMatch 'Test rollback' -Quiet ) 'the installer failed before reaching the rollback injection'
 	}
+
+	if ( $BusyMessage ) {
+		Assert-Msi ( Select-String -LiteralPath $log -SimpleMatch $BusyMessage -Quiet ) 'missing instructions for releasing the busy file'
+		Assert-Msi ( -not ( Select-String -LiteralPath $log -Pattern '^Action start .*: InstallInitialize\.' -Quiet ) ) 'a locked runtime should be reported before the installation transaction'
+	}
+}
+
+# In every MSI fixture the packaged entry script is installed under a different name.
+# The real launcher always finds this inert script, including on fresh install and repair.
+function Initialize-FixtureTray( [string] $Directory ) {
+
+	[void] [IO.Directory]::CreateDirectory( $Directory )
+	$script = @'
+param( [switch] $Startup )
+$ErrorActionPreference = 'Stop'
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$elevated = [Security.Principal.WindowsPrincipal]::new( $identity ).IsInRole( [Security.Principal.WindowsBuiltInRole]::Administrator )
+$launch = "$Startup $($identity.User.Value) $elevated"
+$ready = Join-Path $PSScriptRoot "started-$PID"
+$stop  = Join-Path $PSScriptRoot 'finish-fixture'
+$limit = [Diagnostics.Stopwatch]::StartNew()
+if ( Test-Path -LiteralPath ( Join-Path $PSScriptRoot 'legacy-tray' ) ) {
+	Add-Type -AssemblyName System.Windows.Forms
+	$form = [Windows.Forms.Form]::new()
+	$form.Text = 'AgentSubSystem'
+	$form.ShowInTaskbar = $false
+	$form.Opacity = 0
+	$form.Add_FormClosing({
+		param($sender,$eventArgs)
+		if ( $eventArgs.CloseReason -eq 'UserClosing' ) { $eventArgs.Cancel = $true; $sender.Hide() }
+	})
+	$timer = [Windows.Forms.Timer]::new()
+	$timer.Interval = 250
+	$timer.Add_Tick({
+		if ( (Test-Path -LiteralPath $stop) -or $limit.Elapsed.TotalMinutes -gt 3 ) { [Windows.Forms.Application]::Exit() }
+	})
+	$timer.Start()
+	[void] $form.Handle
+	[IO.File]::WriteAllText( $ready, $launch )
+	[Windows.Forms.Application]::Run( $form )
+	$form.Dispose()
+	$timer.Dispose()
+} else {
+	$event = [Threading.EventWaitHandle]::new( $false, [Threading.EventResetMode]::AutoReset, "Local\AgentSubSystem.Setup.Close.$PID" )
+	try {
+		[IO.File]::WriteAllText( $ready, $launch )
+		while ( -not (Test-Path -LiteralPath $stop) -and $limit.Elapsed.TotalMinutes -lt 3 ) {
+			if ( $event.WaitOne( 150 ) ) { break }
+		}
+	} finally { $event.Dispose() }
+}
+[IO.File]::WriteAllText( ( Join-Path $PSScriptRoot "closed-$PID" ), '' )
+'@
+	[IO.File]::WriteAllText( ( Join-Path $Directory 'AgentsWSL.ps1' ), $script )
+}
+
+function Wait-FixtureTray( [string] $Directory, [int] $Count, [int] $Previous = 0, [switch] $Manual ) {
+
+	$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+	$elevated = $Manual -and [Security.Principal.WindowsPrincipal]::new( $identity ).IsInRole( [Security.Principal.WindowsBuiltInRole]::Administrator )
+	$expected = "False $($identity.User.Value) $elevated"
+	$elapsed = [Diagnostics.Stopwatch]::StartNew()
+	do {
+		$starts = @( Get-ChildItem -LiteralPath $Directory -Filter 'started-*' -File )
+		$active = @( $starts | Where-Object { -not [IO.File]::Exists( ( Join-Path $Directory ( $_.Name -replace '^started-', 'closed-' ) ) ) } )
+		if ( $starts.Count -eq $Count -and $active.Count -eq 1 ) {
+			$childId = [int] $active[0].Name.Substring(8)
+			if ( $childId -ne $Previous -and [IO.File]::ReadAllText( $active[0].FullName ) -ceq $expected ) {
+				return $childId
+			}
+		}
+		Start-Sleep -Milliseconds 100
+	} while ( $elapsed.Elapsed.TotalSeconds -lt 15 )
+
+	Select-String -LiteralPath $script:lastInstallerLog -Pattern 'Action .* (CloseRunningTray|CheckRuntimeFiles|OpenInstalledApp)\.|Skipping action: OpenInstalledApp' | ForEach-Object { Write-Warning $_.Line }
+	throw "Expected one new visible, non-elevated launcher for the installing account on launch $Count. Found $($starts.Count) starts and $($active.Count) unclosed receipts."
+}
+
+function Stop-FixtureTray( [string] $Directory ) {
+
+	if ( -not [IO.Directory]::Exists( $Directory ) ) { return }
+	[IO.File]::WriteAllText( ( Join-Path $Directory 'finish-fixture' ), '' )
+	$elapsed = [Diagnostics.Stopwatch]::StartNew()
+	while ( $true ) {
+		$pending = @( Get-ChildItem -LiteralPath $Directory -Filter 'started-*' | Where-Object {
+			$childId = $_.Name.Substring( 8 )
+			-not [IO.File]::Exists( ( Join-Path $Directory "closed-$childId" ) ) -and ( Get-Process -Id $childId -ErrorAction SilentlyContinue )
+		} )
+		if ( -not $pending.Count ) { return }
+		if ( $elapsed.Elapsed.TotalSeconds -gt 10 ) { throw 'Fixture tray did not release its executable.' }
+		Start-Sleep -Milliseconds 100
+	}
+}
+
+function Start-FixtureTransport( [string] $Directory ) {
+
+	$code = @'
+using System;
+public static class Echo {
+	public static void Main() {
+		string line;
+		while ( ( line = Console.ReadLine() ) != null ) Console.WriteLine( line );
+	}
+}
+'@
+	$source = Join-Path $work 'Echo.cs'
+	$testExe = Join-Path $work 'Echo.exe'
+	[IO.File]::WriteAllText( $source, $code )
+	& "$env:SystemRoot/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /nologo /target:exe /platform:x64 "/out:$testExe" $source | Out-Null
+	Assert-Msi ($LASTEXITCODE -eq 0) 'could not build the local transport fixture'
+	$adapter = Join-Path $Directory 'AgentsWSL-OpenSSH.exe'
+	[IO.File]::Copy( $testExe, $adapter, $true )
+	$start = [Diagnostics.ProcessStartInfo]::new( $adapter )
+	$start.UseShellExecute = $false
+	$start.CreateNoWindow = $true
+	$start.RedirectStandardInput = $start.RedirectStandardOutput = $true
+
+	return [Diagnostics.Process]::Start( $start )
+}
+
+function Assert-FixtureRoundTrip( $Process, [string] $Line ) {
+
+	$Process.StandardInput.WriteLine( $Line )
+	$Process.StandardInput.Flush()
+	$reply = $Process.StandardOutput.ReadLineAsync()
+	Assert-Msi ( $reply.Wait(5000) -and $reply.Result -ceq $Line ) 'the ongoing session stopped responding during the upgrade'
 }
 
 function New-TestId {
@@ -190,20 +370,13 @@ function New-FixtureMsi( $Name, $Number, $Product, $Source = $package ) {
 			Invoke-DbQuery $db "DELETE FROM ``LaunchCondition`` WHERE ``Description``='Install AgentSubSystem for the current user on Windows 11 x64.'"
 		}
 
+		# Keep every real launcher and install action; put the production script aside
+		# so successful auto-launches can only reach the inert, test-owned tray.
+		$entry = ( Get-FixtureFile $db 'AgentsWSL.ps1' ).Id
+		Invoke-DbQuery $db "UPDATE ``File`` SET ``FileName``='FXENTRY|Fixture.Payload.ps1' WHERE ``File``='$entry'"
+
 		if ( $Name -ceq 'new' ) {
-			$readme = $null
-			$view   = $db.OpenView( 'SELECT `FileName`, `Component_` FROM `File`' )
-			[void] $view.Execute()
-
-			while ( $record = $view.Fetch() ) {
-				if ( $record.StringData(1).EndsWith( '|README.md' ) ) {
-					$readme = $record.StringData(2)
-					break
-				}
-			}
-
-			[void] $view.Close()
-			Assert-Msi $readme 'missing README file in upgrade fixture'
+			$readme = ( Get-FixtureFile $db 'README.md' ).Component
 
 			# One file changes its destination in the upgrade fixture. Give it a new component.
 			Invoke-DbQuery $db "UPDATE ``File`` SET ``FileName``='TESTNEW|README.UpdateTest.md' WHERE ``Component_``='$readme'"
@@ -275,6 +448,7 @@ try {
 		$sentinel     = Join-Path $location 'operator-file.txt'
 		$products     = @( $oldProduct, $newProduct )
 		$priorBuild   = $package
+		$expectedAdapter = ( Get-FileHash -LiteralPath ( Join-Path $payload 'AgentsWSL-OpenSSH.exe' ) ).Hash
 
 		if ( $SameVersionMsiPath ) {
 			$priorBuild = ( Get-Item -LiteralPath $SameVersionMsiPath ).FullName
@@ -288,6 +462,13 @@ try {
 				[void] [Runtime.InteropServices.Marshal]::FinalReleaseComObject( $priorDb )
 			}
 
+			# Independently compiled releases can carry different, equally versioned executables.
+			$priorImage = Join-Path $work 'comparison-image'
+			Invoke-Installer "/a `"$priorBuild`" TARGETDIR=`"$priorImage`""
+			$priorAdapters = @( Get-ChildItem -LiteralPath $priorImage -Filter 'AgentsWSL-OpenSSH.exe' -File -Recurse )
+			Assert-Msi ( $priorAdapters.Count -eq 1 ) 'comparison build is missing its adapter'
+			$expectedAdapter = ( Get-FileHash -LiteralPath $priorAdapters[0].FullName ).Hash
+
 			$setup      = ( Get-Item -LiteralPath $SetupPath ).FullName
 			$launcher   = [Reflection.Assembly]::Load( [IO.File]::ReadAllBytes( $setup ) ).GetType( 'SetupLauncher', $true )
 			$options    = $launcher.GetMethod( 'GetInstallerArguments', [Reflection.BindingFlags]'Static,NonPublic' )
@@ -299,18 +480,67 @@ try {
 
 		$first = New-FixtureMsi 'old' '0.0.1' $oldProduct
 		$next  = New-FixtureMsi 'new' '0.0.2' $newProduct $priorBuild
+		Initialize-FixtureTray $location
+		$other = Join-Path $work 'another install'
+		Initialize-FixtureTray $other
+		$legacy = Join-Path $location 'legacy-tray'
+		[IO.File]::WriteAllText( $legacy, '' )
 		$cleaned = $false
 		[GC]::Collect()
 		[GC]::WaitForPendingFinalizers()
 
 		try {
+			$adapter = Join-Path $location 'AgentsWSL-OpenSSH.exe'
+			[IO.File]::WriteAllText( $adapter, 'held by another program' )
+			$locked = [IO.File]::OpenRead( $adapter )
+			try {
+				Invoke-Installer "/i `"$first`" INSTALLDIR=`"$location`"" 1603 'Setup could not replace the SSH adapter'
+				Assert-Msi ( $installer.ProductState( $oldProduct ) -eq -1 ) 'a blocked install registered the app'
+				Assert-Msi ( [IO.File]::ReadAllText( $adapter ) -ceq 'held by another program' ) 'a blocked install changed the locked file'
+			} finally { $locked.Dispose() }
+			[IO.File]::Delete( $adapter )
+
+			Test-CancelInstall $first $location
 			Invoke-Installer "/i `"$first`" INSTALLDIR=`"$location`""
+			$launches = 1
+			$childId = Wait-FixtureTray $location $launches
+			[IO.File]::Delete( $legacy )
 			Assert-Msi ( [IO.File]::Exists( $shortcut ) ) 'installer did not create its Start shortcut'
 			[IO.File]::WriteAllText( $sentinel, 'operator-owned' )
 			[IO.File]::Delete( ( Join-Path $location 'Setup.cmd' ) )
 			Invoke-Installer "/fa `"$first`" INSTALLDIR=`"$location`""
 			Assert-Msi ( [IO.File]::Exists( ( Join-Path $location 'Setup.cmd' ) ) ) 'repair failed to restore a missing file'
-			Invoke-Installer "/i `"$next`" INSTALLDIR=`"$location`""
+			$childId = Wait-FixtureTray $location (++$launches) $childId
+			$maintenance = "/i `"$first`" INSTALLDIR=`"$location`""
+			Invoke-Installer "$maintenance REINSTALL=ALL AGENTSUBSYSTEM_DEFEROPEN=1"
+			Assert-Msi ( [IO.File]::Exists( ( Join-Path $location "closed-$childId" ) ) -and
+				@(Get-ChildItem -LiteralPath $location -Filter 'started-*').Count -eq $launches ) 'source setup must defer opening until provisioning finishes'
+			Invoke-Installer $maintenance
+			$childId = Wait-FixtureTray $location (++$launches) $childId
+			$upgradeArgs = "/i `"$next`" INSTALLDIR=`"$location`""
+			[IO.File]::Copy( ( Join-Path $location 'AgentsWSL.exe' ), ( Join-Path $other 'AgentsWSL.exe' ) )
+			$unrelated = Start-Process -FilePath ( Join-Path $other 'AgentsWSL.exe' ) -WindowStyle Hidden -PassThru
+
+			try {
+				$null = Wait-FixtureTray $other 1 -Manual
+				$transport = Start-FixtureTransport $location
+				try {
+					Assert-FixtureRoundTrip $transport 'before'
+					Invoke-Installer $upgradeArgs
+					Assert-FixtureRoundTrip $transport 'after'
+					$childId = Wait-FixtureTray $location (++$launches) $childId
+					Assert-Msi ( -not $unrelated.HasExited ) 'upgrading one installation closed a launcher in another directory'
+					Assert-Msi ( (Get-FileHash -LiteralPath $adapter).Hash -ceq $expectedAdapter ) 'new sessions would still use the old adapter'
+					Write-Output 'PASS  Fresh install, repair and upgrade open the app; the previous transport still exchanges data on the same connection.'
+				} finally {
+					$transport.StandardInput.Close()
+					Assert-Msi ( $transport.WaitForExit( 10000 ) ) 'inert session failed to finish'
+					$transport.Dispose()
+				}
+			} finally {
+				Stop-FixtureTray $other
+				$unrelated.Dispose()
+			}
 			Assert-Msi ( $installer.ProductState( $oldProduct ) -eq -1 -and $installer.ProductState( $newProduct ) -eq 5 ) 'major upgrade failed to replace the old product'
 			Assert-Msi ( ( Test-Path -LiteralPath ( Join-Path $location 'README.UpdateTest.md' ) ) -and
 				-not ( Test-Path -LiteralPath ( Join-Path $location 'README.md' ) ) ) 'upgrade did not replace the old application files'
@@ -320,11 +550,13 @@ try {
 				$install = $options.Invoke( $null, @( [string] $rebuilt ) )
 				Assert-Msi ( $install -ceq "/i `"$rebuilt`"" ) 'setup chose repair for an independent build'
 				Invoke-Installer "$install INSTALLDIR=`"$location`" TESTROLLBACK=1" 1603
+				Assert-Msi ( @(Get-ChildItem -LiteralPath $location -Filter 'started-*').Count -eq $launches ) 'rolling back an upgrade launched an app'
 				Assert-Msi ( $installer.ProductState( $newProduct ) -eq 5 -and $installer.ProductState( $rebuiltId ) -eq -1 -and
 					[IO.File]::Exists( ( Join-Path $location 'README.UpdateTest.md' ) ) -and
 					-not [IO.File]::Exists( ( Join-Path $location 'README.md' ) ) ) 'a failed rebuild did not restore the previous installation'
 
 				Invoke-Installer "$install INSTALLDIR=`"$location`""
+				$childId = Wait-FixtureTray $location (++$launches) $childId
 				$current = $rebuiltId
 				Assert-Msi ( $installer.ProductState( $newProduct ) -eq -1 -and $installer.ProductState( $current ) -eq 5 ) 'same-version upgrade failed to replace the first build'
 				Assert-Msi ( [IO.File]::Exists( ( Join-Path $location 'README.md' ) ) -and
@@ -332,6 +564,7 @@ try {
 
 				foreach ( $file in $files ) {
 					$target = Join-Path $location ( $file.FullName.Substring( $payload.Length + 1 ) )
+					if ( $file.DirectoryName -eq $payload -and $file.Name -ceq 'AgentsWSL.ps1' ) { $target = Join-Path $location 'Fixture.Payload.ps1' }
 					Assert-Msi ( ( Get-FileHash -LiteralPath $target ).Hash -ceq ( Get-FileHash -LiteralPath $file.FullName ).Hash ) "rebuild left a stale $($file.Name)"
 				}
 
@@ -348,6 +581,7 @@ try {
 				$code      = $installer.ProductInfo( $current, 'PackageCode' )
 				[IO.File]::Delete( $setupFile )
 				Invoke-Installer "$repair INSTALLDIR=`"$location`""
+				$childId = Wait-FixtureTray $location (++$launches) $childId
 				Assert-Msi ( ( Get-FileHash -LiteralPath $setupFile ).Hash -ceq $expected -and
 					$installer.ProductInfo( $current, 'PackageCode' ) -eq $code ) 'reinstall failed to restore the file and retain the same package'
 				Write-Output 'PASS  Independent same-version MSI builds, rollback, setup cache and cross-directory reinstall.'
@@ -356,11 +590,14 @@ try {
 			Invoke-Installer "/i `"$first`" INSTALLDIR=`"$location`"" 1603
 			Assert-Msi ( $installer.ProductState( $current ) -eq 5 -and [IO.File]::Exists( $shortcut ) ) 'the rejected downgrade damaged the installed build'
 			Invoke-Installer "/x $current INSTALLDIR=`"$location`""
+			Assert-Msi ( @(Get-ChildItem -LiteralPath $location -Filter 'started-*').Count -eq $launches ) 'a failed upgrade, downgrade or uninstall opened an extra app'
 			Assert-Msi ( -not [IO.File]::Exists( $shortcut ) ) 'Start shortcut survived uninstall'
 			Assert-Msi ( -not [IO.File]::Exists( ( Join-Path $location 'AgentsWSL.exe' ) ) ) 'application file survived uninstall'
+			Assert-Msi ( -not [IO.Directory]::Exists( ( Join-Path $location '.agentswsl-ssh-update' ) ) ) 'the released adapter backup survived uninstall'
 			Assert-Msi ( [IO.File]::ReadAllText( $sentinel ) -ceq 'operator-owned' ) 'uninstall removed an unrelated file'
 			Write-Output 'PASS  Isolated MSI install, repair, upgrade, downgrade rejection and uninstall.'
 		} finally {
+			Stop-FixtureTray $location
 			foreach ( $product in $products ) {
 				if ( $installer.ProductState( $product ) -in 1, 5 ) {
 					Invoke-Installer "/x $product INSTALLDIR=`"$location`""

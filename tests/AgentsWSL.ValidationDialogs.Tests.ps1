@@ -26,6 +26,111 @@ function Get-DialogGeometry ($Form, $Editor, $Save, $Cancel) {
 		$Save.RectangleToScreen($Save.ClientRectangle), $Cancel.RectangleToScreen($Cancel.ClientRectangle)) -join '|'
 }
 
+function Test-FirstRunWindow {
+
+	function Start-UiWorkspaceSetup { ++$script:setupRequests }
+	$script:setupRequests = 0
+	$script:setupClose = [Threading.AutoResetEvent]::new($false)
+	$script:showWindow = [Threading.AutoResetEvent]::new($false)
+	$timer = [Windows.Forms.Timer]::new()
+
+	try {
+		$timer.Interval = 80
+		$timer.Add_Tick({
+			param( $sender, $eventArgs )
+			$welcome = [Windows.Forms.Application]::OpenForms['WorkspaceSetup']
+			if ( -not $welcome ) { return }
+			$sender.Stop()
+			if ( $operatorClick ) { $welcome.AcceptButton.PerformClick() }
+			else { [void]$script:setupClose.Set() }
+		})
+		foreach ( $operatorClick in $false, $true ) {
+			$timer.Start()
+			Show-UiFirstRun
+			Assert-Dialog ($script:setupRequests -eq [int]$operatorClick) 'Only choosing Set up workspace should start provisioning.'
+		}
+	} finally {
+		$timer.Dispose()
+		$script:setupClose.Dispose()
+		$script:showWindow.Dispose()
+	}
+}
+
+function Test-PublisherDialog {
+
+	$url     = 'https://downloads.example.invalid/' + ('artifacts/' * 15) + 'build'
+	$entries = foreach ( $package in 'A', 'B' ) {
+		[pscustomobject]@{
+			Name = "Fixture $package"; Latest = '1.0.1'; AgeText = '2 hours'; IsRecent = $true
+			IsPublisherTrustRequired = $true
+			Artifacts = @([pscustomobject]@{ Url = "$url-$package"; Size = 8192; ETag = "fixture-$package" })
+		}
+	}
+	$timer        = [Windows.Forms.Timer]::new()
+	$script:issue = ''
+
+	try {
+		$timer.Interval = 50
+		$timer.Add_Tick({
+			param( $sender, $eventArgs )
+			$dialog = $script:recentUpdateDialog
+
+			if ( -not $dialog -or -not $dialog.Visible ) { return }
+			$sender.Stop()
+
+			try {
+				$dialog.Opacity = 0
+				$area        = [Windows.Forms.Screen]::GetWorkingArea( $dialog )
+				$viewport    = $dialog.Controls.Find( 'UpdateViewport', $true )[0]
+				$body        = $viewport.Controls['UpdateContent']
+				$summary     = $body.GetControlFromPosition( 0, 0 )
+				$files       = $body.Controls['PublisherFileDetails']
+				$install     = $dialog.Controls.Find( 'ConfirmRecentSoftware', $true )[0]
+				$cancel      = $dialog.CancelButton
+				$constrained = [Drawing.Rectangle]::new( $area.Left, $area.Top, 320, 260 )
+				Assert-Dialog ($area.Contains( $dialog.Bounds ) -and $dialog.MinimumSize.Height -gt 0) 'The update prompt must fit its monitor on first opening.'
+
+				foreach ( $workArea in $area, $constrained, $area ) {
+					Set-UiUpdateDialogSize $dialog $workArea
+					$dialog.PerformLayout()
+					[Windows.Forms.Application]::DoEvents()
+					Assert-Dialog ($workArea.Contains( $dialog.Bounds )) 'Update prompt exceeds the working area.'
+					Assert-Dialog (-not $viewport.HorizontalScroll.Visible) 'Update prompt scrolls horizontally.'
+					$client = $dialog.RectangleToScreen( $dialog.ClientRectangle )
+					$footer = $install.PointToScreen( [Drawing.Point]::Empty )
+
+					foreach ( $button in $install, $cancel ) {
+						Assert-Dialog ($client.Contains( $button.Parent.RectangleToScreen( $button.Bounds ) )) 'An update action is clipped.'
+					}
+					$required = $summary.GetPreferredSize( [Drawing.Size]::new( $summary.Width, 0 ) )
+					Assert-Dialog ($required.Height -le $summary.Height) 'The update instructions are clipped.'
+					Assert-Dialog ($files.ClientSize.Height -ge 4 * $files.Font.Height -and $files.Width -le $viewport.ClientSize.Width) 'Publisher download details are clipped.'
+
+					if ( $workArea -eq $constrained ) {
+						Assert-Dialog $viewport.VerticalScroll.Visible 'A short work area must scroll the update details.'
+						$viewport.ScrollControlIntoView( $files )
+						$visible = $viewport.RectangleToScreen( $viewport.ClientRectangle )
+						Assert-Dialog ($visible.IntersectsWith( $body.RectangleToScreen( $files.Bounds ) )) 'The publisher files must be reachable by scrolling.'
+						Assert-Dialog ($footer -eq $install.PointToScreen( [Drawing.Point]::Empty )) 'Scrolling publisher files moved the install action.'
+					}
+				}
+				Assert-Dialog ($files.ReadOnly -and $files.Text.Contains( "$url-A" ) -and $files.Text.Contains( 'ETag fixture-B' )) 'The complete publisher identities must remain available to copy.'
+				Assert-Dialog ($cancel -eq $dialog.AcceptButton) 'Update confirmation must default to Cancel.'
+				$cancel.PerformClick()
+			} catch {
+				$script:issue = $_.Exception.Message
+				$dialog.DialogResult = 'Cancel'
+			}
+		})
+		$timer.Start()
+		$approved = Confirm-UiSoftwareUpdates $entries
+		Assert-Dialog (-not $approved) 'Cancel approved an update.'
+		Assert-Dialog (-not $script:issue) $script:issue
+	} finally {
+		$timer.Dispose()
+	}
+}
+
 $script:form               = [Windows.Forms.Form]::new()
 $script:form.Opacity       = 0
 $script:form.ShowInTaskbar = $false
@@ -38,6 +143,10 @@ try {
 		$script:uiFont = [Drawing.Font]::new($base.FontFamily, $base.Size * $scale, $base.Style)
 
 		try {
+			$script:testTheme = if ( $scale -eq 1.0 ) { 'Light' } else { 'Dark' }
+			Test-FirstRunWindow
+			Test-PublisherDialog
+
 			foreach ( $case in 'Workspace', 'Short workspace', 'Minimum workspace', 'Exclusions', 'Narrow exclusions' ) {
 				$script:testTheme = if ( $scale -eq 1.0 ) { 'Light' } else { 'Dark' }
 				$script:saved     = $script:issue = $script:writeFailure = ''
@@ -192,6 +301,7 @@ try {
 		}
 	}
 	'PASS  Workspace and filename validation preserve dialog, editor, Save and Cancel bounds through invalid input and a successful retry, including narrow exclusions and large text.'
+	'PASS  Publisher download confirmations fit compact work areas at three text sizes and keep the full file details and both actions accessible.'
 } finally {
 	$script:form.Dispose()
 }

@@ -35,7 +35,7 @@ def install_source():
     with tempfile.TemporaryDirectory(prefix='agentswsl-install-') as work:
         downloads = build_release('v' + version, Path(work) / 'release')
         # The release launcher retains its MSI in the repair cache before installing.
-        result = subprocess.run([downloads / f'{stem}-setup.exe'])
+        result = subprocess.run([downloads / f'{stem}-setup.exe', '--defer-open'])
 
         if result.returncode:
             return result.returncode

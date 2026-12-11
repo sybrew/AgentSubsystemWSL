@@ -86,7 +86,7 @@ class ReleaseTests(unittest.TestCase):
                     patch.object(install.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run:
                 self.assertEqual(install.install_source(), 0)
                 self.assertEqual(build.call_args.args[0], 'v' + version)
-                run.assert_called_once_with([root / f'{stem}-setup.exe'])
+                run.assert_called_once_with([root / f'{stem}-setup.exe', '--defer-open'])
                 (target / 'Setup.ps1').write_bytes(b'old')
 
                 with self.assertRaisesRegex(RuntimeError, 'Setup.ps1'):

@@ -3,7 +3,7 @@
 
 # OpenSSH ProxyCommand. stdout and stdin are the SSH protocol, including binary packets.
 function Test-AgentsSshGuestOwner {
-	param([string] $WslExe, [guid] $RegistrationId, [string] $Token)
+	param([string] $WslExe, [guid] $RegistrationId, [string] $Token, [switch] $UpgradeGitGate)
 
 	if ( $Token -cnotmatch '^[a-f0-9]{32}$' ) {
 		return $false
@@ -17,6 +17,11 @@ test ! -L "$state" && test -d "$state" && test "$(stat -c '%u:%a' "$state")" = 0
 test ! -L "$state/owner" && test -f "$state/owner" && test "$(stat -c '%u:%a' "$state/owner")" = 0:600 || exit 1
 printf '%s' "$(cat "$state/owner")" | sha256sum
 '@
+	if ( $UpgradeGitGate ) {
+		# Include the mode check in the existing SSH handshake.
+		$probe += "`n" + 'gate=/usr/local/sbin/agentswsl-git-gate; if [ -u /usr/bin/git ] || [ -u /usr/lib/git-core/git ] || [ -u "$gate" ] ||
+			{ [ -g "$gate" ] && [ "$(cat "$gate.revision" 2>/dev/null)" != 2 ]; }; then echo legacy-gate; fi'
+	}
 	$result = Invoke-AgentsSshTool $WslExe ('--distribution-id ' + $RegistrationId.ToString('B') + ' -u root --cd / --exec /bin/bash -s') ($probe + "`n") 60
 	$sha    = [Security.Cryptography.SHA256]::Create()
 
@@ -26,7 +31,17 @@ printf '%s' "$(cat "$state/owner")" | sha256sum
 		$sha.Dispose()
 	}
 
-	return ($result -ceq ($expected + '  -'))
+	$identity = $expected + '  -'
+
+	if ( $UpgradeGitGate -and $result -ceq ($identity + "`nlegacy-gate") ) {
+		Repair-AgentsGitGate @{ Id = $RegistrationId; Token = $Token } -LegacyObserved
+		return $true
+	}
+	if ( $UpgradeGitGate -and $result -ceq $identity -and [IO.File]::Exists((Get-AgentsInstructionPath) + '.pending') ) {
+		Repair-AgentsGitGate @{ Id = $RegistrationId; Token = $Token } -SyncInstructions
+	}
+
+	return ($result -ceq $identity)
 }
 
 function Invoke-AgentsSshByteStream {
@@ -111,7 +126,7 @@ function Start-AgentsSshProxy {
 		$registrationId = [guid]::Parse([string] $owner.Id)
 		$wsl            = Join-Path ([Environment]::SystemDirectory) 'wsl.exe'
 
-		if ( -not (Test-AgentsSshGuestOwner $wsl $registrationId $owner.Token) ) {
+		if ( -not (Test-AgentsSshGuestOwner $wsl $registrationId $owner.Token -UpgradeGitGate) ) {
 			throw 'The guest ownership record could not be verified.'
 		}
 		if ( -not (Get-AgentsSshLaunchConfig $owner) ) {

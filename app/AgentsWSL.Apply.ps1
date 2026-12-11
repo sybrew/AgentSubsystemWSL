@@ -80,7 +80,7 @@ function Set-AgentsMountPhase( [string] $Phase, [string] $EventName = $Phase ) {
 }
 
 function Invoke-WslRoot {
-	param([string] $Bash, [int] $TimeoutSeconds = 1800, [guid] $RegistrationId = [guid]::Empty, [string] $YieldOwner, [string] $YieldPolicyHash, [switch] $YieldToExplorer, [switch] $PassThru)
+	param([string] $Bash, [int] $TimeoutSeconds = 1800, [guid] $RegistrationId = [guid]::Empty, [string] $YieldOwner, [string] $YieldPolicyHash, [switch] $YieldToExplorer, [switch] $PassThru, [switch] $ForwardDownloadProgress)
 
 	if ( $script:DistroName -notmatch '^[A-Za-z0-9._-]+$' ) {
 		throw 'Invalid distribution name.'
@@ -95,7 +95,9 @@ function Invoke-WslRoot {
 	$proc                         = Start-AgentsPipeProcess $start
 
 	try {
-		$stdout = $proc.StandardOutput.ReadToEndAsync()
+		if ( -not $ForwardDownloadProgress ) {
+			$stdout = $proc.StandardOutput.ReadToEndAsync()
+		}
 		$stderr = $proc.StandardError.ReadToEndAsync()
 		$bytes  = [Text.Encoding]::UTF8.GetBytes(($Bash -replace "`r`n", "`n") + "`n")
 		$timer  = [Diagnostics.Stopwatch]::StartNew()
@@ -106,6 +108,25 @@ function Invoke-WslRoot {
 			throw 'The WSL operation timed out.'
 		}
 		$proc.StandardInput.Close()
+
+		if ( $ForwardDownloadProgress ) {
+			# Only forward the updater's numeric protocol into the Windows worker pipe.
+			while ( $true ) {
+				$remaining = [Math]::Max(0, $TimeoutSeconds * 1000 - [int]$timer.ElapsedMilliseconds)
+				$next = $proc.StandardOutput.ReadLineAsync()
+
+				if ( $remaining -eq 0 -or -not $next.Wait($remaining) ) {
+					$proc.Kill()
+					throw 'The WSL operation timed out.'
+				}
+				$line = $next.GetAwaiter().GetResult()
+
+				if ( $null -eq $line ) { break }
+				if ( $line -cmatch '\Adownload [0-9]{1,10} [0-9]{1,10}\z' ) {
+					[Console]::WriteLine($line)
+				}
+			}
+		}
 
 		if ( $YieldOwner ) {
 			# Only private staging can yield. Its helper decides whether publication
@@ -139,7 +160,7 @@ function Invoke-WslRoot {
 			throw 'The WSL operation timed out.'
 		}
 		$detail = $stderr.GetAwaiter().GetResult().Trim()
-		$output = $stdout.GetAwaiter().GetResult()
+		if ( -not $ForwardDownloadProgress ) { $output = $stdout.GetAwaiter().GetResult() }
 
 		if ( $proc.ExitCode -ne 0 ) {
 			$lines   = @($detail -split '\r?\n' | Select-Object -Last 3)
@@ -165,6 +186,7 @@ function Invoke-AgentsGuest {
 	$helper = switch ( $Action ) {
 		'display-mode'   { 'guest\gui-mode.py' }
 		'git-policy'     { 'guest\git-policy.py' }
+		'agent-rules'    { 'guest\git-policy.py' }
 		'effective'      { 'guest\check-folders.py' }
 		'repair-profile' { 'guest\repair-agent-profile.py' }
 		'live-add'       { 'guest\live-folders.py' }
@@ -347,12 +369,12 @@ function Test-AgentsWorkerActive {
 }
 
 function Enter-AgentsWorker {
-	param([switch] $IfAvailable)
+	param([switch] $IfAvailable, [ValidateRange(0, 180000)][int] $TimeoutMilliseconds = 0)
 
 	$guard = New-Object Threading.Mutex($false, (Get-AgentsWorkerMutexName))
 
 	try {
-		$locked = $guard.WaitOne(0)
+		$locked = $guard.WaitOne($TimeoutMilliseconds)
 	} catch [Threading.AbandonedMutexException] {
 		$locked = $true
 	}
@@ -864,21 +886,9 @@ function Write-AgentIdentity {
 		('When asked for a recently deposited file, look for the newest item across the last {0} daily folders, starting with today. The preceding day on January 1 is in the previous year.' -f $Config.DumpRecentDays)
 		@($Config.Folders | ForEach-Object { "$($_.Mount)  $($_.Access)" })
 	) -join [char]10
-	$commands = @('set -euo pipefail', 'cd /home/agent',
-		'umask 077', 'mkdir -p .cursor/rules .codex .gemini',
+	$commands = @('set -euo pipefail', 'cd /home/agent', 'umask 077',
+		'test ! -L .cursor && test ! -L .cursor/rules || exit 1', 'mkdir -p .cursor/rules',
 		'for old in .cursor/rules/agentswsl-extra-*.mdc; do if [ -f "$old" ]; then rm -- "$old"; fi; done')
-	$commands += Write-AgentsGuestFileCommand '.cursor/rules/agentswsl.mdc' ((@('---', 'alwaysApply: true', '---', $description) -join [char]10)) '0600'
-	$content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($description))
-
-	foreach ( $path in @('.codex/AGENTS.md', '.gemini/GEMINI.md') ) {
-		$commands += @(
-			"target='$path'"
-			'temp=$(mktemp "$(dirname "$target")/.agentswsl.XXXXXXXX")'
-			'if [ -f "$target" ]; then sed ''/^<!-- AgentsWSL begin -->$/,/^<!-- AgentsWSL end -->$/d'' "$target" >"$temp"; fi'
-			('printf ''\n<!-- AgentsWSL begin -->\n'' >>"$temp"; printf %s ''' + $content + ''' | base64 -d >>"$temp"; printf ''\n<!-- AgentsWSL end -->\n'' >>"$temp"')
-			'mv -T -- "$temp" "$target"'
-		)
-	}
 	$index = 0
 
 	foreach ( $entry in @($Config.ExtraRuleFiles) ) {
@@ -907,7 +917,7 @@ function Write-AgentIdentity {
 		$commands += Write-AgentsGuestFileCommand ".cursor/rules/agentswsl-extra-$index.mdc" ([IO.File]::ReadAllText($file)) '0600'
 	}
 	$encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($commands -join [char]10)))
-	Invoke-WslRoot ("set -euo pipefail; printf '%s' '$encoded' | base64 -d | runuser -u agent -- /bin/bash -s" + [char]10 + (Get-AgentsGitRuleCommand))
+	Invoke-WslRoot ("set -euo pipefail; printf '%s' '$encoded' | base64 -d | runuser -u agent -- /bin/bash -s" + [char]10 + (Get-AgentsGitRuleCommand $description))
 }
 
 function Restore-AgentsPreviousPolicy {

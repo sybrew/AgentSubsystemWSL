@@ -13,7 +13,88 @@ function Assert-Throws ([scriptblock]$Action, [string]$Message) {
 	}
 	throw $Message
 }
+
+# Exercise the launcher timer with an in-memory clock and a fake worker. No GUI or publisher is needed.
+& {
+	. (Join-Path $PSScriptRoot '..\app\AgentsWSL.SoftwareWindow.ps1')
+	$script:softwareList = @{ Visible = $false; Items = @() }
+	$script:checkUpdates = @{}
+	$script:installUpdate = @{}
+	$script:softwareNextCheckUtc = [datetime]::MinValue
+	$script:quitting = $script:exitAfterSoftware = $script:softwareConfirming = $false
+	$script:softwareJob = $script:softwareBatch = $script:softwareDeferredAction = $null
+	$script:softwareCheckWasOnline = $script:softwareCheckAwaitingInventory = $false
+	$script:vmObserved = 'Unknown'
+	$script:scheduledCalls = [Collections.Generic.List[string]]::new()
+	$script:guestBusy = $true
+	function Test-UiSoftwareGuestBusy { $script:guestBusy }
+	function Set-UiStatus {}
+	function Set-UiSoftwareFailure { throw 'Fixture worker could not start.' }
+	function Start-UiSoftwareProcess ([string]$Arguments) {
+		$script:scheduledCalls.Add($Arguments)
+		return @{}
+	}
+
+	$launch = [datetime]::new(2026, 1, 2, 15, 0, 0, [DateTimeKind]::Utc)
+	Update-UiScheduledSoftwareCheck $launch
+	Assert ($script:scheduledCalls.Count -eq 0) 'A folder change must postpone the launch check.'
+	$script:guestBusy = $false
+	Update-UiScheduledSoftwareCheck $launch
+	Assert ($script:scheduledCalls.Count -eq 1 -and $script:scheduledCalls[0] -match '-Action Check -Background$') 'Hidden startup must send one passive publisher check.'
+	$script:softwareJob = $null
+	Update-UiScheduledSoftwareCheck ($launch.AddHours(24).AddSeconds(-1))
+	Assert ($script:scheduledCalls.Count -eq 1) 'Cached publisher results expired before 24 hours.'
+	$script:softwareConfirming = $true
+	Update-UiScheduledSoftwareCheck ($launch.AddHours(24))
+	Assert ($script:scheduledCalls.Count -eq 1) 'An automatic check must wait for an operator confirming an install.'
+	$script:softwareConfirming = $false
+	Update-UiScheduledSoftwareCheck ($launch.AddHours(24))
+	Update-UiScheduledSoftwareCheck ($launch.AddHours(60))
+	Assert ($script:scheduledCalls.Count -eq 2) 'The deadline must start a single worker, including across sleep or a pending check.'
+	$script:softwareJob = $null
+	Start-UiSoftwareCheck -Now ($launch.AddHours(60))
+	Assert ($script:scheduledCalls.Count -eq 3 -and $script:scheduledCalls[2] -notmatch '-Background') 'An explicit check must replace the daily deadline and retain normal guest discovery.'
+	$script:softwareJob = $null
+	Update-UiScheduledSoftwareCheck ($launch.AddHours(83))
+	Assert ($script:scheduledCalls.Count -eq 3) 'A manual refresh did not satisfy the automatic check.'
+	$script:softwareCheckAwaitingInventory = $true
+	Update-UiScheduledSoftwareCheck ($launch.AddHours(83))
+	$script:vmObserved = 'Online'
+	Update-UiScheduledSoftwareCheck ($launch.AddHours(83))
+	Assert ($script:scheduledCalls.Count -eq 4 -and -not $script:softwareCheckAwaitingInventory) 'The first live workspace should complete a check that found no offline inventory.'
+
+	$row = [pscustomobject]@{ Status = 'Available'; PublishedUtc = $launch.ToString('o'); IsRecent = $true; AgeText = '71 hours'
+		Message = 'Published. We recommend waiting 72 hours after publication. You can install earlier.'; ReleaseToken = 'fixture' }
+	$item = @{ Tag = $row; SubItems = @(@{}, @{}, @{}, @{ Text = '' }) }
+	$script:softwareList.Items = @($item)
+	Update-UiSoftwareAges ($launch.AddHours(72))
+	Assert ($row.AgeText -ceq '3 days' -and -not $row.IsRecent -and $item.SubItems[3].Text -ceq 'Available (3 days old)' -and
+		$row.Message -ceq 'Published.' -and $row.ReleaseToken -ceq 'fixture') 'A cached release must cross the age threshold locally while retaining its reviewed identity.'
+}
 $temp = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('agentswsl-releases-' + [guid]::NewGuid().ToString('N'))))
+
+& {
+	. (Join-Path $PSScriptRoot '..\app\AgentsWSL.Apply.ps1')
+	$script:DistroName = 'fixture'
+	function Start-AgentsPipeProcess ($Info) {
+		# Stand in for wsl.exe. Read the script, emit a partial byte count and close the pipe.
+		$source = "[void][Console]::In.ReadToEnd(); 'download 42 100'; 'unrelated output'; 'download broken'; 'download 100 100'"
+		$Info.FileName  = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+		$Info.Arguments = '-NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($source))
+		$Info.RedirectStandardInput = $true
+		return [Diagnostics.Process]::Start($Info)
+	}
+	$previous = [Console]::Out
+	$capture = [IO.StringWriter]::new()
+	try {
+		[Console]::SetOut($capture)
+		Invoke-WslRoot '# inert test input' -ForwardDownloadProgress -TimeoutSeconds 10
+	} finally {
+		[Console]::SetOut($previous)
+		$capture.Dispose()
+	}
+	Assert (($capture.ToString().Trim() -split '\r?\n' -join '|') -ceq 'download 42 100|download 100 100') 'The guest pipe must forward only download byte records and finish at EOF.'
+}
 
 function Get-AgentsOwnerPath { Join-Path $temp.FullName 'owner.json' }
 
@@ -33,12 +114,13 @@ function Invoke-AgentsGuest ($Action, $Values) {
 	$script:ownershipChecked = $true
 }
 
-function Invoke-WslRoot ($Bash, $RegistrationId) {
+function Invoke-WslRoot ($Bash, $RegistrationId, [switch]$ForwardDownloadProgress) {
 
 	Assert $script:ownershipChecked 'Installation started before checking ownership.'
 	Assert ($RegistrationId -ceq 'fixture') 'Installation should target the verified distribution registration.'
 	Assert ($Bash -match '/usr/bin/python3 -I - ''([A-Za-z0-9+/=]+)''') 'Missing installer request.'
 	$spec = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1])) | ConvertFrom-Json
+	Assert ($spec.ReportProgress -eq [bool]$ForwardDownloadProgress) 'Guest byte reporting must agree with the worker pipe mode.'
 
 	if ( $spec.Id -ceq 'codex' ) {
 		Assert ($spec.Version -ceq $script:v -and $spec.Artifacts.Count -eq 2) 'Installer received the wrong Codex assets.'
@@ -72,7 +154,7 @@ function Get-AgentsReleaseText ($Url) {
 	switch -Wildcard ($Url) {
 		'*openai/codex/releases/latest' {
 			$assets = foreach ( $name in @("codex-npm-$script:v.tgz", "codex-npm-linux-x64-$script:v.tgz") ) {
-				@{ state = 'uploaded'; name = $name; updated_at = $script:assetDate; digest = "sha256:$script:hash";
+				@{ state = 'uploaded'; name = $name; updated_at = $script:assetDate; digest = "sha256:$script:hash"; size = 123;
 					browser_download_url = "https://github.com/openai/codex/releases/download/rust-v$script:v/$name" }
 			}
 
@@ -82,7 +164,7 @@ function Get-AgentsReleaseText ($Url) {
 			return (@{ version = '2.0.0'; url = 'https://storage.googleapis.com/antigravity-public/antigravity-cli/2.0.0-123/linux-x64/cli_linux_x64.tar.gz'; sha512 = ('a' * 128) } | ConvertTo-Json)
 		}
 		'*storage/v1/b/antigravity-public/o/*' {
-			return (@{ name = 'antigravity-cli/2.0.0-123/linux-x64/cli_linux_x64.tar.gz'; bucket = 'antigravity-public'; updated = $script:assetDate } | ConvertTo-Json)
+			return (@{ name = 'antigravity-cli/2.0.0-123/linux-x64/cli_linux_x64.tar.gz'; bucket = 'antigravity-public'; updated = $script:assetDate; size = '123' } | ConvertTo-Json)
 		}
 		'*/cli/stable' {
 		if ( $script:networkFailure ) {
@@ -105,7 +187,7 @@ function Get-AgentsReleaseText ($Url) {
 	}
 }
 
-function Read-AgentsArtifactIdentity ($Url, $Expected, [switch]$DateOnly) {
+function Read-AgentsArtifactIdentity ($Url, $Expected, [switch]$DateOnly, [switch]$ReportProgress) {
 
 	if ( $Expected ) {
 		Assert ($Expected.ETag -ceq $script:ETag -and $Expected.Size -eq 999) 'Download was not bound to the approved bytes.'
@@ -234,7 +316,7 @@ function Install-AgentsSoftwareUpdate {
 		$observed = [IO.File]::ReadAllText((Join-Path $temp.FullName 'worker-call.json')) | ConvertFrom-Json
 		Assert ($observed.Id -ceq 'codex' -and $observed.Version -ceq '1.2.3' -and $observed.Token -ceq $token -and $observed.Allowed -eq $confirmed -and $observed.Trusted -ne $confirmed) 'Worker changed the selected version, offer, or independent confirmations across the process boundary.'
 	}
-	foreach ( $module in 'NativeIDE', 'SshEditors', 'AppLauncher', 'Telemetry' ) {
+foreach ( $module in 'NativeIDE', 'SshEditors', 'AppLauncher', 'Telemetry', 'WorkspacePower' ) {
 		[IO.File]::WriteAllText((Join-Path $temp.FullName "AgentsWSL.$module.ps1"), '')
 	}
 	[IO.File]::AppendAllText((Join-Path $temp.FullName 'AgentsWSL.Apply.ps1'), @'
@@ -249,8 +331,9 @@ function Get-AgentsSoftwareInventory( [switch]$SkipGuest, [switch]$StartGuest ) 
     if (-not $StartGuest) { return @{ Installed = @('VS Code (Windows)'); GuestState = 'Stopped'; Cached = $false; Message = 'WSL stopped.' } }
     return @{ Installed = @('curl','codex','VS Code (Windows)'); GuestState = 'Running'; Cached = $false; Message = '' }
 }
-function Get-AgentsSoftwareUpdates( [string[]]$Id, [switch]$Offline ) {
+function Get-AgentsSoftwareUpdates( [string[]]$Id, [switch]$Offline, [switch]$ReportPublisherPhase ) {
     if ($Id.Count -ne 1 -or $Id[0] -cne 'codex') { throw 'Unexpected release lookup.' }
+    if ($ReportPublisherPhase) { [Console]::WriteLine('publishers-only') }
     if ($Offline) { return [pscustomobject]@{ Id = 'codex'; Status = 'Current'; Latest = '4.1.0' } }
     return [pscustomobject]@{ Id = 'codex'; Status = 'Unavailable'; Message = 'Publisher unavailable.' }
 }
@@ -258,6 +341,8 @@ function Get-AgentsSoftwareUpdates( [string[]]$Id, [switch]$Offline ) {
 	$workerArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $worker)
 	$passive = (& $engine @workerArgs -Action Inventory) | ConvertFrom-Json
 	Assert ($LASTEXITCODE -eq 0 -and $passive.Inventory.GuestState -ceq 'Stopped' -and -not $passive.Rows.Count) 'A passive Software tab visit should neither wake WSL nor query publishers.'
+	$automatic = (& $engine @workerArgs -Action Check -Background) | ConvertFrom-Json
+	Assert ($LASTEXITCODE -eq 0 -and $automatic.Inventory.GuestState -ceq 'Stopped' -and -not $automatic.Rows.Count) 'An automatic check with no inventory must wait for the guest to start.'
 	$blocked = (& $engine @workerArgs -Action Check -SkipGuest) | ConvertFrom-Json
 	Assert ($LASTEXITCODE -eq 0 -and $blocked.Inventory.GuestState -ceq 'Busy' -and $blocked.Message -and -not $blocked.Rows.Count) 'A blocked version check should report the deferral through the worker protocol.'
 	$checked = (& $engine @workerArgs -Action Check) | ConvertFrom-Json
@@ -269,6 +354,10 @@ function Get-AgentsSoftwareUpdates( [string[]]$Id, [switch]$Offline ) {
 		$offline = (& $engine @workerArgs -Action Check) | ConvertFrom-Json
 		Assert ($LASTEXITCODE -eq 0 -and $offline.Inventory.GuestState -ceq $guestState -and $offline.Rows.Count -eq 1 -and
 			$offline.Rows[0].Latest -ceq '4.1.0' -and $offline.Message -match 'last Linux inventory') 'Cached package discovery should check publishers without starting the guest.'
+		$lines = @(& $engine @workerArgs -Action Check -Background)
+		$automatic = $lines[-1] | ConvertFrom-Json
+		Assert ($LASTEXITCODE -eq 0 -and $lines.Count -eq 2 -and $lines[0] -ceq 'publishers-only' -and
+			$automatic.Rows.Count -eq 1 -and $automatic.Rows[0].Latest -ceq '4.1.0') 'The scheduled check should mark the publisher phase and query only installed tools from the saved offline inventory.'
 	}
 	[IO.File]::WriteAllText((Get-AgentsOwnerPath), '{"Id":"fixture"}')
 	$script:v              = '0.901.0'
@@ -281,6 +370,26 @@ function Get-AgentsSoftwareUpdates( [string[]]$Id, [switch]$Offline ) {
 	$script:trustDownloads = 0
 	$script:ETag           = '"fixture"'
 	$script:verified       = $true
+	& {
+		$events = [IO.StringWriter]::new()
+		function Get-AgentsUpdateReceipt ($Id) {
+			$events.WriteLine('inventory ' + $Id)
+			return [pscustomobject]@{ Version = '0.0.1' }
+		}
+		function Get-AgentsPublisherRelease ($Id) {
+			$events.WriteLine('publisher ' + $Id)
+			throw 'Fixture feed offline.'
+		}
+		$previous = [Console]::Out
+		try {
+			[Console]::SetOut($events)
+			$null = Get-AgentsSoftwareUpdates -Id codex,agy -ReportPublisherPhase
+		} finally {
+			[Console]::SetOut($previous)
+		}
+		Assert (($events.ToString().Trim() -split '\r?\n' -join '|') -ceq 'inventory codex|inventory agy|publishers-only|publisher codex|publisher agy') 'The worker must finish all guest inspections before signaling a cancellable publisher lookup.'
+		$events.Dispose()
+	}
 	$rows                  = @(Get-AgentsSoftwareUpdates)
 	Assert ($rows.Count -eq 5) 'Expected all five agent tools.'
 	Assert ($rows[0].Status -ceq 'Available' -and $rows[3].Status -ceq 'Available' -and -not $rows[0].IsRecent -and $rows[0].AgeText -ceq '3 days') '72-hour recommendation boundary or age text is wrong.'
@@ -345,7 +454,8 @@ function Get-AgentsSoftwareUpdates( [string[]]$Id, [switch]$Offline ) {
 		$young  = Get-AgentsSoftwareUpdates -Id $id
 		$before = $script:installs
 		Assert ($young.Status -ceq 'Available' -and $young.AgeText -ceq '1 minute') 'Missing age for a newly published release.'
-		Install-AgentsSoftwareUpdate $id $young.Latest -AllowRecent -ExpectedRelease $young.ReleaseToken
+		Assert (@($young.Artifacts | Where-Object { $_.Size -ne 123 }).Count -eq 0) 'Publisher artifact sizes did not reach the download plan.'
+		Install-AgentsSoftwareUpdate $id $young.Latest -AllowRecent -ExpectedRelease $young.ReleaseToken -ReportProgress
 		$again = Get-AgentsSoftwareUpdates -Id $id
 		Assert ($script:installs -eq $before + 1 -and $again.Status -ceq 'Current' -and $again.AgeText -ceq '1 minute' -and -not $again.ReleaseToken) 'A confirmed recent release did not finish and refresh to Current.'
 	}

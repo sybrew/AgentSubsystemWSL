@@ -69,6 +69,7 @@ namespace AgentsWSL {
 		private readonly Timer timer = new Timer { Interval = 400 };
 		private string[] pending;
 		private bool started;
+		private bool sizing;
 
 		public MainWindowPlacement( Form window, string registryPath ) {
 
@@ -88,7 +89,11 @@ namespace AgentsWSL {
 			form.LocationChanged += delegate {
 				Queue();
 			};
+			form.ResizeBegin += delegate {
+				sizing = true;
+			};
 			form.ResizeEnd += delegate {
+				sizing = false;
 				Queue();
 				Flush();
 			};
@@ -141,7 +146,7 @@ namespace AgentsWSL {
 
 		private void Queue() {
 
-			if ( !started || !form.Visible || !form.IsHandleCreated ) return;
+			if ( !started || sizing || !form.Visible || !form.IsHandleCreated ) return;
 
 			string[] current = Capture( form.Handle );
 

@@ -36,7 +36,7 @@ function Write-AgentsDiagnostic {
 	try {
 		# A new UI action must still show its original error. Keep arbitrary labels out of the log.
 		if ( $Operation -cnotin @('Startup', 'Window callback', 'App action', 'Explorer launch',
-			'Open About link', 'Open restrictions', 'Change Git restriction', 'Workspace power') ) {
+			'Open About link', 'Open restrictions', 'Change Git restriction', 'Save agent instructions', 'Workspace power') ) {
 			$Operation = 'App action'
 		}
 

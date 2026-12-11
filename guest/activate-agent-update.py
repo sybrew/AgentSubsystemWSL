@@ -29,6 +29,7 @@ ENTRY = {
     'antigravity': 'app/bin/antigravity-ide',
 }
 DESKTOP = ('grok-build', 'antigravity')
+PUBLISHER_TRUST = ('grok', 'antigravity')
 
 
 def sources(request):
@@ -71,34 +72,29 @@ def sources(request):
     return tool, version, artifacts
 
 
-def download(artifact, target):
-    subprocess.run(
-        [
-            '/usr/bin/curl',
-            '--disable',
-            '--fail',
-            '--silent',
-            '--show-error',
-            '--proto',
-            '=https',
-            '--proto-redir',
-            '=https',
-            '--location',
-            '--retry',
-            '1',
-            '--connect-timeout',
-            '10',
-            '--max-time',
-            '480',
-            '--max-filesize',
-            str(BYTES_LIMIT),
-            '--output',
-            str(target),
-            '--',
-            artifact['Url'],
-        ],
-        check=True,
-    )
+def download(artifact, target, progress=None):
+    command = [
+        '/usr/bin/curl', '--disable', '--fail', '--silent', '--show-error',
+        '--proto', '=https', '--proto-redir', '=https', '--location',
+        '--retry', '1', '--connect-timeout', '10', '--max-time', '480',
+        '--max-filesize', str(BYTES_LIMIT), '--output', str(target), '--', artifact['Url'],
+    ]
+
+    if progress is None:
+        subprocess.run(command, check=True)
+    else:
+        with subprocess.Popen(command) as transfer:
+            while True:
+                try:
+                    code = transfer.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    if target.is_file():
+                        progress(target.stat().st_size)
+                    continue
+                if code:
+                    raise subprocess.CalledProcessError(code, command)
+                break
+        progress(target.stat().st_size)
 
     if target.stat().st_size > BYTES_LIMIT:
         raise ValueError('Archive exceeds the download limit')
@@ -152,14 +148,38 @@ def unpack(archive, target, npm):
             dest.chmod(0o755 if member.mode & 0o111 else 0o644)
 
 
-def layout(tool, version, assets, stage):
+def layout(tool, version, assets, stage, report=False):
     bundle = stage / 'release'
     bundle.mkdir(mode=0o755)
+    sizes = [asset.get('Size') for asset in assets]
+    known = all(type(size) is int and 0 < size <= BYTES_LIMIT for size in sizes)
+    # These two tools have already transferred an identical file for Windows verification.
+    completed = sizes[0] if known and tool in PUBLISHER_TRUST else 0
+    expected = completed + sum(sizes) if known else 0
+    last_received = -1
+
+    def report_bytes(current):
+        nonlocal last_received
+        received = completed + current
+
+        if received == last_received:
+            return
+        last_received = received
+        total = expected if received <= expected else 0
+        print(f'download {received} {total}', flush=True)
 
     for index, asset in enumerate(assets):
         suffix = '.deb' if tool == 'grok-build' else '.gz' if tool == 'grok' else '.tgz'
         archive = stage / f'asset-{index}{suffix}'
-        download(asset, archive)
+        if report:
+            report_bytes(0)
+            download(asset, archive, report_bytes)
+            completed += archive.stat().st_size
+            if index == len(assets) - 1 and completed != expected:
+                # All files are on disk. A missing or inaccurate estimate can now be replaced.
+                print(f'download {completed} {completed}', flush=True)
+        else:
+            download(asset, archive)
 
         if tool in DESKTOP:
             relative = stage_desktop(tool, version, archive, bundle / 'app')
@@ -234,12 +254,18 @@ def activate(request):
         stage = Path(temp)
         new_release = not release.exists()
 
+        report = request.get('ReportProgress') is True
         if new_release:
-            entry = layout(tool, version, assets, stage)
+            entry = layout(tool, version, assets, stage, report=report)
 
             if not os.access(stage / 'release' / entry, os.X_OK):
                 raise ValueError('Release is missing its expected executable')
             (stage / 'release').rename(release)
+        elif report and tool in PUBLISHER_TRUST:
+            # Windows downloaded and hashed this file. The matching guest release is already staged.
+            size = assets[0].get('Size')
+            if type(size) is int and 0 < size <= BYTES_LIMIT:
+                print(f'download {size} {size}', flush=True)
         command = release / entry
 
         # Local code runs only as the sandbox user. Verify the tool before

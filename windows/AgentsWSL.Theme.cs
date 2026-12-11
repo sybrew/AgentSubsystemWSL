@@ -1654,10 +1654,51 @@ namespace AgentsWSL {
 	// Continue the title bar through the layout padding without moving the tabs.
 	public sealed class MainWindowLayout : TableLayoutPanel {
 		private readonly ThemeTabControl tabs;
+		private readonly Timer resizeTimer = new Timer { Interval = 32 };
+		private readonly Form window;
+		private Size layoutSize;
 
-		public MainWindowLayout( ThemeTabControl tabs ) {
+		public MainWindowLayout( ThemeTabControl tabs, Form window ) {
 			this.tabs    = tabs;
+			this.window  = window;
 			ResizeRedraw = true;
+			window.ResizeBegin += BeginResize;
+			window.ResizeEnd += EndResize;
+			resizeTimer.Tick += UpdateResize;
+		}
+
+		private void BeginResize( object sender, EventArgs e ) {
+
+			if ( resizeTimer.Enabled ) return;
+			layoutSize = ClientSize;
+			SuspendLayout();
+			resizeTimer.Start();
+		}
+
+		private void UpdateResize( object sender, EventArgs e ) {
+
+			if ( layoutSize == ClientSize ) return;
+			layoutSize = ClientSize;
+			ResumeLayout( true );
+			SuspendLayout();
+		}
+
+		private void EndResize( object sender, EventArgs e ) {
+
+			if ( !resizeTimer.Enabled ) return;
+			resizeTimer.Stop();
+			// A quick drag can finish before the first timer tick.
+			ResumeLayout( true );
+		}
+
+		protected override void Dispose( bool disposing ) {
+
+			if ( disposing ) {
+				window.ResizeBegin -= BeginResize;
+				window.ResizeEnd -= EndResize;
+				resizeTimer.Dispose();
+			}
+			base.Dispose( disposing );
 		}
 
 		protected override void OnPaintBackground( PaintEventArgs e ) {
@@ -1675,6 +1716,7 @@ namespace AgentsWSL {
 	public sealed class ThemeTabControl : TabControl {
 		internal HeaderColors Colors { get; private set; }
 		private int hotTab = -1;
+		private bool? keyboardFocus;
 
 		public ThemeTabControl() {
 
@@ -1811,7 +1853,7 @@ namespace AgentsWSL {
 						);
 					}
 
-					if ( Focused && ShowFocusCues ) {
+					if ( Focused && ( keyboardFocus ?? ShowFocusCues ) ) {
 						rect.Inflate( -gap, -gap );
 						rect.Height -= barHeight;
 
@@ -1820,6 +1862,32 @@ namespace AgentsWSL {
 					}
 				}
 			}
+		}
+
+		private void SetKeyboardFocus( bool keyboard ) {
+
+			if ( keyboardFocus == keyboard ) return;
+			keyboardFocus = keyboard;
+			InvalidateTab( SelectedIndex );
+		}
+
+		protected override void WndProc( ref Message message ) {
+
+			// The native tab selects and takes focus during the button-down message.
+			const int WM_LBUTTONDOWN = 0x0201, WM_LBUTTONDBLCLK = 0x0203;
+			const int WM_KEYDOWN = 0x0100, WM_SYSKEYDOWN = 0x0104;
+
+			if ( message.Msg == WM_LBUTTONDOWN || message.Msg == WM_LBUTTONDBLCLK )
+				SetKeyboardFocus( false );
+			else if ( message.Msg == WM_KEYDOWN || message.Msg == WM_SYSKEYDOWN )
+				SetKeyboardFocus( true );
+			base.WndProc( ref message );
+		}
+
+		protected override bool ProcessCmdKey( ref Message message, Keys keys ) {
+			SetKeyboardFocus( true );
+
+			return base.ProcessCmdKey( ref message, keys );
 		}
 
 		protected override void OnMouseMove( MouseEventArgs e ) {
@@ -1875,6 +1943,7 @@ namespace AgentsWSL {
 
 		protected override void OnLostFocus( EventArgs e ) {
 
+			keyboardFocus = null;
 			base.OnLostFocus( e );
 
 			if ( GetStyle( ControlStyles.UserPaint ) )

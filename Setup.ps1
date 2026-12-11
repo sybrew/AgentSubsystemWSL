@@ -187,6 +187,12 @@ Initialize-AgentsConfig -LegacyConfig $LegacyConfig -RefreshSoftware -UpgradeVol
 if ( $Repair ) {
 	$current = Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)
 
+	# The gate belongs to the registered distro, independently of its latest folder check.
+	if ( [IO.File]::Exists((Get-AgentsOwnerPath)) ) {
+		$owner = Get-AgentsOwner $current
+		Repair-AgentsGitGate $owner -SyncInstructions
+	}
+
 	if ( Test-AgentsLaunchPolicy $current ) {
 		$owner = Get-AgentsOwner $current
 		try {
@@ -235,5 +241,13 @@ if ( $Repair ) {
 if ( $Repair ) {
 	Write-Output 'Startup registration repaired.'
 } else {
-	Write-Output 'Sandbox provisioning and verification succeeded. Open AgentSubSystem from Start to choose folders, then sign in to providers inside the guest.'
+	Write-Output 'Sandbox provisioning and verification succeeded.'
 }
+
+# Setup from the checkout reaches this point in the installed copy. Portable setup
+# also opens the launcher next to this script, after registration has succeeded.
+$launcher = Join-Path $PSScriptRoot 'AgentsWSL.exe'
+if ( -not ('OpenInstalledUserApp' -as [type]) ) {
+	Add-Type -Path (Join-Path $PSScriptRoot 'windows\AgentsWSL.SetupLaunch.cs')
+}
+[OpenInstalledUserApp]::Start($launcher, $PSScriptRoot)

@@ -27,13 +27,6 @@ $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFrom
 if ( [IO.Path]::GetExtension( $destination ) -ne '.msix' ) { throw 'Choose an .msix output path.' }
 
 $sourceRoot = Split-Path -Parent $PSScriptRoot
-$vswhere    = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-
-if ( -not [IO.File]::Exists( $vswhere ) ) { throw 'Install Visual Studio Build Tools with Desktop development with C++.' }
-
-$vc = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-
-if ( -not $vc ) { throw 'The x64 Visual C++ build tools are missing.' }
 
 $sdkRoots = foreach ( $registryPath in 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots', 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' ) {
 	Get-ItemPropertyValue -LiteralPath $registryPath -Name 'KitsRoot10' -ErrorAction SilentlyContinue
@@ -71,31 +64,7 @@ $staged   = $destination + '.' + [guid]::NewGuid().ToString( 'N' ) + '.msix'
 try {
 	$manifest.Save( ( Join-Path $payload 'AppxManifest.xml' ) )
 	[IO.File]::Copy( ( Join-Path $sourceRoot 'LICENSE' ), ( Join-Path $payload 'LICENSE.txt' ) )
-	[IO.File]::Copy( ( Join-Path $PSScriptRoot 'Compile-Explorer.cmd' ), ( Join-Path $work 'Compile-Explorer.cmd' ) )
-	$start = [Diagnostics.ProcessStartInfo]::new()
-	$start.FileName         = Join-Path $env:SystemRoot 'System32\cmd.exe'
-	$start.Arguments        = '/d /c Compile-Explorer.cmd'
-	$start.WorkingDirectory = $work
-	$start.UseShellExecute  = $false
-	$start.CreateNoWindow   = $true
-	$start.RedirectStandardOutput = $true
-	$start.RedirectStandardError  = $true
-	$start.EnvironmentVariables['ASS_VCVARS64']       = Join-Path $vc 'VC\Auxiliary\Build\vcvars64.bat'
-	$start.EnvironmentVariables['ASS_COMMAND_SOURCE'] = Join-Path $sourceRoot 'windows\ExplorerCommand.cpp'
-	$start.EnvironmentVariables['ASS_HOST_SOURCE']    = Join-Path $PSScriptRoot 'ExplorerHost.cpp'
-	$compiler = [Diagnostics.Process]::Start( $start )
-
-	try {
-		$diagnostics = $compiler.StandardError.ReadToEndAsync()
-		$output      = $compiler.StandardOutput.ReadToEnd()
-		$compiler.WaitForExit()
-
-		if ( $compiler.ExitCode ) {
-			throw "Compiling the Explorer package failed with exit code $($compiler.ExitCode).`n$output`n$($diagnostics.GetAwaiter().GetResult())"
-		}
-	} finally {
-		$compiler.Dispose()
-	}
+	& ( Join-Path $PSScriptRoot 'Invoke-NativeCompiler.ps1' ) -ScriptName 'Compile-Explorer.cmd' -WorkingDirectory $work
 	Add-Type -AssemblyName System.Drawing
 	$original = [Drawing.Image]::FromFile( ( Join-Path $sourceRoot 'assets\AgentsWSL.png' ) )
 

@@ -11,6 +11,8 @@ $config = Import-PowerShellDataFile -LiteralPath (Join-Path $root 'config\sandbo
 Assert-Policy ($config.RestrictGitCommands -is [bool] -and -not $config.RestrictGitCommands) 'A fresh install must leave Git commands unrestricted.'
 $owner = [pscustomobject]@{ Id = [guid]::NewGuid(); Token = [guid]::NewGuid().ToString('N') }
 $guestDispatch = (Get-Command Invoke-AgentsGuest).ScriptBlock
+$instructionReader = (Get-Command Get-AgentsInstructionText).ScriptBlock
+function Get-AgentsInstructionText { return '' }
 function Invoke-AgentsGuest ($Action, $Values, $RegistrationId) {
 	Assert-Policy ($Action -ceq 'ownership' -and $Values[0] -ceq $owner.Token -and $RegistrationId -eq $owner.Id) 'Missing ownership check.'
 	$script:checkedOwner = $true
@@ -30,6 +32,118 @@ foreach ( $mode in 'off', 'on', 'preserve' ) {
 	$apt = $script:program.IndexOf('echo package-fixture')
 	Assert-Policy ($first -ge 0 -and $first -lt $apt) 'Package installation could run before protecting existing entry points.'
 	Assert-Policy ($script:program.LastIndexOf("git-policy.py $mode ") -gt $apt) 'First install skipped the requested policy.'
+}
+
+& {
+	function Enter-AgentsWorker { return [Threading.Mutex]::new($true) }
+	function Get-AgentsInstructionPath { return (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))) }
+	function Invoke-AgentsGuest ($Action, $Values, $RegistrationId, $TimeoutSeconds) {
+		Assert-Policy ($Action -ceq 'git-gate-version' -and $Values.Count -eq 1 -and $Values[0] -ceq $owner.Token) 'Repair must check the managed gate version and owner.'
+		Assert-Policy ($RegistrationId -eq $owner.Id -and $TimeoutSeconds -eq 30) 'Repair must probe the selected registration with a timeout.'
+
+		if ( $probeExit ) {
+			$reason = [InvalidOperationException]::new('Fixture probe error.')
+			$reason.Data['WslExitCode'] = $probeExit
+			throw $reason
+		}
+	}
+	function Invoke-AgentsGitRestrictionChange ($Target, $Enabled) {
+		Assert-Policy ($Target.Id -eq $owner.Id -and $Enabled -eq $true) 'Repair must keep the existing enabled policy.'
+		++$script:repairCalls
+	}
+	function Save-SandboxConfig { throw 'Repair unexpectedly wrote a preference.' }
+
+	$script:repairCalls = 0
+	$probeExit = 0
+	Repair-AgentsGitGate $owner
+	Assert-Policy ($script:repairCalls -eq 0) 'A healthy or disabled gate was unnecessarily changed.'
+	$probeExit = 76
+	Repair-AgentsGitGate $owner
+	Assert-Policy ($script:repairCalls -eq 1) 'The legacy gate was not migrated exactly once.'
+	$probeExit = 12
+	try { Repair-AgentsGitGate $owner; throw 'Missing probe failure.' }
+	catch { if ( $_.Exception.Data['WslExitCode'] -ne 12 ) { throw } }
+	Assert-Policy ($script:repairCalls -eq 1) 'Repair attempted to change the guest after a failed check.'
+
+	# Another client may complete the upgrade or turn off the setting while we wait.
+	$probeExit = 0
+	Repair-AgentsGitGate $owner -LegacyObserved
+	Assert-Policy ($script:repairCalls -eq 1) 'A stale inventory re-enabled the gate after a concurrent change.'
+	function Test-AgentsWorkspaceRunning { return $false }
+	$probeExit = 76
+	Repair-AgentsGitGate $owner -LegacyObserved -RunningOnly
+	Assert-Policy ($script:repairCalls -eq 1) 'A passive migration woke the workspace after shutdown.'
+}
+
+& {
+	. (Join-Path $root 'AgentsWSL.SshProxy.ps1')
+	function Get-AgentsInstructionPath { return (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))) }
+	$script:guestUpgradeCalls = 0
+	function Repair-AgentsGitGate ($Target, [switch]$LegacyObserved) {
+		Assert-Policy ($Target.Token -ceq $owner.Token -and $Target.Id -eq $owner.Id) 'Upgrade used the wrong registration.'
+		++$script:guestUpgradeCalls
+	}
+	function Invoke-AgentsSshTool ($Program, $Arguments, $InputText) {
+		Assert-Policy (-not $InputText.Contains($owner.Token)) 'An ownership check disclosed the token.'
+		Assert-Policy ($InputText.Contains('legacy-gate')) 'The handshake omitted the upgrade check.'
+		return $response
+	}
+	$sha = [Security.Cryptography.SHA256]::Create()
+	try {
+		$digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($owner.Token))).Replace('-', '').ToLowerInvariant()
+	} finally { $sha.Dispose() }
+	$response = $digest + '  -'
+	Assert-Policy (Test-AgentsSshGuestOwner 'unused' $owner.Id $owner.Token -UpgradeGitGate) 'A healthy handshake failed.'
+	Assert-Policy ($script:guestUpgradeCalls -eq 0) 'SSH scheduled an unnecessary upgrade.'
+	$response += "`nlegacy-gate"
+	Assert-Policy (Test-AgentsSshGuestOwner 'unused' $owner.Id $owner.Token -UpgradeGitGate) 'SSH skipped an owned legacy guest.'
+	$response = 'foreign  -' + "`nlegacy-gate"
+	Assert-Policy (-not (Test-AgentsSshGuestOwner 'unused' $owner.Id $owner.Token -UpgradeGitGate)) 'SSH trusted another guest.'
+	Assert-Policy ($script:guestUpgradeCalls -eq 1) 'SSH migrated outside the authenticated connection.'
+
+	function Get-AgentsConfigPath { return (Join-Path $root 'config/sandbox.psd1') }
+	function Get-AgentsOwner { return $owner }
+	$tail = ' -u agent --cd /home/agent -- /usr/local/bin/agentswsl-launch'
+	$prefix = '--distribution-id ' + ([guid]$owner.Id).ToString('B')
+
+	foreach ( $route in '-d agents', $prefix ) {
+		$info = [Diagnostics.ProcessStartInfo]::new('unused', $route + $tail)
+		Initialize-AgentsTerminalWorkspace $info
+		Assert-Policy ($info.Arguments -ceq ($prefix + $tail)) 'The terminal did not bind to the checked registration.'
+	}
+	$info.Arguments = '--distribution-id ' + [guid]::NewGuid().ToString('B') + $tail
+	try { Initialize-AgentsTerminalWorkspace $info; throw 'Missing owner error' }
+	catch { if ( $_.Exception.Message -notlike 'Workspace ownership changed*' ) { throw } }
+	Assert-Policy ($script:guestUpgradeCalls -eq 3) 'A terminal handoff skipped the upgrade or touched another guest.'
+}
+
+& {
+	$script:inventoryUpgrades = 0
+	function Test-AgentsWorkerActive { return $false }
+	function New-AgentsTelemetryJob {
+		$proc = [pscustomobject]@{}
+		$proc | Add-Member ScriptMethod WaitForExit { return $true }
+		return @{ Process = $proc }
+	}
+	function Test-AgentsRunningInventory { return $true }
+	function Close-AgentsWslReader {}
+	function Repair-AgentsGitGate ($Target, [switch]$LegacyObserved, [switch]$RunningOnly) {
+		Assert-Policy ($Target.Id -eq $owner.Id -and $LegacyObserved -and $RunningOnly) 'A passive upgrade could wake or change the wrong guest.'
+		++$script:inventoryUpgrades
+		$script:inventoryRecord = @{ available = @(); legacyGitGate = $false; gitRestricted = $true } | ConvertTo-Json -Compress
+	}
+	function Start-AgentsAppProbe ($Commands, $RegistrationId) {
+		$proc = [pscustomobject]@{ HasExited = $true; ExitCode = 0; StandardInput = [IO.StringWriter]::new() }
+		$proc | Add-Member ScriptMethod WaitForExit { return $true }
+		$proc | Add-Member ScriptMethod Dispose { $this.StandardInput.Dispose() }
+		return @{ Process = $proc; Output = [Threading.Tasks.Task]::FromResult($script:inventoryRecord); InputTask = [Threading.Tasks.Task]::FromResult($true) }
+	}
+	foreach ( $legacy in $false, $true ) {
+		$script:inventoryRecord = @{ available = @(); legacyGitGate = $legacy; gitRestricted = -not $legacy } | ConvertTo-Json -Compress
+		$observed = Get-AgentsRunningSoftwarePaths @{} $owner -Commands @('/usr/bin/git') -StartGuest
+		Assert-Policy ($observed.State -ceq 'Running' -and $observed.GitRestricted) 'Migration lost the live inventory.'
+		Assert-Policy ($script:inventoryUpgrades -eq [int]$legacy) 'A live inventory failed to schedule the legacy gate upgrade.'
+	}
 }
 
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('agents-policy-' + [guid]::NewGuid().ToString('N'))
@@ -59,11 +173,12 @@ try {
 	function Get-AgentsOwner { return $script:testOwner }
 	$script:testOwner = $owner
 	Set-Item Function:\Invoke-AgentsGuest $guestDispatch
+	Set-Item Function:\Get-AgentsInstructionText $instructionReader
 	function Install-GitGate { throw 'A live setting change must not invoke software setup.' }
 	function Invoke-WslRoot ($Bash, $RegistrationId, $TimeoutSeconds, [switch]$PassThru) {
 		++$script:guestCalls
 		Assert-Policy ($PassThru -and $TimeoutSeconds -eq 150 -and $RegistrationId -eq $owner.Id) 'The live check must be bounded and target the exact registration.'
-		$header = [regex]::Match($Bash, "^set -- 'git-policy' '($($owner.Token))' '(on|off)' '[0-9]{8}T[0-9]{6}Z' '[a-zA-Z0-9+/=]+' '[a-zA-Z0-9+/=]+'; ")
+		$header = [regex]::Match($Bash, "^set -- 'git-policy' '($($owner.Token))' '(on|off)' '[0-9]{8}T[0-9]{6}Z' '[a-zA-Z0-9+/=]+' '([a-zA-Z0-9+/=]*)' '[a-zA-Z0-9+/=]+'; ")
 		Assert-Policy $header.Success 'The worker did not pass the owner, mode and packaged sources to the guest.'
 		$case = [regex]::Match($Bash, '(?ms)^git-policy\)\s+validate_owner "\$@".*?^\s*;;').Value
 		Assert-Policy ($case -and $case -match 'verify_mode "\$3" && sync_rules "\$3"' -and $case -match 'runuser -u agent') 'The guest changed policy without checking ownership, effective mode and agent rules.'
@@ -81,6 +196,34 @@ try {
 		return "git-policy $before $after"
 	}
 	Save-SandboxConfig $config $script:settings
+	& {
+		$script:syncCount = 0
+		$script:rejectInstructions = $false
+		function Invoke-AgentsGuest ($Action, $Values, $RegistrationId, $TimeoutSeconds) {
+			Assert-Policy ($Action -ceq 'agent-rules' -and $Values[0] -ceq $owner.Token -and $RegistrationId -eq $owner.Id) 'Instruction changes must verify ownership.'
+			Assert-Policy ($Values.Count -eq 2 -and $TimeoutSeconds -eq 60) 'Instruction data was not isolated from executable code.'
+			if ( $script:rejectInstructions ) { throw 'Fixture guest unavailable' }
+			$script:sent = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Values[1]))
+			++$script:syncCount
+		}
+		$custom = 'Handle $literal and ` text' + [char]10 + [char]0x2605
+		Assert-Policy ((Get-AgentsInstructionText) -ceq '') 'Fresh settings need an empty instruction editor.'
+		Set-AgentsInstructionText $custom
+		Assert-Policy ($script:sent -ceq $custom -and (Get-AgentsInstructionText) -ceq $custom) 'Guest and host text diverged.'
+		$script:rejectInstructions = $true
+		try { Set-AgentsInstructionText 'blocked'; throw 'Missing failure' }
+		catch { if ( $_.Exception.Message -cne 'Fixture guest unavailable' ) { throw } }
+		Assert-Policy ((Get-AgentsInstructionText) -ceq $custom) 'An unverified guest edit was saved on Windows.'
+		$script:rejectInstructions = $false
+		$pending = (Get-AgentsInstructionPath) + '.pending'
+		Assert-Policy ([IO.File]::Exists($pending)) 'The recovery marker disappeared before the guest was available.'
+		function Test-AgentsLegacyGitGate { return $false }
+		Repair-AgentsGitGate $owner
+		Assert-Policy ($script:sent -ceq $custom -and -not [IO.File]::Exists($pending)) 'An interrupted save was not recovered from committed Windows settings.'
+		Set-AgentsInstructionText ''
+		Assert-Policy ($script:sent -ceq '' -and (Get-AgentsInstructionText) -ceq '' -and $script:syncCount -eq 3) 'Clear did not reach both systems.'
+		[IO.File]::Delete((Join-Path $temp 'agent-instructions.md'))
+	}
 	function Get-AgentsRunningSoftwarePaths ($Config, $Owner, [string[]]$Commands, [switch]$StartGuest) {
 		Assert-Policy ($Owner.Id -eq $script:testOwner.Id -and -not $StartGuest -and ($Commands -join '|') -ceq '/usr/bin/git') 'Opening Restrictions should inspect just the managed Git binary without starting WSL.'
 		return $script:testGuest

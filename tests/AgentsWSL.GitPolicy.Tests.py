@@ -3,12 +3,15 @@
 import base64
 import hashlib
 import importlib.util
+import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -16,6 +19,14 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('git_policy', ROOT / 'guest' / 'git-policy.py')
 policy = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(policy)
+
+
+def fixture_publish(real_publish):
+    """Keep package-copy semantics while simulating Linux group ownership on any OS."""
+    def publish(source, destination, mode=None, gid=None):
+        return real_publish(source, destination, mode)
+
+    return publish
 
 
 @unittest.skipUnless(os.name == 'posix' and Path('/proc').is_dir(), 'Linux guest dispatch')
@@ -42,8 +53,10 @@ class DispatchTests(unittest.TestCase):
         for path, replacement in {
             '/var/lib/agentswsl': str(state), '/usr/lib/agentswsl': str(store),
             '/usr/local/sbin/agentswsl-git-gate': str(self.root / 'gate'),
+            '/usr/lib/git-core/git': str(self.root / 'core-entry'),
             '/usr/bin/git': str(self.root / 'entry'), '== 0:': '== ' + uid + ':',
             '!= 0:': '!= ' + uid + ':', '=~ ^0:': '=~ ^' + uid + ':',
+            '$(stat -c %u "$gate") == 0': '$(stat -c %u "$gate") == ' + uid,
         }.items():
             self.script = self.script.replace(path, replacement)
         self.script = (
@@ -77,7 +90,7 @@ if (action, fault) in (("rules off", "rules"), ("off", "apply")):
 
     def dispatch(self, mode='off', fault='', token=None):
         return subprocess.run(['bash', '-s', '--', 'git-policy', token or self.token, mode,
-                               '20000101T000000Z', 'Yw==', self.helper], input=self.script,
+                               '20000101T000000Z', 'Yw==', '', self.helper], input=self.script,
                               text=True, capture_output=True, timeout=10,
                               env={**os.environ, 'FIXTURE_ROOT': str(self.root), 'FIXTURE_FAULT': fault})
 
@@ -97,6 +110,91 @@ if (action, fault) in (("rules off", "rules"), ("off", "apply")):
         self.assertIn('identity does not match', result.stderr)
         self.assertEqual(list((self.root / 'store').iterdir()), [])
         self.assertFalse((self.root / 'events').exists())
+
+    def test_instruction_dispatch_uses_effective_gate_and_agent_home(self):
+        helper = base64.b64encode((ROOT / 'guest/git-policy.py').read_bytes()).decode('ascii')
+        home = self.root / 'agent home'
+        home.mkdir()
+        def apply(text, token):
+            payload = base64.b64encode(text.encode()).decode('ascii')
+            return subprocess.run(['bash', '-s', '--', 'agent-rules', token, payload, helper],
+                                  input=self.script, text=True, capture_output=True, timeout=5,
+                                  env={**os.environ, 'HOME': str(home)})
+        custom = "Keep $notes and `code` intact.\n\u2605"
+        self.assertNotEqual(apply(custom, 'c' * 32).returncode, 0)
+        path = home / '.grok/AGENTS.md'
+        self.assertFalse(path.exists())
+        result = apply(custom, self.token)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(policy.GIT_INSTRUCTION, path.read_text())
+        self.assertIn(custom, path.read_text())
+        (self.root / 'gate').unlink()
+        result = apply(custom, self.token)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(policy.GIT_INSTRUCTION, path.read_text())
+        self.assertIn(custom, path.read_text())
+
+    def test_setup_detects_each_legacy_gate_before_repairing(self):
+        def detect(token):
+            return subprocess.run(['bash', '-s', '--', 'git-gate-version', token], input=self.script,
+                                  text=True, capture_output=True, timeout=5)
+
+        entries = [self.root / name for name in ('gate', 'entry', 'core-entry')]
+        entries[-1].write_text('fixture')
+
+        for path in entries:
+            path.chmod(0o2755)
+        self.assertEqual(detect(self.token).returncode, 76, 'The previous non-root wrapper still needs the new guidance.')
+        (self.root / 'gate.revision').write_text('2\n')
+        current = detect(self.token)
+        self.assertEqual(current.returncode, 0, current.stderr)
+
+        for path in entries:
+            with self.subTest(path=path):
+                path.chmod(0o4755)
+                self.assertEqual(detect(self.token).returncode, 76)
+                path.chmod(0o2755)
+        entries[0].write_text('legacy marker')
+        entries[0].chmod(0o4755)
+        for path in entries[1:]:
+            path.write_text('replacement gate')
+            path.chmod(0o2755)
+        self.assertEqual(detect(self.token).returncode, 76)
+        entries[0].unlink()
+        self.assertEqual(detect(self.token).returncode, 0)
+        entries[1].chmod(0o4755)
+        self.assertNotIn(detect(self.token).returncode, (0, 76))
+        entries[0].symlink_to(entries[1])
+        self.assertNotIn(detect(self.token).returncode, (0, 76))
+        refused = detect('c' * 32)
+        self.assertNotIn(refused.returncode, (0, 76))
+        self.assertIn('identity does not match', refused.stderr)
+
+    def test_interrupted_upgrade_recognizes_only_the_managed_package_diversion(self):
+        entry = self.root / 'entry'
+        original = self.root / 'store' / 'git-real'
+        (self.root / 'gate').unlink()
+        entry.chmod(0o4755)
+        original.write_text('fixture package original')
+        # Isolate all package metadata. Ordinary files stand in for the public entry and original.
+        fixture = '''
+dpkg-divert() {
+    case "$1" in
+        --listpackage) echo LOCAL ;;
+        --truename) echo "$FIXTURE_DIVERSION" ;;
+        *) return 1 ;;
+    esac
+}
+'''
+        def detect(target):
+            return subprocess.run(['bash', '-s', '--', 'git-gate-version', self.token],
+                                  input=fixture + self.script, text=True, capture_output=True, timeout=5,
+                                  env={**os.environ, 'FIXTURE_DIVERSION': str(target)}).returncode
+
+        self.assertEqual(detect(original), 76)
+        self.assertNotIn(detect(self.root / 'foreign'), (0, 76))
+        original.unlink()
+        self.assertNotIn(detect(original), (0, 76))
 
     def test_preparation_failure_never_retries_recovery(self):
         result = self.dispatch(fault='prepare')
@@ -143,6 +241,8 @@ class PolicyTests(unittest.TestCase):
         for key, value in {'STORE': self.store, 'PATHS': self.paths, 'GATE': self.gate,
                            'diversions': lambda: {path: path in self.diverted for path in self.paths},
                            'divert': self.divert,
+                           'gate_group': lambda: 44001, 'set_store_access': lambda gid=None: None,
+                           'publish': fixture_publish(policy.publish),
                            'run': self.fake_compile}.items():
             self.enterContext(patch.object(policy, key, value))
 
@@ -157,7 +257,8 @@ class PolicyTests(unittest.TestCase):
         Path(args[args.index('-o') + 1]).write_bytes(b'non-executable wrapper fixture')
 
     def test_off_does_not_change_fresh_package(self):
-        with patch.object(policy, 'publish', side_effect=AssertionError):
+        with patch.object(policy, 'publish', side_effect=AssertionError), \
+                patch.object(policy, 'gate_group', side_effect=AssertionError):
             policy.main(['preserve', 'unused'])
             policy.configure(False, 'unused')
         self.assertFalse(policy.active())
@@ -182,6 +283,16 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(self.gate.exists())
         policy.configure(False, 'unused')
 
+    @unittest.skipUnless(os.name == 'posix', 'The transport refusal runs in Linux.')
+    def test_transport_refusals_explain_the_operator_rule(self):
+        policy.configure(True, 'unused')
+        for path, saved in self.paths.items():
+            if saved in ('receive-original', 'send-original'):
+                result = subprocess.run(['/bin/sh', str(path)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('operator enabled Restrict Git commands', result.stderr)
+                self.assertIn('Do not retry through a script or another tool', result.stderr)
+
     def test_wrapper_is_compiled_once_per_source_even_after_disable(self):
         source = b'inert replacement source'
         with patch.object(policy, 'run', side_effect=self.fake_compile) as compile_gate:
@@ -193,6 +304,14 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(compile_gate.call_count, 2)
             self.assertEqual(compile_gate.call_args.kwargs['input'], source)
             self.assertEqual(len(list(self.store.glob('git-wrapper-*'))), 1)
+
+    def test_unavailable_private_group_leaves_package_and_diversions_intact(self):
+        with patch.object(policy, 'gate_group', side_effect=RuntimeError('Private group is unavailable')):
+            with self.assertRaisesRegex(policy.PreparationError, 'Private group'):
+                policy.configure(True, 'unused')
+        self.assertEqual({path: path.read_bytes() for path in self.paths}, self.originals)
+        self.assertEqual(self.diverted, set())
+        self.assertFalse(self.gate.exists())
 
     def test_legacy_recovery_finishes_before_mutation(self):
         self.gate.write_bytes(b'legacy wrapper')
@@ -263,7 +382,9 @@ class PolicyTests(unittest.TestCase):
 
         real = importlib.util.module_from_spec(SPEC)
         SPEC.loader.exec_module(real)
-        with patch.multiple(real, PATHS=self.paths, GATE=self.gate, STORE=self.store, run=guarded_run):
+        with patch.multiple(real, PATHS=self.paths, GATE=self.gate, STORE=self.store,
+                            gate_group=lambda: 44001, set_store_access=lambda gid=None: None,
+                            publish=fixture_publish(real.publish), run=guarded_run):
             real.configure(True, 'unused')
             self.assertTrue(all(real.diversion(path) for path in self.paths))
             real.configure(False, 'unused')
@@ -276,28 +397,356 @@ class PolicyTests(unittest.TestCase):
         # The fixture calls the wrapper's pure classifier, never its entry point.
         source.write_text(
             '#define main unused_wrapper_main\n#include "git-gate.c"\n#undef main\n'
-            'int main(void) {\n'
-            '  char *args[] = {"fixture", "-C", "folder", "--", "commit", NULL};\n'
-            '  return !is_blocked(subcommand(5, args)) || !is_blocked("push")\n'
-            '      || is_blocked("log") || is_blocked("fetch") || is_blocked(NULL);\n}\n'
+            'int main(int argc, char **argv) { return is_blocked(subcommand(argc, argv)); }\n'
         )
         subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-I', str(ROOT / 'guest'),
                         str(source), '-o', str(binary)], check=True)
-        subprocess.run([binary], check=True)
+        for verb in ('commit', 'push', 'merge', 'rebase', 'revert', 'cherry-pick', 'am'):
+            for options in ([], ['-C', 'folder with spaces', '--'], ['-c', 'fixture.value=test'],
+                            ['--attr-source', 'HEAD'], ['--shallow-file', 'fixture-shallow-file']):
+                with self.subTest(verb=verb, options=options):
+                    self.assertEqual(subprocess.run([binary, *options, verb]).returncode, 1)
+
+        for args in ([], ['--'], ['log'], ['-C', 'commit', 'fetch'], ['--no-pager', 'status', 'push']):
+            with self.subTest(args=args):
+                self.assertEqual(subprocess.run([binary, *args]).returncode, 0)
 
     def test_rule_changes_are_idempotent_and_preserve_user_text(self):
         directory = self.root / '.codex'
         directory.mkdir()
         file = directory / 'AGENTS.md'
-        prefix = policy.LEGACY_MESSAGE + '\noperator guidance\n'
-        owned = '<!-- AgentsWSL begin -->\nfolder notes\n'
-        end = '<!-- AgentsWSL end -->\n'
-        file.write_text(prefix + owned + policy.LEGACY_MESSAGE + '\n' + end)
+        outside = 'operator guidance\n<!-- AgentsWSL begin -->\nfolder notes\n<!-- AgentsWSL end -->\n'
+        file.write_text(outside + policy.BEGIN + '\noutdated fixture text\n' + policy.END + '\n')
         policy.sync_rules(self.root, True)
+        first = file.stat()
         policy.sync_rules(self.root, True)
-        self.assertEqual(file.read_text(), prefix + owned + policy.MESSAGE + '\n' + end)
+        self.assertEqual(file.stat().st_mtime_ns, first.st_mtime_ns)
+        self.assertEqual(file.read_text().count(policy.GIT_INSTRUCTION), 1)
+        self.assertTrue(file.read_text().endswith(outside))
+        self.assertNotIn('outdated fixture text', file.read_text())
         policy.sync_rules(self.root, False)
-        self.assertEqual(file.read_text(), prefix + owned + end)
+        self.assertEqual(file.read_text(), outside)
+
+    def test_guest_profiles_receive_custom_text_and_the_current_switch(self):
+        cursor = self.root / '.cursor/rules/agentswsl.mdc'
+        cursor.parent.mkdir(parents=True)
+        header = b'---\r\nalwaysApply: true\r\n---\r\n'
+        cursor.write_bytes(header + b'workspace guidance')
+        override = self.root / '.codex/AGENTS.override.md'
+        override.parent.mkdir()
+        override.write_bytes(b'\xef\xbb\xbfkeep this override')
+        custom = "Keep the operator's `$notes` in order.\n\n\u8c22\u8c22."
+        paths = [cursor, override, *(self.root / path for path in
+                 ('.codex/AGENTS.md', '.grok/AGENTS.md', '.claude/CLAUDE.md',
+                  '.gemini/GEMINI.md', '.copilot/copilot-instructions.md'))]
+        for enabled in (True, False, True):
+            policy.sync_rules(self.root, enabled, custom)
+            for path in paths:
+                body = path.read_text(encoding='utf-8')
+                self.assertEqual(body.count(custom), 1, path)
+                self.assertEqual(body.count(policy.GIT_INSTRUCTION), int(enabled), path)
+            self.assertTrue(cursor.read_bytes().startswith(header))
+        policy.sync_rules(self.root, True, '')
+        for path in paths:
+            self.assertNotIn(custom, path.read_text(encoding='utf-8'))
+            self.assertIn(policy.GIT_INSTRUCTION, path.read_text(encoding='utf-8'))
+        policy.sync_rules(self.root, False, '')
+        self.assertEqual(cursor.read_bytes(), header + b'workspace guidance')
+        self.assertEqual(override.read_bytes(), b'\xef\xbb\xbfkeep this override')
+
+    def test_blank_override_stays_blank_and_manually_written_rule_is_preserved(self):
+        folder = self.root / '.codex'
+        folder.mkdir()
+        override = folder / 'AGENTS.override.md'
+        override.write_text('\n')
+        normal = folder / 'AGENTS.md'
+        normal.write_bytes(b'user instructions without a final newline')
+        policy.sync_rules(self.root, False, 'new guidance')
+        self.assertEqual(override.read_text(), '\n')
+        policy.sync_rules(self.root, False, '')
+        self.assertEqual(normal.read_bytes(), b'user instructions without a final newline')
+
+    def test_workspace_repair_refreshes_marked_notes_and_preserves_operator_guidance(self):
+        cursor = self.root / '.cursor/rules/agentswsl.mdc'
+        cursor.parent.mkdir(parents=True)
+        summary = '<!-- AgentsWSL begin -->\n/old  read-only\n<!-- AgentsWSL end -->\n'
+        cursor.write_text('---\nalwaysApply: true\n---\n' + summary + 'manual Cursor guidance\n')
+        for _ in range(2):
+            policy.sync_rules(self.root, True, 'my instructions', 'Current inbox and shares')
+        content = cursor.read_text()
+        self.assertIn('manual Cursor guidance', content)
+        self.assertTrue(content.startswith('---\nalwaysApply: true\n---\n'))
+        self.assertNotIn('/old', content)
+        self.assertEqual(content.count('Current inbox and shares'), 1)
+        self.assertEqual(content.count('my instructions'), 1)
+        normal = self.root / '.codex/AGENTS.md'
+        self.assertEqual(normal.read_text().count('Current inbox and shares'), 1)
+        policy.sync_rules(self.root, False, 'my instructions')
+        self.assertNotIn(policy.GIT_INSTRUCTION, cursor.read_text())
+        self.assertIn('Current inbox and shares', normal.read_text())
+
+    def test_malformed_markers_or_invalid_input_never_publish_partial_rules(self):
+        path = self.root / '.gemini/GEMINI.md'
+        path.parent.mkdir()
+        path.write_text(policy.BEGIN + '\nprivate instructions without end')
+        for text in ('normal text', policy.END, 'x\0y', 'x' * 8193, '\U0001f600' * 4097):
+            with self.subTest(length=len(text)), self.assertRaises(ValueError):
+                policy.sync_rules(self.root, False, text)
+            self.assertFalse((self.root / '.codex/AGENTS.md').exists())
+            self.assertFalse(any((self.root / '.codex').glob('tmp*')))
+        self.assertTrue(path.read_text().endswith('without end'))
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux profile permissions')
+    def test_redirected_profile_is_not_followed_and_modes_are_preserved(self):
+        elsewhere = self.root / 'elsewhere'
+        elsewhere.mkdir()
+        redirected = self.root / '.claude'
+        redirected.symlink_to(elsewhere, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'regular file'):
+            policy.sync_rules(self.root, False, 'example')
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        redirected.unlink()
+        path = self.root / '.codex/AGENTS.md'
+        path.write_text('my local instructions')
+        path.chmod(0o640)
+        policy.sync_rules(self.root, True, 'new instructions')
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+
+    def test_mid_publish_failure_restores_earlier_targets(self):
+        codex = self.root / '.codex/AGENTS.md'
+        codex.parent.mkdir()
+        codex.write_bytes(b'original')
+        replace = os.replace
+        def fail_second(source, target):
+            if target == self.root / '.grok/AGENTS.md':
+                raise OSError('fixture write failed')
+            replace(source, target)
+        with patch.object(policy.os, 'replace', fail_second), self.assertRaisesRegex(OSError, 'fixture write'):
+            policy.sync_rules(self.root, True)
+        self.assertEqual(codex.read_bytes(), b'original')
+        self.assertFalse((self.root / '.grok/AGENTS.md').exists())
+
+
+@unittest.skipUnless(os.name == 'posix' and Path('/proc').is_dir() and os.geteuid() == 0
+                     and shutil.which('cc'), 'Linux root and C toolchain for temporary ownership fixtures')
+class GateCredentialTests(unittest.TestCase):
+    """Run the shipped wrapper and installer against an inert native recorder in /tmp."""
+
+    def setUp(self):
+        import grp
+        import pwd
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.root.chmod(0o755)
+        self.store = self.root / 'private'
+        self.store.mkdir(mode=0o700)
+        self.gate = self.root / 'gate'
+        self.entry = self.root / 'bin/git'
+        self.core = self.root / 'core/git'
+        self.entry.parent.mkdir()
+        self.core.parent.mkdir()
+        self.paths = {
+            self.entry: 'git-real', self.core: 'core-original',
+            self.core.with_name('git-receive-pack'): 'receive-original',
+            self.core.with_name('git-send-pack'): 'send-original',
+        }
+        account = pwd.getpwnam('nobody')
+        self.caller = dict(user=account.pw_uid, group=account.pw_gid, extra_groups=[])
+        assigned = {group.gr_gid for group in grp.getgrall()} | {account.pw_gid}
+        self.reader_gid = next(gid for gid in range(50000, 60000) if gid not in assigned)
+        self.backend = self.store / 'git-real'
+        self.diverted = set()
+        source = (ROOT / 'guest/git-gate.c').read_text()
+        self.assertEqual(source.count('"/usr/lib/agentswsl/git-real"'), 1)
+        self.source = source.replace('"/usr/lib/agentswsl/git-real"', f'"{self.backend}"').encode()
+        (self.store / 'git-gate.c').write_bytes(self.source)
+        subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-DFIXTURE_CHILD=' + json.dumps(str(self.core)),
+                        str(ROOT / 'tests/policy-recorder.c'),
+                        '-o', str(self.entry)], check=True)
+
+        for path in list(self.paths)[1:]:
+            path.symlink_to('../bin/git')
+        self.enterContext(patch.multiple(
+            policy, PATHS=self.paths, GATE=self.gate, STORE=self.store, gate_group=lambda: self.reader_gid,
+            diversions=lambda: {path: path in self.diverted for path in self.paths}, divert=self.divert,
+        ))
+
+    def divert(self, path, enable):
+        if enable:
+            self.diverted.add(path)
+        else:
+            self.diverted.remove(path)
+
+    def invoke(self, entry, *args, name='fixture-launcher'):
+        # Every executable in this fixture is either the compiled wrapper or the inert recorder.
+        return subprocess.run([name, *args], executable=entry, cwd=self.root, env={'PATH': '/dev/null'},
+                              text=True, capture_output=True, timeout=5, **self.caller)
+
+    def assert_restricted(self):
+        for path in (self.entry, self.core, self.gate):
+            with self.subTest(path=path):
+                metadata = path.stat()
+                self.assertEqual((metadata.st_uid, metadata.st_gid, stat.S_IMODE(metadata.st_mode)),
+                                 (0, self.reader_gid, 0o2755))
+                allowed = self.invoke(path, 'fixture-command', 'folder with spaces')
+                self.assertEqual(allowed.returncode, 0, allowed.stderr)
+                identity, name, *arguments = allowed.stdout.splitlines()
+                expected_identity = [self.caller['user']] * 3 + [self.caller['group']] * 3 + [0]
+                self.assertEqual(list(map(int, identity.split())), expected_identity)
+                self.assertEqual([name, *arguments], ['git', 'fixture-command', 'folder with spaces'])
+                blocked = self.invoke(path, '-C', 'folder with spaces', 'commit')
+                self.assertNotEqual(blocked.returncode, 0)
+                self.assertEqual(blocked.stdout, '')
+                self.assertIn("'commit' is refused because the operator enabled Restrict Git commands", blocked.stderr)
+                self.assertIn('report what is ready for review', blocked.stderr)
+                self.assertIn('Do not retry through a script or another tool', blocked.stderr)
+
+        with self.assertRaises(PermissionError):
+            self.invoke(self.backend)
+
+    def test_allowed_command_gets_only_the_callers_credentials(self):
+        policy.configure(True, 'unused')
+        self.assert_restricted()
+        self.backend.unlink()
+        unavailable = self.invoke(self.entry, 'fixture-command')
+        self.assertNotEqual(unavailable.returncode, 0)
+        self.assertEqual(unavailable.stdout, '')
+
+    def test_child_reentering_through_a_second_gate_is_checked_again(self):
+        policy.configure(True, 'unused')
+        nested = self.invoke(self.entry, 'reenter-fixture', 'fixture-command')
+        self.assertEqual(nested.returncode, 0, nested.stderr)
+        self.assertEqual(nested.stdout.splitlines()[1:], ['git', 'fixture-command'])
+
+        for verb in ('commit', 'merge', 'rebase'):
+            with self.subTest(verb=verb):
+                refused = self.invoke(self.entry, 'reenter-fixture', verb)
+                self.assertEqual(refused.returncode, 1)
+                self.assertIn('refused', refused.stderr)
+                self.assertEqual(refused.stdout, '')
+
+    def test_package_applets_receive_the_same_command_policy(self):
+        policy.configure(True, 'unused')
+        allowed = self.invoke(self.core, 'fixture-command', name='git-upload-pack')
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertEqual(allowed.stdout.splitlines()[1:], ['git-upload-pack', 'fixture-command'])
+
+        for applet in ('git-commit', 'git-merge', 'git-send-pack', 'git-receive-pack'):
+            with self.subTest(applet=applet):
+                refused = self.invoke(self.core, 'fixture-command', name=applet)
+                self.assertEqual(refused.returncode, 1)
+                self.assertIn('refused', refused.stderr)
+                self.assertEqual(refused.stdout, '')
+
+    def test_refuses_unsafe_or_replaced_package_binary(self):
+        policy.configure(True, 'unused')
+
+        def assert_closed():
+            result = self.invoke(self.entry, 'fixture-command')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, '')
+
+        # A harmless success-only binary makes an accidental execution observable.
+        original = self.store / 'original'
+        self.backend.rename(original)
+        shutil.copyfile('/usr/bin/true', self.backend)
+
+        for mode in (0o4755, 0o2755, 0o775, 0o777):
+            with self.subTest(mode=oct(mode)):
+                self.backend.chmod(mode)
+                assert_closed()
+        self.backend.unlink()
+        self.backend.symlink_to(original)
+        assert_closed()
+        self.backend.unlink()
+        original.rename(self.backend)
+        os.chown(self.backend, self.caller['user'], self.caller['group'])
+        assert_closed()
+
+    def test_reserved_group_has_stable_exclusive_ownership(self):
+        import grp
+        import pwd
+
+        real = importlib.util.module_from_spec(SPEC)
+        SPEC.loader.exec_module(real)
+        group = SimpleNamespace(gr_name=real.GATE_GROUP, gr_gid=self.reader_gid, gr_mem=[])
+        records = {group.gr_name: group}
+        users = []
+        self.enterContext(patch.object(real, 'STORE', self.store))
+        self.enterContext(patch.object(grp, 'getgrnam', side_effect=records.__getitem__))
+        self.enterContext(patch.object(grp, 'getgrall', side_effect=lambda: list(records.values())))
+        self.enterContext(patch.object(pwd, 'getpwall', return_value=users))
+
+        def reserve(*args):
+            self.assertEqual(args, ('groupadd', '--system', group.gr_name))
+            records[group.gr_name] = group
+
+        create = self.enterContext(patch.object(real, 'run', side_effect=reserve))
+        marker = self.store / 'git-gate-group'
+
+        with self.assertRaises(RuntimeError):
+            real.gate_group()
+        self.assertFalse(marker.exists())
+        create.assert_not_called()
+        records.clear()
+        self.assertEqual(real.gate_group(), self.reader_gid)
+        self.assertEqual(real.gate_group(), self.reader_gid)
+        self.assertEqual(create.call_count, 1)
+        metadata = marker.stat()
+        self.assertEqual((metadata.st_uid, metadata.st_gid, stat.S_IMODE(metadata.st_mode)),
+                         (0, self.reader_gid, 0o600))
+        group.gr_mem.append('fixture-member')
+
+        with self.assertRaises(RuntimeError):
+            real.gate_group()
+        group.gr_mem.clear()
+        users.append(SimpleNamespace(pw_gid=self.reader_gid))
+
+        with self.assertRaises(RuntimeError):
+            real.gate_group()
+        users.clear()
+        records['other'] = SimpleNamespace(gr_name='other', gr_gid=self.reader_gid, gr_mem=[])
+
+        with self.assertRaises(RuntimeError):
+            real.gate_group()
+        records.clear()
+
+        with self.assertRaises(RuntimeError):
+            real.gate_group()
+        self.assertEqual(create.call_count, 1)
+
+    def test_upgrade_replaces_each_root_gate_and_preserves_package_updates(self):
+        # Release 1.0.0 leaves these diversion records and three installed setuid gates.
+        for path, parked in self.paths.items():
+            path.rename(self.store / parked)
+            path.write_bytes(b'old-wrapper fixture')
+            path.chmod(0o4755 if path.name == 'git' else 0o755)
+            self.diverted.add(path)
+        self.gate.write_bytes(self.entry.read_bytes())
+        self.gate.chmod(0o4755)
+        original = self.backend.read_bytes()
+        policy.main(['preserve', 'unused'])
+        self.assert_restricted()
+
+        # Model dpkg replacing its diverted regular file with a new package version.
+        replacement = self.store / 'update'
+        replacement.write_bytes(original + b'updated package fixture')
+        replacement.chmod(0o755)
+        replacement.replace(self.backend)
+        self.assert_restricted()
+        policy.configure(False, 'unused')
+        self.assertEqual(self.entry.read_bytes(), original + b'updated package fixture')
+        self.assertEqual(stat.S_IMODE(self.entry.stat().st_mode), 0o755)
+        self.assertTrue(self.core.is_symlink())
+        self.assertFalse(self.gate.exists())
+        self.assertEqual(self.diverted, set())
+        stored = self.store.stat()
+        self.assertEqual((stored.st_uid, stored.st_gid, stat.S_IMODE(stored.st_mode)), (0, 0, 0o700))
+        restored = self.invoke(self.entry, 'fixture-command')
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertEqual(restored.stdout.splitlines()[1], 'fixture-launcher')
 
 
 class LegacyArchiveTests(unittest.TestCase):
