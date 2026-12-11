@@ -46,6 +46,81 @@ function Test-DesktopLaunchPolicy( [string] $Runtime ) {
 	Write-Output 'PASS  All four session and window-station combinations use the expected launch policy.'
 }
 
+# An elevated installer must still open the app as the same user, without elevation.
+function Test-UnelevatedLaunch( [string] $Runtime ) {
+
+	if ( -not ( 'OpenInstalledUserApp' -as [type] ) ) {
+		Add-Type -Path ( Join-Path $Runtime 'windows/AgentsWSL.SetupLaunch.cs' )
+	}
+	if ( -not [OpenInstalledUserApp]::HasInteractiveDesktop ) {
+		$script:canOpenUnelevated = $false
+		return
+	}
+
+	$dir = Join-Path $work 'unelevated-launch'
+	[void] [IO.Directory]::CreateDirectory( $dir )
+	Grant-FixtureDirectory $dir
+	$source = Join-Path $work 'LaunchProbe.cs'
+	$binary = Join-Path $dir 'LaunchProbe.exe'
+	$code = @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Security.Principal;
+
+internal static class LaunchProbe {
+	private static int Main() {
+		string folder = Path.GetDirectoryName( Process.GetCurrentProcess().MainModule.FileName );
+		var user = WindowsIdentity.GetCurrent();
+		bool admin = new WindowsPrincipal( user ).IsInRole( WindowsBuiltInRole.Administrator );
+		File.WriteAllText( Path.Combine( folder, "launch-probe.txt" ), user.User.Value + " " + admin );
+		return 0;
+	}
+}
+'@
+	[IO.File]::WriteAllText( $source, $code )
+	& "$env:SystemRoot/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /nologo /target:winexe /platform:x64 "/out:$binary" $source | Out-Null
+	Assert-Msi ( $LASTEXITCODE -eq 0 ) 'could not build the unelevated launch probe'
+
+	$ordinary = [OpenInstalledUserApp].GetMethod( 'HasOrdinaryUserToken', [Reflection.BindingFlags]'Static,NonPublic' )
+	try {
+		[OpenInstalledUserApp]::Start( $binary, $dir )
+	} catch [ComponentModel.Win32Exception] {
+		if ( $_.Exception.NativeErrorCode -ne 5 -or $ordinary.Invoke( $null, @() ) ) { throw }
+		$script:canOpenUnelevated = $false
+		Write-Output 'PASS  This elevated session has no ordinary user token, so the launcher leaves the app closed.'
+		return
+	}
+	$receipt = Join-Path $dir 'launch-probe.txt'
+	$elapsed = [Diagnostics.Stopwatch]::StartNew()
+	while ( -not [IO.File]::Exists( $receipt ) -and $elapsed.Elapsed.TotalSeconds -lt 15 ) {
+		Start-Sleep -Milliseconds 100
+	}
+	Assert-Msi ( [IO.File]::Exists( $receipt ) ) 'the interactive launcher did not start'
+	$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+	try {
+		Assert-Msi ( [IO.File]::ReadAllText( $receipt ) -ceq ( $identity.User.Value + ' False' ) ) 'the launcher stayed elevated or changed Windows user'
+	} finally { $identity.Dispose() }
+	$script:canOpenUnelevated = $true
+	Write-Output 'PASS  An interactive launch opens as the installing user without elevation.'
+}
+
+# CI temp directories can inherit access through Administrators, and an elevated
+# creator marks them so a normal user cannot write. The unelevated tray writes here.
+function Grant-FixtureDirectory( [string] $Directory ) {
+
+	$user = [Security.Principal.WindowsIdentity]::GetCurrent()
+	try {
+		if ( -not [Security.Principal.WindowsPrincipal]::new( $user ).IsInRole( [Security.Principal.WindowsBuiltInRole]::Administrator ) ) { return }
+		$acl = Get-Acl -LiteralPath $Directory
+		$acl.AddAccessRule( [Security.AccessControl.FileSystemAccessRule]::new(
+			$user.User, 'Modify', 'ContainerInherit, ObjectInherit', 'None', 'Allow' ) )
+		Set-Acl -LiteralPath $Directory -AclObject $acl
+		& "$env:SystemRoot\System32\icacls.exe" $Directory /setintegritylevel '(OI)(CI)M' | Out-Null
+		Assert-Msi ( $LASTEXITCODE -eq 0 ) 'could not let the unelevated launcher write its receipts'
+	} finally { $user.Dispose() }
+}
+
 function Get-DbValue( $Database, [string] $Sql ) {
 
 	$view = $Database.OpenView( $Sql )
@@ -206,17 +281,7 @@ function Invoke-Installer( [string] $Options, [int] $Expected = 0, [string] $Bus
 function Initialize-FixtureTray( [string] $Directory ) {
 
 	[void] [IO.Directory]::CreateDirectory( $Directory )
-	$user = [Security.Principal.WindowsIdentity]::GetCurrent()
-	try {
-		if ( [Security.Principal.WindowsPrincipal]::new( $user ).IsInRole( [Security.Principal.WindowsBuiltInRole]::Administrator ) ) {
-			# CI temp directories can inherit access through Administrators. Grant the
-			# ordinary user access to this inert tray and its receipts.
-			$acl = Get-Acl -LiteralPath $Directory
-			$acl.AddAccessRule( [Security.AccessControl.FileSystemAccessRule]::new(
-				$user.User, 'Modify', 'ContainerInherit, ObjectInherit', 'None', 'Allow' ) )
-			Set-Acl -LiteralPath $Directory -AclObject $acl
-		}
-	} finally { $user.Dispose() }
+	Grant-FixtureDirectory $Directory
 
 	$script = @'
 param( [switch] $Startup )
@@ -266,16 +331,16 @@ if ( Test-Path -LiteralPath ( Join-Path $PSScriptRoot 'legacy-tray' ) ) {
 
 function Wait-FixtureTray( [string] $Directory, [int] $Count, [string] $Previous, [switch] $Manual ) {
 
-	if ( -not $actionHasDesktop -and -not $Manual ) {
+	if ( ( -not $actionHasDesktop -or -not $script:canOpenUnelevated ) -and -not $Manual ) {
 		$starts = @( Get-ChildItem -LiteralPath $Directory -Filter 'started-*' -File )
 		Assert-Msi ( $starts.Count -eq $Count - 1 ) 'an unattended installation launched a user interface'
 		if ( $Previous ) {
 			Assert-Msi ( [IO.File]::Exists( ( Join-Path $Directory "closed-$Previous" ) ) ) 'the preceding fixture tray was not closed'
 		}
 		# An interactive caller can still exercise the real non-elevated launcher.
-		# A service runner starts only the inert fixture to exercise the tray handoff.
+		# A service runner, or an auto-elevated session with no ordinary token, starts the inert fixture.
 		$launcher = Join-Path $Directory 'AgentsWSL.exe'
-		if ( $callerHasDesktop ) {
+		if ( $callerHasDesktop -and $script:canOpenUnelevated ) {
 			[OpenInstalledUserApp]::Start( $launcher, $Directory )
 		} else {
 			Start-Process -FilePath $launcher -WindowStyle Hidden
@@ -554,6 +619,8 @@ try {
 
 	if ( $Lifecycle ) {
 		Test-DesktopLaunchPolicy $payload
+		$script:canOpenUnelevated = $false
+		Test-UnelevatedLaunch $payload
 		$callerHasDesktop = [OpenInstalledUserApp]::HasInteractiveDesktop
 		$callerSession    = [Diagnostics.Process]::GetCurrentProcess().SessionId
 		Write-Output "Installer test session $callerSession, interactive desktop: $callerHasDesktop."
