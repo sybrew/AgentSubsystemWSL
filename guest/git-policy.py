@@ -417,6 +417,36 @@ def workspace_context(before, description, cursor):
     return content + separator + '\n'.join((begin, description, end, ''))
 
 
+def redirects(path):
+    """A symlink or directory junction can point this profile at another folder."""
+    if path.is_symlink():
+        return True
+    if os.name != 'nt' or not exists(path):
+        return False
+    return bool(getattr(os.lstat(path), 'st_file_attributes', 0) & 0x400)
+
+
+def instruction_file(home, relative):
+    """Keep an instruction file inside the resolved home.
+
+    A junction above the home is only how that folder was opened. A redirect
+    inside the home can replace one profile with another and is refused.
+    """
+    if Path(relative).is_absolute() or '..' in Path(relative).parts:
+        raise ValueError(f'The instruction file must be a regular file in the agent home: {relative}')
+    root = home.resolve()
+    current = root
+    for part in Path(relative).parts:
+        current = current / part
+        if redirects(current):
+            raise ValueError(f'The instruction file must be a regular file in the agent home: {relative}')
+    if exists(current) and not current.is_file():
+        raise ValueError(f'The instruction file must be a regular file in the agent home: {relative}')
+    if not current.resolve().is_relative_to(root):
+        raise ValueError(f'The instruction file must be a regular file in the agent home: {relative}')
+    return current
+
+
 def sync_rules(home, enabled, custom='', description=None):
     """Prepare every target before publishing. Only run this in the guest as agent."""
     custom = custom.replace('\r\n', '\n').replace('\r', '\n').strip('\n')
@@ -436,9 +466,7 @@ def sync_rules(home, enabled, custom='', description=None):
     with ExitStack() as cleanup:
         changes = []
         for relative in targets:
-            path = home / relative
-            if path.resolve() != path or (exists(path) and not path.is_file()):
-                raise ValueError(f'The instruction file must be a regular file in the agent home: {relative}')
+            path = instruction_file(home, relative)
             existed = path.exists()
             before = path.read_bytes() if existed else b''
             if relative.endswith('AGENTS.override.md') and not before.strip():

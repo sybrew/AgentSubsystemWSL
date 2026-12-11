@@ -33,6 +33,18 @@ python -B build/release.py <tag> <new-directory-b>
 
 Expand `<new-directory-a>\*-portable.zip`. In Windows PowerShell, run `tests\AgentsWSL.ReleaseMsi.Tests.ps1 -Lifecycle` with both MSIs, the setup EXE, the expanded payload, and the version. The arguments are in [docs/Verification.md](../../../docs/Verification.md). Then copy `tests` into that payload and run its `tests\AgentsWSL.Tests.ps1`. That is the packaged offline driver.
 
+## Runner temporary folder
+
+The hosted job's temporary folder is a directory junction. A normal local temp folder hides path differences that the runner exposes. Before trusting a Windows pass, run the Python suites with `TEMP` and `TMP` set to a junction that points at a real folder:
+
+```powershell
+cmd /c mklink /J <junction> <real-folder>
+$env:TEMP = '<junction>'
+$env:TMP = '<junction>'
+```
+
+Remove the junction with `cmd /c rmdir <junction>` when finished. Do not delete the real folder through the junction by mistake.
+
 ## What a local pass does not prove
 
 A non-administrator session does not exercise the hosted runner. The `windows-2025` image sets `ConsentPromptBehaviorAdmin` to 0. The job is an administrator in an interactive session and has no second, ordinary user token. Opening the installed app from that process would keep administrator rights, so the installer returns Windows error 5 and the install still succeeds.

@@ -411,6 +411,27 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(subprocess.run([binary, *args]).returncode, 0)
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows directory junction')
+    def test_instruction_file_under_a_directory_junction_is_written_in_place(self):
+        real = self.root / 'real-home'
+        link = self.root / 'linked-home'
+        real.mkdir()
+        subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(real)], check=True, stdout=subprocess.DEVNULL)
+        policy.sync_rules(link, False, 'guidance')
+        written = real / '.codex/AGENTS.md'
+        self.assertTrue(written.is_file())
+        self.assertIn('guidance', written.read_text(encoding='utf-8'))
+        profile = real / '.codex'
+        elsewhere = real / 'elsewhere'
+        elsewhere.mkdir()
+        profile_link = real / 'junction-profile'
+        subprocess.run(['cmd', '/c', 'mklink', '/J', str(profile_link), str(elsewhere)], check=True, stdout=subprocess.DEVNULL)
+        os.replace(profile, profile.with_name('kept-profile'))
+        os.replace(profile_link, profile)
+        with self.assertRaisesRegex(ValueError, 'regular file'):
+            policy.sync_rules(link, False, 'elsewhere')
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
     def test_rule_changes_are_idempotent_and_preserve_user_text(self):
         directory = self.root / '.codex'
         directory.mkdir()
@@ -517,8 +538,10 @@ class PolicyTests(unittest.TestCase):
         codex.parent.mkdir()
         codex.write_bytes(b'original')
         replace = os.replace
+        grok = (self.root / '.grok/AGENTS.md').resolve()
         def fail_second(source, target):
-            if target == self.root / '.grok/AGENTS.md':
+            # The home may be opened through a directory junction. Compare the resolved file.
+            if Path(target).resolve() == grok:
                 raise OSError('fixture write failed')
             replace(source, target)
         with patch.object(policy.os, 'replace', fail_second), self.assertRaisesRegex(OSError, 'fixture write'):
