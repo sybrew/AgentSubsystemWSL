@@ -30,6 +30,22 @@ function Assert-Msi( $Condition, $Message ) {
 	}
 }
 
+# Exercise the packaged launch decision without creating a privileged window station.
+function Test-DesktopLaunchPolicy( [string] $Runtime ) {
+
+	Add-Type -Path ( Join-Path $Runtime 'windows/AgentsWSL.SetupLaunch.cs' )
+	$canOpen = [OpenInstalledUserApp].GetMethod( 'CanOpenDesktop', [Reflection.BindingFlags]'Static,NonPublic' )
+
+	foreach ( $session in 0, 1 ) {
+		foreach ( $interactive in $false, $true ) {
+			$expected = $session -eq 1 -and $interactive
+			$actual   = $canOpen.Invoke( $null, @( $session, $interactive ) )
+			Assert-Msi ( $actual -eq $expected ) "incorrect launch decision for session $session, interactive desktop: $interactive"
+		}
+	}
+	Write-Output 'PASS  All four session and window-station combinations use the expected launch policy.'
+}
+
 function Get-DbValue( $Database, [string] $Sql ) {
 
 	$view = $Database.OpenView( $Sql )
@@ -123,7 +139,7 @@ function Invoke-Installer( [string] $Options, [int] $Expected = 0, [string] $Bus
 	} while ( $true )
 
 	if ( $run.ExitCode -ne $Expected ) {
-		Select-String -LiteralPath $log -Pattern '^Action ended .*Return value 3|^DEBUG: Error [0-9]+' | Select-Object -Last 8 | ForEach-Object Line
+		Select-String -LiteralPath $log -Pattern 'CustomAction .* returned actual error code|Action ended .*Return value 3|(?:DEBUG: )?Error 17[0-9]{2}' | Select-Object -Last 10 | ForEach-Object Line
 		throw "Windows Installer returned $($run.ExitCode), expected $Expected."
 	}
 
@@ -188,6 +204,16 @@ if ( Test-Path -LiteralPath ( Join-Path $PSScriptRoot 'legacy-tray' ) ) {
 
 function Wait-FixtureTray( [string] $Directory, [int] $Count, [int] $Previous = 0, [switch] $Manual ) {
 
+	if ( -not $hasDesktop -and -not $Manual ) {
+		$starts = @( Get-ChildItem -LiteralPath $Directory -Filter 'started-*' -File )
+		Assert-Msi ( $starts.Count -eq $Count - 1 ) 'an unattended installation launched a user interface'
+		if ( $Previous ) {
+			Assert-Msi ( [IO.File]::Exists( ( Join-Path $Directory "closed-$Previous" ) ) ) 'the preceding fixture tray was not closed'
+		}
+		# Keep exercising the actual tray handoff and active transport on a service runner.
+		Start-Process -FilePath ( Join-Path $Directory 'AgentsWSL.exe' ) -WindowStyle Hidden
+		$Manual = $true
+	}
 	$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 	$elevated = $Manual -and [Security.Principal.WindowsPrincipal]::new( $identity ).IsInRole( [Security.Principal.WindowsBuiltInRole]::Administrator )
 	$expected = "False $($identity.User.Value) $elevated"
@@ -204,8 +230,8 @@ function Wait-FixtureTray( [string] $Directory, [int] $Count, [int] $Previous = 
 		Start-Sleep -Milliseconds 100
 	} while ( $elapsed.Elapsed.TotalSeconds -lt 15 )
 
-	Select-String -LiteralPath $script:lastInstallerLog -Pattern 'Action .* (CloseRunningTray|CheckRuntimeFiles|OpenInstalledApp)\.|Skipping action: OpenInstalledApp' | ForEach-Object { Write-Warning $_.Line }
-	throw "Expected one new visible, non-elevated launcher for the installing account on launch $Count. Found $($starts.Count) starts and $($active.Count) unclosed receipts."
+	Select-String -LiteralPath $script:lastInstallerLog -Pattern 'Action .* (CloseRunningTray|CheckRuntimeFiles|OpenInstalledApp)\.|Skipping action: OpenInstalledApp|CustomAction OpenInstalledApp returned actual error code' | ForEach-Object { Write-Warning $_.Line }
+	throw "Expected one new fixture tray with the installing user's identity and expected elevation on launch $Count. Found $($starts.Count) starts and $($active.Count) unclosed receipts."
 }
 
 function Stop-FixtureTray( [string] $Directory ) {
@@ -375,6 +401,16 @@ function New-FixtureMsi( $Name, $Number, $Product, $Source = $package ) {
 		$entry = ( Get-FixtureFile $db 'AgentsWSL.ps1' ).Id
 		Invoke-DbQuery $db "UPDATE ``File`` SET ``FileName``='FXENTRY|Fixture.Payload.ps1' WHERE ``File``='$entry'"
 
+		if ( $Name -ceq 'no-launch' ) {
+			$launcher = ( Get-FixtureFile $db 'AgentsWSL.exe' ).Id
+			Invoke-DbQuery $db "UPDATE ``File`` SET ``FileName``='FXAPP|Fixture.Launcher.exe' WHERE ``File``='$launcher'"
+			if ( -not $hasDesktop ) {
+				# The helper would correctly skip a missing executable on this host. Inject
+				# a rejected invocation to test that even a failing action leaves setup successful.
+				Invoke-DbQuery $db 'UPDATE `CustomAction` SET `Target`=''--invalid-open "[INSTALLDIR]."'' WHERE `Action`=''OpenInstalledApp'''
+			}
+		}
+
 		if ( $Name -ceq 'new' ) {
 			$readme = ( Get-FixtureFile $db 'README.md' ).Component
 
@@ -420,6 +456,10 @@ try {
 	Assert-Msi ( $scope -cmatch 'NOT ALLUSERS' -and $scope -cmatch 'SYSTEMBUILD >= 22000' ) 'missing per-user Windows 11 requirement'
 	$cleanup = Get-DbValue $db "SELECT ``Condition`` FROM ``InstallExecuteSequence`` WHERE ``Action``='ClearStartup'"
 	Assert-Msi ( $cleanup -ceq 'REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' ) 'uninstall registration cleanup would also run on an upgrade'
+	$openType = Get-DbValue $db "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action``='OpenInstalledApp'"
+	Assert-Msi ( [int] $openType -eq 66 ) 'failure to open a GUI after a successful install must be nonfatal'
+	$checkType = Get-DbValue $db "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action``='CheckRuntimeFiles'"
+	Assert-Msi ( [int] $checkType -eq 1 ) 'pre-install file and active-session checks must still fail closed'
 	$summary = $db.SummaryInformation( 0 )
 	Assert-Msi ( $summary.Property(7) -ceq 'x64;1033' -and $summary.Property(15) -eq 10 ) 'expected x64 per-user embedded cabinet'
 
@@ -438,6 +478,9 @@ try {
 	Write-Output "PASS  MSI metadata and all $($files.Count) runtime files match the portable release."
 
 	if ( $Lifecycle ) {
+		Test-DesktopLaunchPolicy $payload
+		$hasDesktop = [Environment]::UserInteractive -and [Diagnostics.Process]::GetCurrentProcess().SessionId -ne 0
+		Write-Output "Installer test session $([Diagnostics.Process]::GetCurrentProcess().SessionId), interactive desktop: $hasDesktop."
 		$token        = [guid]::NewGuid().ToString( 'N' )
 		$upgrade      = New-TestId
 		$oldProduct   = New-TestId
@@ -446,7 +489,8 @@ try {
 		$location     = Join-Path $work 'installed'
 		$shortcut     = Join-Path ( [Environment]::GetFolderPath( 'Programs' ) ) "MSI test $token.lnk"
 		$sentinel     = Join-Path $location 'operator-file.txt'
-		$products     = @( $oldProduct, $newProduct )
+		$noLaunchId   = New-TestId
+		$products     = @( $oldProduct, $newProduct, $noLaunchId )
 		$priorBuild   = $package
 		$expectedAdapter = ( Get-FileHash -LiteralPath ( Join-Path $payload 'AgentsWSL-OpenSSH.exe' ) ).Hash
 
@@ -480,16 +524,26 @@ try {
 
 		$first = New-FixtureMsi 'old' '0.0.1' $oldProduct
 		$next  = New-FixtureMsi 'new' '0.0.2' $newProduct $priorBuild
+		$noLaunch = New-FixtureMsi 'no-launch' '0.0.1' $noLaunchId
 		Initialize-FixtureTray $location
 		$other = Join-Path $work 'another install'
 		Initialize-FixtureTray $other
 		$legacy = Join-Path $location 'legacy-tray'
-		[IO.File]::WriteAllText( $legacy, '' )
+		if ( $hasDesktop ) { [IO.File]::WriteAllText( $legacy, '' ) }
 		$cleaned = $false
 		[GC]::Collect()
 		[GC]::WaitForPendingFinalizers()
 
 		try {
+			Invoke-Installer "/i `"$noLaunch`" INSTALLDIR=`"$location`""
+			Assert-Msi ( $installer.ProductState( $noLaunchId ) -eq 5 -and
+				[IO.File]::Exists( ( Join-Path $location 'Fixture.Launcher.exe' ) ) ) 'an unavailable final launcher invalidated a completed install'
+			$errorCodes = if ( $hasDesktop ) { '(2|3)' } else { '1' }
+			Assert-Msi ( Select-String -LiteralPath $script:lastInstallerLog -Pattern "CustomAction OpenInstalledApp returned actual error code $errorCodes\b" -Quiet ) 'the MSI log did not identify the failed launch'
+			Invoke-Installer "/x $noLaunchId INSTALLDIR=`"$location`""
+			Assert-Msi ( $installer.ProductState( $noLaunchId ) -eq -1 ) 'uninstall failed after a launch error'
+			Write-Output 'PASS  Windows Installer reports a successful installation even when the final launch fails.'
+
 			$adapter = Join-Path $location 'AgentsWSL-OpenSSH.exe'
 			[IO.File]::WriteAllText( $adapter, 'held by another program' )
 			$locked = [IO.File]::OpenRead( $adapter )
@@ -531,7 +585,7 @@ try {
 					$childId = Wait-FixtureTray $location (++$launches) $childId
 					Assert-Msi ( -not $unrelated.HasExited ) 'upgrading one installation closed a launcher in another directory'
 					Assert-Msi ( (Get-FileHash -LiteralPath $adapter).Hash -ceq $expectedAdapter ) 'new sessions would still use the old adapter'
-					Write-Output 'PASS  Fresh install, repair and upgrade open the app; the previous transport still exchanges data on the same connection.'
+					Write-Output 'PASS  Fresh install, repair and upgrade follow desktop launch policy; the previous transport still exchanges data on the same connection.'
 				} finally {
 					$transport.StandardInput.Close()
 					Assert-Msi ( $transport.WaitForExit( 10000 ) ) 'inert session failed to finish'

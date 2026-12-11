@@ -32,6 +32,10 @@ public static class OpenInstalledUserApp {
 	[DllImport( "advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true )]
 	private static extern bool CreateProcessWithTokenW( SafeFileHandle token, int logonFlags, string application,
 		StringBuilder arguments, int flags, IntPtr environment, string directory, ref StartupInfo startup, out ProcessInfo process );
+	[DllImport( "advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true )]
+	private static extern bool CreateProcessAsUserW( SafeFileHandle token, string application, StringBuilder arguments,
+		IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, int flags, IntPtr environment,
+		string directory, ref StartupInfo startup, out ProcessInfo process );
 	[DllImport( "advapi32.dll", SetLastError = true )]
 	private static extern bool SaferCreateLevel( int scope, int level, int flags, out IntPtr result, IntPtr reserved );
 	[DllImport( "advapi32.dll", SetLastError = true )]
@@ -65,7 +69,20 @@ public static class OpenInstalledUserApp {
 		}
 	}
 
+	internal static bool CanOpenDesktop( int sessionId, bool interactive ) {
+		return sessionId != 0 && interactive;
+	}
+
+	public static bool HasInteractiveDesktop {
+		get {
+			using ( var current = Process.GetCurrentProcess() )
+				return CanOpenDesktop( current.SessionId, Environment.UserInteractive );
+		}
+	}
+
 	public static void Start( string executable, string directory ) {
+
+		if ( !HasInteractiveDesktop ) return;
 
 		using ( var user = WindowsIdentity.GetCurrent() ) {
 			if ( !new WindowsPrincipal( user ).IsInRole( WindowsBuiltInRole.Administrator ) ) {
@@ -78,11 +95,21 @@ public static class OpenInstalledUserApp {
 			using ( SafeFileHandle token = UserToken( user ) )
 			using ( var limited = new WindowsIdentity( token.DangerousGetHandle() ) ) {
 				if ( !user.User.Equals( limited.User ) || new WindowsPrincipal( limited ).IsInRole( WindowsBuiltInRole.Administrator ) )
-					throw new InvalidOperationException( "Could not open AgentSubSystem as the installing Windows user." );
+					throw new Win32Exception( 5, "Could not open AgentSubSystem as the installing Windows user." );
 				var startup = new StartupInfo { Size = Marshal.SizeOf( typeof( StartupInfo ) ) };
 				ProcessInfo process;
-				if ( !CreateProcessWithTokenW( token, 0, executable, new StringBuilder( "\"" + executable + "\"" ),
-					0, IntPtr.Zero, directory, ref startup, out process ) ) throw new Win32Exception();
+				string command = "\"" + executable + "\"";
+
+				// Windows can start a restricted copy of the caller's primary token directly.
+				// Some linked tokens require the Secondary Logon API instead.
+				if ( !CreateProcessAsUserW( token, executable, new StringBuilder( command ), IntPtr.Zero, IntPtr.Zero,
+					false, 0, IntPtr.Zero, directory, ref startup, out process ) ) {
+					const int ErrorPrivilegeNotHeld = 1314;
+					int error = Marshal.GetLastWin32Error();
+					if ( error != ErrorPrivilegeNotHeld ) throw new Win32Exception( error );
+					if ( !CreateProcessWithTokenW( token, 0, executable, new StringBuilder( command ),
+						0, IntPtr.Zero, directory, ref startup, out process ) ) throw new Win32Exception();
+				}
 
 				CloseHandle( process.Thread );
 				CloseHandle( process.Process );

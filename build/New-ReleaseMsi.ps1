@@ -242,7 +242,8 @@ try {
 	Add-Row CustomAction @( 'ClearStartup', 1538, 'CleanupExe', '"[INSTALLDIR]."' )
 	# CheckRuntimeFiles calls this action again on Retry if the tray app was busy.
 	Add-Row CustomAction @( 'CloseRunningTray', 2, 'CleanupExe', '--close "[INSTALLDIR]."' )
-	Add-Row CustomAction @( 'OpenInstalledApp', 2, 'CleanupExe', '--open "[INSTALLDIR]."' )
+	# Opening the UI is best effort after InstallFinalize has committed the product.
+	Add-Row CustomAction @( 'OpenInstalledApp', 66, 'CleanupExe', '--open "[INSTALLDIR]."' )
 	# Immediate, before InstallValidate can ask Restart Manager to close a running session.
 	Add-Row CustomAction @( 'CheckRuntimeFiles', 1, 'RuntimeCheckDll', 'CheckRuntimeFiles' )
 	$execute = [ordered]@{

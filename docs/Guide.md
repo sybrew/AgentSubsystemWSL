@@ -4,7 +4,9 @@
 
 Run setup while signed in to the Windows account that will use the workspace. The setup EXE and MSI install per user. Their default installation folder is `%LOCALAPPDATA%\Programs\AgentsWSL`.
 
-The installer opens AgentSubSystem when it finishes. On a new PC, choose **Set up workspace** to provision Linux. During an app update, setup closes the tray app and reopens it afterward. WSL and active SSH connections keep running, even with **Stop agents on exit** enabled. If setup is waiting for an operation or an open dialog, finish it and choose **Retry**.
+Setup opens AgentSubSystem on the signed-in user's desktop after installation. An unattended install can finish without a desktop. If the app didn't open, start **AgentSubSystem** from Start. On a new PC, choose **Set up workspace** to provision Linux.
+
+During an update, setup closes the tray app. WSL and active SSH connections keep running, even with **Stop agents on exit** enabled. If setup is waiting for an operation or an open dialog, finish it and choose **Retry**.
 
 **From source**, run `.\Setup.cmd` in the checkout to build and install for the current Windows user, then provision the workspace. You need Python 3.11 or later on PATH, Visual Studio Build Tools with Desktop development with C++, and the Windows SDK. The launcher, shortcuts and SSH connections use the installed copy. You can keep the checkout inside a shared folder.
 

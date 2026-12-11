@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 using System;
+using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
@@ -147,6 +148,8 @@ internal static class MsiCleanup {
 		} catch ( Exception error ) {
 			Console.Error.WriteLine( error.Message );
 
+			if ( args[0] == "--open" && error is Win32Exception )
+				return ( (Win32Exception) error ).NativeErrorCode;
 			return 1;
 		}
 	}
