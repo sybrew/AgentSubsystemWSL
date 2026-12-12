@@ -19,8 +19,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 
@@ -39,10 +40,14 @@ RETRY_STAGE = Path('/run/agentswsl-folders-stage')
 RETRY_TIMER = 'agentswsl-folders-retry.timer'
 MOUNT_TIMEOUT = 4  # Bound a Windows drive lookup without serializing other drives.
 BOOT_TOKEN = Path('/run/agentswsl-add-boot')
+VERIFIER_LOCK = threading.Lock()
+PROGRESS_LOCK = threading.Lock()
 # This earlier scanner holds the publication lock for the entire scan. Its
 # signature and masks use the same format as the scoped scanner.
 PREVIOUS_SCANNER = '19beb1678ba07ffbaa1c69bb6b1474d274ff7b1a9fc25982a9a106cb0899b26a'
 ADD_ONLY_SCANNER = '20fa4b975aa8a17710cd4a45673edcf5c1a997db3b226ad95e2c3c88c872cd2c'
+# The 1.0.1 scanner already uses the same scoped locks, without progress output.
+SCOPED_SCANNER = '83863d154d44835308f37bc16b5217cc3720ee2f5813710ea41a04bb9b269ad8'
 
 
 class RestartRequired(Exception):
@@ -66,16 +71,36 @@ def yield_if_requested():
         raise NewerRequestWaiting()
 
 
-def scan_unpublished(scanner, target):
+def scan_unpublished(scanner, target, cancelled, index):
     # Only the private scanner and its children may be interrupted. The caller
     # still owns the staging mounts and the publication lock during cleanup.
-    with subprocess.Popen([scanner, '--stage', target], start_new_session=True) as process:
-        while True:
-            try:
-                status = process.wait(timeout=0.25)
-            except subprocess.TimeoutExpired:
-                if not (STATE / 'yield-add').exists():
+    env = dict(os.environ, AGENTSWSL_SCAN_PROGRESS='1')
+    with subprocess.Popen([scanner, '--stage', target], start_new_session=True,
+                          stdout=subprocess.PIPE, env=env) as process:
+        count = reported = 0
+        deadline = time.monotonic() + 1
+        try:
+            while True:
+                if cancelled.is_set():
+                    return
+                yield_if_requested()
+                if not select.select([process.stdout], [], [], 0.25)[0]:
                     continue
+                block = os.read(process.stdout.fileno(), 65536)
+                if not block:
+                    break
+                count += len(block)
+                if time.monotonic() >= deadline:
+                    report_folder(index, 'Scanning', count)
+                    reported = count
+                    deadline = time.monotonic() + 1
+            status = process.wait()
+            if status:
+                raise subprocess.CalledProcessError(status, process.args)
+            if count > reported:
+                report_folder(index, 'Scanning', count)
+        finally:
+            if process.poll() is None:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGTERM)
                 try:
@@ -84,10 +109,6 @@ def scan_unpublished(scanner, target):
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
-                raise NewerRequestWaiting()
-            if status:
-                raise subprocess.CalledProcessError(status, process.args)
-            return
 
 
 def unescape(value):
@@ -110,7 +131,9 @@ def verify_staged_mount(source, target, options):
     records = [line for line in mountinfo() if unescape(line.split()[4]) == str(target)]
     # The staging directory is deliberately inaccessible to agent. Check the
     # kernel records here and test actual agent access on the published path.
-    verify = runpy.run_path(str(VERIFIER))['verify']
+    # run_path temporarily changes sys.argv and sys.modules across all threads.
+    with VERIFIER_LOCK:
+        verify = runpy.run_path(str(VERIFIER))['verify']
     verify(table, '\n'.join(records), lambda _, mode: mode != os.W_OK or options.startswith('rw,'))
     return records[0].split()[2]  # kernel device number is preserved across recursive bind
 
@@ -482,10 +505,71 @@ def verify_previous(old_table, old_roots, globs, scanner, verifier, *, changing=
             raise LiveChangeNeedsRestart('The previous mounts are unavailable or have no current boot receipt.') from None
         raise
     installed = SCANNER.read_bytes()
-    if ((installed != scanner and hashlib.sha256(installed).hexdigest() not in (PREVIOUS_SCANNER, ADD_ONLY_SCANNER))
+    compatible = (PREVIOUS_SCANNER, ADD_ONLY_SCANNER, SCOPED_SCANNER)
+    if ((installed != scanner and hashlib.sha256(installed).hexdigest() not in compatible)
             or VERIFIER.read_bytes() != verifier):
         raise HelperUpdateRequired()
     return installed
+
+
+def report_folder(index, phase, count=None):
+    # Share only the position in the add-only batch, never a Windows or guest path.
+    with PROGRESS_LOCK, contextlib.suppress(BrokenPipeError):
+        suffix = '' if count is None else f' {count}'
+        print(f'folder {index} {phase}{suffix}', flush=True)
+
+
+def stage_additions(stage, extra, scanner, globs):
+    cancelled = threading.Event()
+
+    def prepare(index, name, source, options):
+        if cancelled.is_set():
+            return None
+        yield_if_requested()
+        report_folder(index, 'Mounting')
+        # Preserve the leaf name so exclusions also match the root itself.
+        private = stage / str(index)
+        private.mkdir(mode=0o700)
+        target = private / Path(name).name
+        target.mkdir(mode=0o000)
+        if options.endswith(',noauto'):
+            if not try_mount(source, target, options):
+                report_folder(index, 'Offline')
+                return None
+        else:
+            run('/usr/bin/mount', '-t', 'drvfs', '-o', options, '--', source, target)
+        run('/usr/bin/mount', '--make-private', target)
+        device = verify_staged_mount(source, target, options)
+        if globs:
+            if cancelled.is_set():
+                return None
+            yield_if_requested()
+            report_folder(index, 'Scanning')
+            scan_unpublished(scanner, target, cancelled, index)
+            if cancelled.is_set():
+                return None
+        report_folder(index, 'Verifying')
+        if options.endswith(',noauto'):
+            check_private_access(target, options)
+        report_folder(index, 'Staged')
+        return index, name, target, [source, options, device]
+
+    staged = []
+    # Each scanner already has four readers. Bound concurrent private scans
+    # and join every worker before the caller can publish or unmount anything.
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        jobs = [workers.submit(prepare, index, name, *entry) for index, (name, entry) in enumerate(extra.items())]
+        try:
+            for job in as_completed(jobs):
+                result = job.result()
+                if result is not None:
+                    staged.append(result)
+        except BaseException:
+            cancelled.set()
+            for job in jobs:
+                job.cancel()
+            raise
+    return sorted(staged)
 
 
 def live_add(encoded):
@@ -504,36 +588,17 @@ def live_add(encoded):
         atomic_write(candidate, scanner, 0o700)
 
         try:
-            staged = []
-
-            for index, (name, (source, options)) in enumerate(extra.items()):
-                yield_if_requested()
-                # Preserve the leaf name so exclusions also match the root itself.
-                private = stage / str(index)
-                private.mkdir(mode=0o700)
-                target = private / Path(name).name
-                target.mkdir(mode=0o000)
-                if options.endswith(',noauto'):
-                    if not try_mount(source, target, options):
-                        continue
-                else:
-                    run('/usr/bin/mount', '-t', 'drvfs', '-o', options, '--', source, target)
-                run('/usr/bin/mount', '--make-private', target)
-                device = verify_staged_mount(source, target, options)
-                plan['mounts'][name] = [source, options, device]
-                if globs:
-                    scan_unpublished(candidate, target)
-                if options.endswith(',noauto'):
-                    check_private_access(target, options)
-                staged.append((target, name))
+            staged = stage_additions(stage, extra, candidate, globs)
             run(SCANNER, '--check-ready')
             yield_if_requested()
             # A crash after this point can leave an agent holding an open file.
             # Recovery requires a fresh boot before attesting the previous policy.
             plan['publishing'] = True
+            plan['mounts'] = {name: details for _, name, _, details in staged}
             atomic_write(PLAN, json.dumps(plan).encode(), 0o600)
             RECEIPT.unlink()
-            for target, name in staged:
+            for index, name, target, _ in staged:
+                report_folder(index, 'Publishing')
                 run('/usr/bin/mount', '--rbind', target, name)
             atomic_write(FSTAB, new_table, 0o644)
             atomic_write(ROOTS, new_roots + b'\n', 0o644)
@@ -801,7 +866,7 @@ def lock_scans(stack, changed, installed, scanner):
     try:
         stack.enter_context(publication_lock('/run/agentswsl-refresh.lock', wait=False))
     except BlockingIOError:
-        if installed != scanner:
+        if installed != scanner and hashlib.sha256(installed).hexdigest() != SCOPED_SCANNER:
             raise LiveChangeNeedsRestart('An earlier exclusion scanner is active.') from None
         try:
             with publication_lock('/run/agentswsl-scoped-refresh.lock', wait=False):

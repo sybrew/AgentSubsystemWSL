@@ -2,11 +2,15 @@
 
 import base64
 import contextlib
+import hashlib
+import io
+import json
 import os
 import runpy
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -17,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 VERIFY = runpy.run_path(str(ROOT / 'guest' / 'check-folders.py'))['verify']
 ADDITIONS = runpy.run_path(str(ROOT / 'guest' / 'live-folders.py'))['additions']
 RECONCILE = ADDITIONS.__globals__['reconcile']
+LIVE_ADD = ADDITIONS.__globals__['live_add']
+SCAN = ADDITIONS.__globals__['scan_unpublished']
 FSTAB = r"""D:\134Fixture\134Inbox /dump drvfs ro,nosuid,nodev 0 0
 D:\134Fixture\134Project\040Files /work/project drvfs rw,nosuid,nodev 0 0"""
 MOUNTS = r"""18 1 8:32 / / rw - ext4 /dev/example rw
@@ -350,6 +356,7 @@ runuser() {
                 ('/usr/local/sbin/', 'guest/'),
             ):
                 source = source.replace(actual, str(fixture) + '/' + replacement)
+            source = source.replace('== 0:700', f'== {os.geteuid()}:700')
             script = fixture / 'guest/agentswsl-hide-secrets'
             script.write_text(source)
             (fixture / 'guest/agentswsl-check-folders').touch()
@@ -390,6 +397,7 @@ runuser() {
                     timeout=10,
                 )
                 self.assertEqual(result.returncode, expect, result.stderr)
+                return result.stdout
 
             invoke()
             invoke('--check-ready')
@@ -401,6 +409,27 @@ runuser() {
             events = trace.read_text().splitlines()
             self.assertIn('scan', events)
             self.assertEqual(events.count('cover'), 2)
+
+            # Private scans count entries once, omit descendants of pruned names
+            # and never send filenames through the progress pipe.
+            project = fixture / 'run/agentswsl-add.fixture/0/project'
+            project.mkdir(parents=True)
+            project.parent.chmod(0o700)
+            project.parent.parent.chmod(0o700)
+            (project / 'one\nline').touch()
+            (project / 'two.private').touch()
+            (project / 'three.private').mkdir()
+            (project / 'three.private/hidden').touch()
+            (project / 'four').mkdir()
+            (project / 'four/five.private').touch()
+            (project / 'four/six').touch()
+            (project / 'seven').mkdir()
+            with patch.dict(env, SHARE=str(project)):
+                self.assertEqual(invoke('--stage', str(project)), '')
+                env['AGENTSWSL_SCAN_PROGRESS'] = '1'
+                self.assertEqual(invoke('--stage', str(project)), '.' * 7)
+            with patch.dict(env, AGENTSWSL_SCAN_PROGRESS='1'):
+                self.assertEqual(invoke(), '')
 
             # A background refresh of the verified tree must neither block a
             # publication nor overwrite the new receipt when the refresh ends.
@@ -435,6 +464,165 @@ runuser() {
             env['CHECK'] = 'fail'
             invoke(expect=1)
             self.assertFalse(receipt.exists())
+
+
+class LiveAdditionTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.stage = root / 'stage'
+        self.stage.mkdir()
+        self.receipt = root / 'ready'
+        self.receipt.write_bytes(b'old')
+        self.plan = root / 'journal'
+        self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.commands = Mock()
+        self.policy = [b'old', b'new', b'roots', b'new roots', b'*.key', b'scanner', b'verifier']
+        self.extra = {'/work/first': ('host-one', 'ro,noauto'), '/work/second': ('host-two', 'rw,noauto')}
+        self.scan = Mock()
+        self.check_access = Mock()
+        self.verified = Mock()
+        self.enterContext(patch.object(tempfile, 'mkdtemp', return_value=str(self.stage)))
+        self.enterContext(patch.object(subprocess, 'check_output', return_value=b'new'))
+        self.enterContext(patch.dict(
+            LIVE_ADD.__globals__, STATE=root, PLAN=self.plan, FSTAB=root/'table', ROOTS=root/'roots',
+            SCANNER=root/'scanner', RECEIPT=self.receipt, decode_policy=lambda _: self.policy,
+            additions=lambda *_: self.extra, publication_lock=contextlib.nullcontext,
+            verify_previous=lambda *_: b'scanner', prepare_target=Mock(), boot_id=lambda: 'fixture',
+            atomic_write=lambda path, contents, mode: path.write_bytes(contents),
+            try_mount=lambda source, *_: source != 'missing', run=self.commands, mounts=set,
+            verify_staged_mount=lambda *_: '0:45', scan_unpublished=self.scan,
+            check_private_access=self.check_access, verify_current=self.verified,
+        ))
+
+    def test_scans_overlap_but_publish_in_order_after_all_checks(self):
+        first_started = threading.Event()
+        second_checked = threading.Event()
+        self.extra['/work/third'] = ('missing', 'ro,noauto')
+
+        def scan(scanner, target, cancelled, index):
+            self.assertEqual(self.receipt.read_bytes(), b'old')
+            self.assertFalse(json.loads(self.plan.read_text())['publishing'])
+            if index == 0:
+                first_started.set()
+                self.assertTrue(second_checked.wait(5))
+            else:
+                self.assertTrue(first_started.wait(5))
+
+        def check(target, options):
+            if target.name == 'second':
+                second_checked.set()
+
+        self.scan.side_effect = scan
+        self.check_access.side_effect = check
+        LIVE_ADD([])
+        events = self.output.getvalue().splitlines()
+        for index in (0, 1):
+            self.assertEqual([line for line in events if line.startswith(f'folder {index} ')], [
+                f'folder {index} {phase}' for phase in ('Mounting', 'Scanning', 'Verifying', 'Staged', 'Publishing')
+            ])
+        self.assertEqual(events[-2:], ['folder 0 Publishing', 'folder 1 Publishing'])
+        self.assertEqual([line for line in events if line.startswith('folder 2 ')],
+                         ['folder 2 Mounting', 'folder 2 Offline'])
+        self.assertEqual(len(events), 12)
+        published = [call.args[-1] for call in self.commands.call_args_list if call.args[1] == '--rbind']
+        self.assertEqual(published, ['/work/first', '/work/second'])
+        self.assertEqual(list(json.loads(self.plan.read_text())['mounts']), published)
+        self.assertEqual(self.receipt.read_bytes(), b'new')
+        self.assertFalse(self.stage.exists())
+        self.verified.assert_called_once_with()
+
+    def test_no_exclusions_skip_scans(self):
+        self.policy[4] = b''
+        LIVE_ADD([])
+        self.scan.assert_not_called()
+        self.assertNotIn('Scanning', self.output.getvalue())
+        self.assertEqual(self.check_access.call_count, 2)
+
+    def test_failure_stops_sibling_before_cleanup_and_never_publishes(self):
+        started = threading.Event()
+        stopped = threading.Event()
+
+        def scan(scanner, target, cancelled, index):
+            if index == 0:
+                started.set()
+                if cancelled.wait(5) and target.exists():
+                    stopped.set()
+            else:
+                self.assertTrue(started.wait(5))
+                raise ValueError('failed scan')
+
+        self.scan.side_effect = scan
+        with self.assertRaisesRegex(ValueError, 'failed scan'):
+            LIVE_ADD([])
+        self.assertTrue(stopped.is_set())
+        self.assertFalse(self.stage.exists())
+        self.assertFalse(json.loads(self.plan.read_text())['publishing'])
+        self.assertEqual(self.receipt.read_bytes(), b'old')
+        self.assertNotIn('Publishing', self.output.getvalue())
+        self.verified.assert_not_called()
+
+    def test_newer_request_stops_before_mounting(self):
+        (self.stage.parent / 'yield-add').touch()
+        with self.assertRaises(LIVE_ADD.__globals__['NewerRequestWaiting']):
+            LIVE_ADD([])
+        self.commands.assert_not_called()
+        self.assertFalse(self.stage.exists())
+        self.assertEqual(self.receipt.read_bytes(), b'old')
+
+
+class ScannerProgressTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.scanner = self.root / 'scanner'
+        self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.enterContext(patch.dict(SCAN.__globals__, STATE=self.root))
+
+    def test_scoped_scanner_upgrade_accepts_only_the_expected_binary(self):
+        installed = b'previous scoped scanner'
+        self.scanner.write_bytes(installed)
+        verifier = self.root / 'verifier'
+        verifier.write_bytes(b'verifier')
+        settings = dict(SCANNER=self.scanner, VERIFIER=verifier, verify_policy_files=Mock(),
+                        SCOPED_SCANNER=hashlib.sha256(installed).hexdigest())
+        verify_previous = SCAN.__globals__['verify_previous']
+        with patch.dict(SCAN.__globals__, settings), patch.object(subprocess, 'run'):
+            self.assertEqual(verify_previous(b'', b'', b'', b'new', b'verifier'), installed)
+            self.scanner.write_bytes(b'unknown')
+            with self.assertRaises(SCAN.__globals__['HelperUpdateRequired']):
+                verify_previous(b'', b'', b'', b'new', b'verifier')
+
+    @unittest.skipUnless(os.name == 'posix', 'uses a Linux scanner pipe')
+    def test_large_scan_stream_throttles_and_flushes_the_final_count(self):
+        self.scanner.write_text(
+            '#!/bin/sh\n'
+            'test "$AGENTSWSL_SCAN_PROGRESS" = 1 || exit 1\n'
+            "head -c 200000 /dev/zero | tr '\\0' '.'\n"
+        )
+        self.scanner.chmod(0o700)
+        # All bursts after the first arrive within the same reporting interval.
+        times = iter((0, 1))
+        clock = Mock()
+        clock.monotonic.side_effect = lambda: next(times, 1)
+        with patch.dict(SCAN.__globals__, time=clock):
+            SCAN(self.scanner, self.root, threading.Event(), 3)
+        lines = self.output.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertRegex(lines[0], r'^folder 3 Scanning [1-9][0-9]{0,4}$')
+        self.assertEqual(lines[1], 'folder 3 Scanning 200000')
+
+    @unittest.skipUnless(os.name == 'posix', 'uses process groups and Linux pipes')
+    def test_silent_scan_still_yields_and_reaps_the_scanner(self):
+        self.scanner.write_text(
+            '#!/bin/sh\n'
+            'echo "$$" > "$2/scanner-pid"\n'
+            'touch "$2/yield-add"\n'
+            'exec sleep 10\n'
+        )
+        self.scanner.chmod(0o700)
+        with self.assertRaises(SCAN.__globals__['NewerRequestWaiting']):
+            SCAN(self.scanner, self.root, threading.Event(), 0)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.root / 'scanner-pid').read_text()), 0)
 
 
 if __name__ == '__main__':

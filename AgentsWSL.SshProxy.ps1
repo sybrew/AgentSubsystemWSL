@@ -88,6 +88,9 @@ function Get-AgentsSshLaunchConfig {
 		$worker = Test-AgentsWorkerActive
 		$state = Get-AgentsMountState
 		$effective = Get-AgentsVerifiedLaunchConfig $request
+		if ( -not $effective -and $worker -and $state.Status -eq 'Pending' ) {
+			$effective = Get-AgentsAddingLaunchConfig $request
+		}
 		if ( $effective ) { return $effective }
 		if ( $state.Status -in 'Failed', 'Unknown' -or -not [IO.File]::Exists($last) ) { return }
 
@@ -109,6 +112,22 @@ function Get-AgentsSshLaunchConfig {
 	} while ( $true )
 }
 
+function New-AgentsSshPriority ($Requested) {
+
+	# An Explorer reservation interrupts private staging. A connection can wait
+	# for the baseline check and use that policy without restarting the scan.
+	$state = Get-AgentsMountState
+	if ( $state.Status -ceq 'Pending' -and (Get-ToolField $state 'Phase') -cin 'Checking', 'Adding', 'NewExclusions' -and
+		$state.PSObject.Properties['Progress'] -and (Test-AgentsWorkerActive) -and
+		(Get-ToolField $state 'PolicyHash') -ceq (Get-AgentsPolicyHash $Requested) ) {
+		$last = Join-Path ([IO.Path]::GetDirectoryName((Get-AgentsConfigPath))) 'last-verified.psd1'
+		if ( [IO.File]::Exists($last) -and (Test-AgentsOnlyAddedFolders (Import-PowerShellDataFile -LiteralPath $last) $Requested) ) {
+			return
+		}
+	}
+	return New-AgentsExplorerPriority
+}
+
 function Start-AgentsSshProxy {
 	param([ValidateSet('antigravity', 'grok-build', 'codex', 'vscode', 'claude')][string] $App = 'antigravity')
 
@@ -116,9 +135,10 @@ function Start-AgentsSshProxy {
 	. (Join-Path $PSScriptRoot 'app\AgentsWSL.Portable.ps1')
 	. (Join-Path $PSScriptRoot 'app\AgentsWSL.Apply.ps1')
 	. (Join-Path $PSScriptRoot 'app\AgentsWSL.SshKeys.ps1')
-	$priority = New-AgentsExplorerPriority
+	$request = Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)
+	$owner = Get-AgentsOwner $request
+	$priority = New-AgentsSshPriority $request
 	try {
-		$owner = Get-AgentsOwner (Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath))
 		$config = Get-AgentsSshLaunchConfig $owner
 		if ( -not $config ) {
 			throw 'Open Folder access in AgentSubSystem and review the verification status before connecting.'
@@ -134,7 +154,7 @@ function Start-AgentsSshProxy {
 		}
 	} finally {
 		# The priority reservation covers connection setup, never the SSH session.
-		$priority.Dispose()
+		if ( $priority ) { $priority.Dispose() }
 	}
 	$start = New-AgentsProcessStartInfo
 	# WSL resolves the Windows registry GUID. A newly registered distro with the same name cannot serve this stream.

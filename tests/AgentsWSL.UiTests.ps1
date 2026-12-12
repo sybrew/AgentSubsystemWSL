@@ -332,6 +332,75 @@ function Invoke-AgentsUiTests {
 		}
 	}
 
+	function Assert-FolderProgress ($Grid, $Entries, [int] $Row) {
+
+		$before = $script:mountState
+		$wasBusy = $script:mountBusy
+		$waiting = $script:pendingFolderMounts
+		$existing = $Grid.Rows[$Row - 1].Cells['Effective']
+		$first = $Grid.Rows[$Row].Cells['Effective']
+		$second = $Grid.Rows[$Row + 1].Cells['Effective']
+		$scan = $Entries[$Row].Clone()
+		$other = $Entries[$Row + 1].Clone()
+		$scan.Phase = $other.Phase = 'Checking'
+		$scan.StartedUtc = [DateTime]::UtcNow.AddSeconds(-72).ToString('o')
+		$other.StartedUtc = [DateTime]::UtcNow.AddSeconds(-4)
+		$prior = @($Entries | Where-Object { $_.Mount -cnotin $scan.Mount, $other.Mount })
+
+		try {
+			$script:mountBusy = $true
+			$script:mountState = [pscustomobject]@{
+				Status = 'Pending'; Phase = 'Checking'; CheckedUtc = $scan.StartedUtc
+				Folders = $prior; Progress = @($other, $scan)
+			}
+			Update-UiFolderProgress
+			Assert-Ui ($existing.Value -like 'Checking 1:*' -and $existing.ToolTipText.Contains('read-only') -and
+				$first.Value -ceq 'Queued' -and $second.Value -ceq 'Queued') 'baseline checks and queued additions have distinct statuses'
+			$script:mountState.Phase = 'NewExclusions'
+			$scan.Phase = 'Scanning'
+			$other.Phase = 'Mounting'
+			$script:pendingFolderMounts = @($Entries[0].Mount)
+			$scroll = $Grid.FirstDisplayedScrollingRowIndex
+			Open-AccessChoices $Row
+			Update-UiFolderProgress
+			Assert-Ui ($existing.Value -ceq 'read-only' -and $Grid.Rows[0].Cells['Effective'].Value -ceq 'Waiting to mount' -and
+				(Get-UiAccess $Entries[$Row - 1] -SavedPolicy) -ceq 'Unknown') 'existing shares keep their displayed access without approving pending changes'
+			Assert-Ui ($first.Value -like 'Scanning 1:*' -and $second.Value -like 'Mounting 0:*') 'each addition shows its own stage and elapsed time by mount'
+			$scan.Items = 12398
+			$other.Phase = 'Staged'
+			Update-UiFolderProgress
+			Assert-Ui ($first.Value -ceq ('Scanned {0:0.#}k' -f 12.4) -and $first.ToolTipText.Contains(('{0:N0}' -f $scan.Items)) -and
+				$first.ToolTipText.Contains('1:') -and $second.Value -ceq 'Waiting to share') 'the compact count has an exact elapsed scan tooltip while a sibling waits for publication'
+			Assert-Ui ($Grid.AccessEditor.DroppedDown -and $Grid.EditingMount -ceq $scan.Mount -and
+				$Grid.FirstDisplayedScrollingRowIndex -eq $scroll -and $Grid.Rows[$Row].Cells['Effective'] -eq $first) 'progress updates preserve the open editor, scroll position and cells'
+			[void](Send-GridKey Escape)
+			$scan.Phase = 'Verifying'
+			$other.Phase = 'Offline'
+			Update-UiFolderProgress
+			Assert-Ui ($first.Value -like 'Verifying *' -and $second.Value -ceq 'Waiting to mount') 'offline folders are distinguished from ongoing verification'
+			$scan.Phase = 'Publishing'
+			$other.Windows = 'D:\Replacement'
+			Update-UiFolderProgress
+			Assert-Ui ($first.Value -like 'Sharing *' -and $second.Value -ceq 'Queued') 'publication and stale progress never imply verified access'
+			$scan.Access = 'read-write'
+			$other.Windows = $Entries[$Row + 1].Windows
+			$other.VolumeRoot = 'different-volume'
+			Update-UiFolderProgress
+			Assert-Ui ($first.Value -ceq 'Queued') 'a subsequent access edit invalidates the previous progress'
+			Assert-Ui ($second.Value -ceq 'Queued') 'progress for a different volume at the same path is ignored'
+			$script:mountBusy = $false
+			$script:mountState = [pscustomobject]@{ Status = 'Verified'; Folders = $Entries }
+			Sync-UiFolderRows
+			Assert-Ui ($first.Value -ceq 'read-only' -and -not $first.ToolTipText -and -not $existing.ToolTipText) 'a completed check clears the progress and its tooltips'
+		} finally {
+			$Grid.CancelAccessEdit()
+			$script:mountBusy = $wasBusy
+			$script:mountState = $before
+			$script:pendingFolderMounts = $waiting
+			Sync-UiFolderRows
+		}
+	}
+
 	function Assert-FolderPathCommands ($grid, $entries) {
 
 		$menu                                 = $grid.GetType().GetField('pathMenu', [Reflection.BindingFlags]'Instance,NonPublic').GetValue($grid)
@@ -693,6 +762,7 @@ public static class AgentsTestMonitor {
 		$grid.FirstDisplayedScrollingRowIndex = $row - 1
 		[void]$grid.Focus()
 		Invoke-UiThemeChecks
+		Assert-FolderProgress $grid $fixtureRows $row
 		$script:observedTestDpi = 0
 		$script:form.Add_MonitorMetricsChanged({ param($sender, $eventArgs) $script:observedTestDpi = $sender.MonitorDpi })
 		$originalDpi = $script:form.MonitorDpi

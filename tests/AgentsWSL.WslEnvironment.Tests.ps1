@@ -109,6 +109,10 @@ if ( $TestDistro ) {
 	function Start-Process( $FilePath, $ArgumentList, $WindowStyle ) {
 
 		Assert-Environment ( ( $FilePath -eq 'fixture-terminal.exe' ) -eq $expectTerminal ) 'Unexpected terminal route.'
+		if ( $expectedPolicy ) {
+			Assert-Environment ( $ArgumentList.EndsWith(' ' + $expectedPolicy) ) 'The terminal worker lost the pending policy hash.'
+			$ArgumentList = $ArgumentList.Substring(0, $ArgumentList.Length - 65)
+		}
 		Assert-Environment ( $ArgumentList -match ' -File "[^"]+\\AgentsWSL\.Wsl\.ps1" ([a-zA-Z0-9+/=]+)$' ) 'A terminal command bypassed the worker or exposed raw arguments.'
 		$launch = New-AgentsTerminalStartInfo $Matches[1]
 		Assert-Environment ( $launch.Arguments -ceq $command -and -not $launch.CreateNoWindow ) 'Interactive launch arguments or console changed.'
@@ -117,13 +121,41 @@ if ( $TestDistro ) {
 	}
 
 	$script:launchCount = 0
+	$expectedPolicy = ''
 	$command = '-d agents -u agent --cd /home/agent -- /usr/local/bin/agentswsl-launch'
 	$expectTerminal = $app -notmatch ';'
 	Start-AgentsWslTerminal $command -PreferTerminal
+	$expectedPolicy = 'a' * 64
+	Start-AgentsWslTerminal $command -PreferTerminal -AddingPolicyHash $expectedPolicy
+	$expectedPolicy = ''
 	$command = '--distribution-id {0:B} -u agent --cd / --exec /usr/local/bin/agentswsl-launch /usr/bin/env --chdir "/work/{1} & ; %path%" /bin/bash -l' -f [guid]::NewGuid(), [char]0x03a9
 	$expectTerminal = $false
 	Start-AgentsWslTerminal $command
-	Assert-Environment ( $script:launchCount -eq 2 ) 'Missing terminal launch.'
+	Assert-Environment ( $script:launchCount -eq 3 ) 'Missing terminal launch.'
+}
+
+& {
+	$hash = 'b' * 64
+	$ownerId = [guid]::NewGuid()
+	function Get-AgentsConfigPath { Join-Path (Split-Path -Parent $app) 'config/sandbox.psd1' }
+	function Get-AgentsPolicyHash { return $hash }
+	function Get-AgentsOwner { return @{ Id = $ownerId } }
+	function Repair-AgentsGitGate {}
+	function Test-AgentsLaunchPolicy { return $ready }
+	function Get-AgentsAddingLaunchConfig { if ( $pending ) { return @{ Folders = @() } } }
+	$ready = $pending = $false
+	$start = [Diagnostics.ProcessStartInfo]::new('unused', '-d agents -u agent')
+	foreach ( $pending in $false, $true ) {
+		$stale = if ( $pending ) { 'c' * 64 } else { $hash }
+		try { Initialize-AgentsTerminalWorkspace $start $stale; throw 'A stale override reached the terminal.' }
+		catch { if ( $_.Exception.Message -notlike 'Folder access changed*' ) { throw } }
+	}
+	$pending = $true
+	Initialize-AgentsTerminalWorkspace $start $hash
+	Assert-Environment ($start.Arguments -ceq ('--distribution-id {0:B} -u agent' -f $ownerId)) 'The pending terminal did not bind to its owned distro.'
+	$pending = $false
+	$ready = $true
+	Initialize-AgentsTerminalWorkspace $start $hash
 }
 
 # Unrelated Windows children and a subsequent ordinary WSL launch still inherit

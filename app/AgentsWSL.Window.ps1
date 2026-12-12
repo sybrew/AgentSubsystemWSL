@@ -13,6 +13,8 @@
 . (Join-Path $PSScriptRoot 'AgentsWSL.NativeIDE.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.SshEditors.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.SshCodex.ps1')
+. (Join-Path $PSScriptRoot 'AgentsWSL.Workspaces.ps1')
+. (Join-Path $PSScriptRoot 'AgentsWSL.WorkspaceDialog.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.HomeWindow.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.Telemetry.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.Status.ps1')
@@ -131,15 +133,19 @@ function Show-UiError {
 }
 
 function Get-UiAccess {
-	param($Folder, [switch] $SavedPolicy)
+	param($Folder, [switch] $SavedPolicy, $Prior)
 
 	if ( (Get-ToolField $Folder 'VolumeRoot') -eq 'unbound' ) { return 'Re-add folder' }
 
+	# A live addition can show a previous result without accepting it as a new receipt.
 	if ( $script:mountBusy -or $script:mountState.Status -ne 'Verified' ) {
-		return 'Unknown'
+		if ( $SavedPolicy -or $null -eq $Prior ) { return 'Unknown' }
+		$folders = @($Prior)
+	} else {
+		$folders = @($script:mountState.Folders)
 	}
 
-	foreach ( $active in @($script:mountState.Folders) ) {
+	foreach ( $active in $folders ) {
 		if ( $active.Mount -ceq $Folder.Mount -and $active.Windows -eq $Folder.Windows -and
 			(Get-ToolField $active 'VolumeRoot') -ceq (Get-ToolField $Folder 'VolumeRoot') ) {
 			if ( -not $SavedPolicy -and $script:pendingFolderMounts -ccontains $Folder.Mount ) {
@@ -150,6 +156,118 @@ function Get-UiAccess {
 	}
 
 	return 'Unmapped'
+}
+
+function Get-UiFolderElapsed ($Stamp) {
+
+	# Windows PowerShell returns an ISO string. Newer JSON readers may return a DateTime.
+	$start = [DateTimeOffset]::MinValue
+	if ( $Stamp -is [DateTime] -or $Stamp -is [DateTimeOffset] ) {
+		$start = [DateTimeOffset]$Stamp
+	} elseif ( -not [DateTimeOffset]::TryParse([string]$Stamp, [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$start) ) {
+		return ''
+	}
+	$elapsed = [DateTimeOffset]::UtcNow - $start
+	if ( $elapsed.TotalSeconds -lt 0 ) { return '' }
+	$format = if ( $elapsed.TotalHours -ge 1 ) { 'h\:mm\:ss' } else { 'm\:ss' }
+	return $elapsed.ToString($format)
+}
+
+function Format-UiScanCount ([long] $Count) {
+
+	if ( $Count -ge 1000000000 ) { return '{0:0.#}B' -f ($Count / 1000000000) }
+	if ( $Count -ge 1000000 ) { return '{0:0.#}M' -f ($Count / 1000000) }
+	if ( $Count -ge 1000 ) { return '{0:0.#}k' -f ($Count / 1000) }
+	return [string]$Count
+}
+
+function Update-UiFolderProgress {
+	param([switch] $Refresh)
+
+	$state = $script:mountState
+	$pending = $script:mountBusy -and $state.Status -eq 'Pending' -and $state.PSObject.Properties['Phase']
+	if ( -not $pending -and -not $Refresh ) { return }
+
+	# A newer edit can reorder the rows while the previous worker is still running.
+	$prior = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+	$steps = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+	$checking = ''
+	if ( $pending -and $state.PSObject.Properties['Progress'] -and $state.Progress ) {
+		foreach ( $entry in $state.Folders ) { $prior[$entry.Mount] = $entry }
+		foreach ( $entry in $state.Progress ) { $steps[$entry.Mount] = $entry }
+	}
+	if ( $pending -and $state.Phase -cin 'Checking', 'Exclusions' -and $state.PSObject.Properties['CheckedUtc'] ) {
+		$checking = ('Checking ' + (Get-UiFolderElapsed $state.CheckedUtc)).TrimEnd()
+	}
+
+	$grid = $script:folders
+	$wanted = @($script:config.Folders)
+	if ( $grid.Rows.Count -ne $wanted.Count ) { return }
+
+	for ( $i = 0; $i -lt $wanted.Count; $i++ ) {
+		$folder = $wanted[$i]
+		$row = $grid.Rows[$i]
+		if ( $row.Tag -cne $folder.Mount -or $row.Cells['Windows'].Value -ne $folder.Windows ) { continue }
+
+		$cell = $row.Cells['Effective']
+		$step = $steps[$folder.Mount]
+		$detail = ''
+		if ( $step -and $step.Windows -eq $folder.Windows -and $step.Access -ceq $folder.Access -and
+			(Get-ToolField $step 'VolumeRoot') -ceq (Get-ToolField $folder 'VolumeRoot') -and
+			(Get-ToolField $folder 'VolumeRoot') -ne 'unbound' ) {
+			$elapsed = Get-UiFolderElapsed $step.StartedUtc
+			$label = ($step.Phase + ' ' + $elapsed).TrimEnd()
+			$detail = switch -CaseSensitive ($step.Phase) {
+				'Checking'   {
+					$label = 'Queued'
+					'Checking existing folder permissions before attaching this folder.'
+				}
+				'Mounting'   { 'Attaching this folder privately in WSL.' }
+				'Scanning'   {
+					$items = 0L
+					if ( [long]::TryParse((Get-ToolField $step 'Items'), [ref]$items) -and $items -gt 0 ) {
+						$label = 'Scanned ' + (Format-UiScanCount $items)
+						$time = if ( $elapsed ) { " in $elapsed" }
+						'Checked {0:N0} entries{1} against your filename exclusions.' -f $items, $time
+					} else {
+						'Checking this folder for names that match your filename exclusions.'
+					}
+				}
+				'Verifying'  { 'Testing the requested access as the Linux agent.' }
+				'Staged'     {
+					$label = 'Waiting to share'
+					'This folder is ready. It will be shared when the rest of the batch is ready.'
+				}
+				'Publishing' {
+					$label = ('Sharing ' + $elapsed).TrimEnd()
+					'Making this folder available in WSL and confirming its permissions.'
+				}
+				'Offline'    {
+					$label = 'Waiting to mount'
+					'WSL will retry when the Windows folder is available.'
+				}
+				default {
+					$label = 'Queued'
+					'Waiting for the current folder check.'
+				}
+			}
+		} else {
+			$label = Get-UiAccess $folder -Prior $prior[$folder.Mount]
+			if ( $checking -and $label -in 'read-only', 'read-write' ) {
+				$detail = "Last verified access was $label. WSL is checking the current mount."
+				$label = $checking
+			} elseif ( $checking -and -not $steps.Count -and $label -eq 'Unknown' ) {
+				$label = $checking
+				$detail = 'WSL is checking the current folder settings.'
+			} elseif ( $steps.Count -and $label -in 'Unknown', 'Unmapped' ) {
+				$label = 'Queued'
+			} elseif ( $steps.Count -and $label -in 'read-only', 'read-write' ) {
+				$detail = 'Last verified access. WSL is checking the new folders.'
+			}
+		}
+		if ( $cell.Value -cne $label ) { $cell.Value = $label }
+		if ( $cell.ToolTipText -cne $detail ) { $cell.ToolTipText = $detail }
+	}
 }
 
 function Sync-UiFolderRows {
@@ -176,16 +294,14 @@ function Sync-UiFolderRows {
 	if ( $same ) {
 		for ( $i = 0; $i -lt $wanted.Count; $i++ ) {
 			$cells = $grid.Rows[$i].Cells
-			$effective = Get-UiAccess $wanted[$i]
 			if ( $cells['Requested'].Value -cne $wanted[$i].Access ) { $cells['Requested'].Value = $wanted[$i].Access }
-			if ( $cells['Effective'].Value -cne $effective ) { $cells['Effective'].Value = $effective }
 		}
 	} else {
 		$grid.CancelAccessEdit()
 		$grid.Rows.Clear()
 
 		foreach ( $folder in $wanted ) {
-			$grid.AddFolder($folder.Windows, $folder.Mount, $folder.Access, (Get-UiAccess $folder))
+			$grid.AddFolder($folder.Windows, $folder.Mount, $folder.Access, '')
 
 			if ( $folder.Mount -ceq $SelectMount ) {
 				$grid.CurrentCell = $grid.Rows[$grid.Rows.Count - 1].Cells[$activeCol]
@@ -196,6 +312,7 @@ function Sync-UiFolderRows {
 			$grid.FirstDisplayedScrollingRowIndex = [Math]::Min($first, $grid.Rows.Count - 1)
 		}
 	}
+	Update-UiFolderProgress -Refresh
 	$script:emptyFolders.Visible = $wanted.Count -eq 0
 }
 
@@ -388,8 +505,8 @@ function Update-UiProtectionSession {
 			$requested = $script:pendingSshLaunches[$command]
 			$script:pendingSshLaunches.Remove($command)
 
-			if ( $requested -ceq $policy ) {
-				Start-UiAgent $command -FromQueue
+			if ( $requested.PolicyHash -ceq $policy ) {
+				Start-UiAgent $command -FromQueue -QueuedRevision $requested.WorkspaceRevision
 			}
 		}
 	}
@@ -406,6 +523,7 @@ function Start-UiSync {
 	param([switch] $AllowRecoveryRestart)
 
 	Set-UiStatus ''
+	$script:addingLaunchConfig = $null
 	$requestedHash = Get-AgentsPolicyHash $script:config
 	$script:mountChangeQueued = [IO.File]::Exists($script:queuedPolicyPath)
 
@@ -569,7 +687,10 @@ function Update-UiWorkerPhase {
 	$writtenUtc = [IO.File]::GetLastWriteTimeUtc((Get-AgentsStatePath))
 	$stamp      = $writtenUtc.Ticks
 
-	if ( $stamp -eq $script:phaseStamp ) { return }
+	if ( $stamp -eq $script:phaseStamp ) {
+		Update-UiFolderProgress
+		return
+	}
 
 	$script:phaseStamp = $stamp
 	$phase             = ''
@@ -587,13 +708,35 @@ function Update-UiWorkerPhase {
 		}
 	}
 
-	if ( $phase -ne $script:mountPhase ) {
+	$transition = $phase -ne $script:mountPhase
+	if ( $phase ) {
+		$transition = $transition -or $state.WorkerPid -ne (Get-ToolField $script:mountState 'WorkerPid')
+		$script:mountState = $state
+		if ( $transition -and $state.PSObject.Properties['Progress'] -and -not $script:mountProcess -and
+			$script:settingsRevision -ne (Get-AgentsConfigRevision $script:configPath) ) {
+			# An Explorer request can add a row while this window is already open.
+			$current = Read-UiConfig
+			if ( (Get-AgentsPolicyHash $current) -ceq $state.PolicyHash ) {
+				$script:config           = $current
+				$script:settingsRevision = $current.AgentsUiRevision
+				Sync-UiFolderRows
+			}
+		}
+		Update-UiFolderProgress -Refresh
+	}
+
+	if ( $transition ) {
 		$script:mountPhase = $phase
+		$script:addingLaunchConfig = $null
+		if ( $phase -in 'Adding', 'NewExclusions' -and -not $script:mountChangeQueued ) {
+			$script:addingLaunchConfig = Get-AgentsAddingLaunchConfig $script:config
+		}
 
 		if ( $phase -in 'Checking', 'Exclusions', 'Installing', 'Applying', 'Adding', 'Removing', 'ChangingAccess', 'NewExclusions' ) {
 			Register-UiWorkerResponse $writtenUtc
 		}
 		Update-UiFolderStatus $false
+		if ( $script:mountBusy ) { Update-UiHomeAvailability $false }
 	}
 }
 
@@ -638,6 +781,7 @@ function Update-UiSyncState {
 	}
 
 	$script:mountPhase = ''
+	$script:addingLaunchConfig = $null
 	$script:phaseStamp = 0L
 	$stamp             = Get-UiMountReceiptStamp
 	$revision          = Get-AgentsConfigRevision $script:configPath
@@ -833,7 +977,7 @@ function Connect-UiDrop {
 }
 
 function Start-UiAgent {
-	param([string] $Command, [switch]$FromQueue)
+	param([string] $Command, [switch]$FromQueue, [switch]$OpenAnyway, [string] $QueuedRevision)
 
 	if ( $script:pendingSshLaunches.ContainsKey($Command) -or $script:editorLaunchJobs.ContainsKey($Command) ) {
 		return
@@ -852,20 +996,50 @@ function Start-UiAgent {
 		Update-UiAvailability
 	}
 
-	if ( -not (Test-UiCanLaunch) ) {
+	$effective = $null
+	if ( Test-UiCanLaunch ) {
+		$script:workspaceAutoStartPaused = $false
+		Update-UiProtectionMonitor
+	} elseif ( $OpenAnyway ) {
+		# Never authorize from a cached tile. A newer edit may have revoked access.
+		$tile = $script:homeAppTiles | Where-Object { $_.Launch.Tag.Command -ceq $Command } | Select-Object -First 1
+		if ( $tile -and $tile.Card.OpenAnyway.Visible -and -not [IO.File]::Exists($script:queuedPolicyPath) ) {
+			$effective = Get-AgentsAddingLaunchConfig $script:config
+		}
+		if ( -not $effective ) {
+			$script:addingLaunchConfig = $null
+			Update-UiHomeAvailability $false
+			Set-UiStatus 'Folder access changed. Check Folder access and try again.' 'Info'
+			return
+		}
+		$script:workspaceAutoStartPaused = $false
+	} else {
 		Show-UiError 'Open Folder access to review the current verification status.'
 		return
 	}
 
-	$script:workspaceAutoStartPaused = $false
-	Update-UiProtectionMonitor
 	$nativeEditor = $Command -cin @('ssh:grok-build', 'ssh:vscode', 'ssh:codex', 'ssh:claude') -or
 		($Command -ceq 'antigravity' -and (Test-UiNativeAntigravity))
 
-	if ( -not (Test-UiProtectionReady) ) {
+	try {
+		$named    = Get-AgentsActiveWorkspace $script:config
+		$revision = Get-AgentsWorkspaceRevision $named
+		if ( $FromQueue -and $revision -cne $QueuedRevision ) {
+			Set-UiStatus 'Workspace selection changed. Open the app again.' 'Info'
+			return
+		}
+	} catch {
+		Show-UiError $_.Exception.Message -Failure $_
+		return
+	}
+
+	if ( -not $effective -and -not (Test-UiProtectionReady) ) {
 		if ( $script:protectionState -eq 'Idle' -or
 			($nativeEditor -and $script:protectionState -ne 'Failed') ) {
-			$script:pendingSshLaunches[$Command] = Get-AgentsPolicyHash $script:config
+			$script:pendingSshLaunches[$Command] = @{
+				PolicyHash        = Get-AgentsPolicyHash $script:config
+				WorkspaceRevision = $revision
+			}
 		}
 		$script:tabs.SelectTab('Home')
 		Show-UiMainWindow
@@ -875,10 +1049,48 @@ function Start-UiAgent {
 		return
 	}
 
+	if ( $named ) {
+		try {
+			# Check the selection without disk access. The worker validates the
+			# Windows paths, guest mounts and current policy before opening.
+			$plan = Get-AgentsWorkspacePlan $script:config $named
+			foreach ( $entry in $plan.folders ) {
+				if ( $entry.root -cin $script:pendingFolderMounts -or
+					($effective -and $entry.root -cnotin @($effective.Folders | ForEach-Object Mount)) ) {
+					throw "The workspace needs $($entry.root). Wait for Folder access or select another workspace on Home."
+				}
+			}
+			$id = if ( $Command -clike 'ssh:*' ) { $Command.Substring(4) } elseif ( $Command ) { $Command } else { 'shell' }
+			if ( $nativeEditor -and $id -ne 'antigravity' -and -not (Test-UiSshEnrolled $id) ) {
+				throw 'Set up the SSH connection for this editor first.'
+			}
+			if ( -not $nativeEditor -and ($script:homeProfileIssues.ContainsKey($Command) -or
+				($script:homeChecked.Contains($Command) -and -not $script:homeAvailable.Contains($Command))) ) {
+				throw 'This app is unavailable. Check Home for setup or profile details.'
+			}
+			$options = @{
+				PolicyHash        = Get-AgentsPolicyHash $script:config
+				WorkspaceKey      = Get-AgentsWorkspaceKey $named
+				WorkspaceRevision = $revision
+				OpenAnyway        = [bool]$effective
+				Terminal          = -not $nativeEditor
+			}
+			$script:editorLaunchJobs[$Command] = Start-UiEditorWorker $id @options
+			Set-UiLaunchAvailability (-not $effective)
+		} catch {
+			Show-UiError $_.Exception.Message -Failure $_
+		}
+		return
+	}
+
 	if ( $nativeEditor ) {
 		try {
 			$id = if ( $Command -ceq 'antigravity' ) { $Command } else { $Command.Substring(4) }
-			$workspace = Get-AgentsRemoteWorkspace $script:config $id
+			$workspace = if ( $effective ) {
+				Get-AgentsAddingWorkspace $script:config $effective $id
+			} else {
+				Get-AgentsRemoteWorkspace $script:config $id
+			}
 			foreach ( $mount in $script:pendingFolderMounts ) {
 				if ( $workspace -ceq $mount -or $workspace.StartsWith($mount + '/', [StringComparison]::Ordinal) ) {
 					throw "The workspace at $mount is waiting for its Windows folder. Try again when the folder is available or choose another SSH workspace."
@@ -891,8 +1103,8 @@ function Start-UiAgent {
 				}
 				throw 'The SSH connection needs setup. Run Setup.cmd -EnableAppSSH.'
 			}
-			$script:editorLaunchJobs[$Command] = Start-UiEditorWorker $id (Get-AgentsPolicyHash $script:config)
-			Set-UiLaunchAvailability $true
+			$script:editorLaunchJobs[$Command] = Start-UiEditorWorker $id (Get-AgentsPolicyHash $script:config) -OpenAnyway:([bool]$effective)
+			Set-UiLaunchAvailability (-not $effective)
 		} catch {
 			$failure = $_
 			Update-UiHomeAvailability $script:homeReady
@@ -917,7 +1129,11 @@ function Start-UiAgent {
 	$argsText = '-d agents -u agent --cd /home/agent -- /usr/local/bin/agentswsl-launch'
 
 	$argsText += Get-AgentsGuestAppArguments $Command
-	Start-AgentsWslTerminal $argsText -PreferTerminal
+	if ( $effective ) {
+		Start-AgentsWslTerminal $argsText -PreferTerminal -AddingPolicyHash (Get-AgentsPolicyHash $script:config)
+	} else {
+		Start-AgentsWslTerminal $argsText -PreferTerminal
+	}
 }
 
 function New-UiPage {
@@ -1456,6 +1672,7 @@ function Start-AgentsWindow {
 					Show-UiMainWindow
 				}
 				Update-UiSyncState
+				Update-UiWorkspaceSync
 				Update-UiEditorLaunchJobs
 				Update-UiDisplayModeChange
 				Update-UiProtectionSession
@@ -1491,6 +1708,7 @@ function Start-AgentsWindow {
 				$script:resourceTimer.Dispose()
 			}
 			Close-UiWslShutdownJob
+			if ( $script:workspaceSyncJob ) { Close-UiEditorLaunchJob $script:workspaceSyncJob }
 			if ( $script:workspacePowerJob ) { Close-UiEditorLaunchJob $script:workspacePowerJob }
 			if ( $script:displayModeJob ) { Close-UiEditorLaunchJob $script:displayModeJob }
 			Stop-UiVmInventory

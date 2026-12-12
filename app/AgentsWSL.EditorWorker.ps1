@@ -1,12 +1,24 @@
 # SPDX-FileCopyrightText: 2026 Sybre Waaijer, CyberWire B.V.
 # SPDX-License-Identifier: MIT
 
-# Prepare the managed profile and hand off to Windows outside the Forms message loop.
-param([Parameter(Mandatory)][ValidateSet('antigravity', 'grok-build', 'vscode', 'codex', 'claude')][string]$App,
-	  [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$PolicyHash)
+# Prepare the remote workspace outside the Forms message loop. Save stops before app launch.
+param(
+	[Parameter(Mandatory)][ValidateSet('antigravity', 'grok-build', 'vscode', 'codex', 'claude', 'shell', 'grok', 'agy', 'sync')][string] $App,
+	[Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string] $PolicyHash,
+	[switch] $OpenAnyway,
+	[ValidatePattern('\A[A-Za-z0-9_-]{1,48}-[a-f0-9]{16}\z')][string] $WorkspaceKey,
+	[ValidatePattern('\A[a-f0-9]{64}\z')][string] $WorkspaceRevision,
+	[switch] $Terminal
+)
 $ErrorActionPreference = 'Stop'
+$guard = $null
+$locked = $false
 
 try {
+	$sync = $App -eq 'sync'
+	if ( $sync -and (-not $WorkspaceKey -or -not $WorkspaceRevision -or $OpenAnyway -or $Terminal) ) {
+		throw 'Invalid workspace update.'
+	}
 	. (Join-Path $PSScriptRoot 'AgentsWSL.Portable.ps1')
 	. (Join-Path $PSScriptRoot 'AgentsWSL.Apply.ps1')
 	. (Join-Path $PSScriptRoot 'AgentsWSL.SshKeys.ps1')
@@ -14,17 +26,60 @@ try {
 	. (Join-Path $PSScriptRoot 'AgentsWSL.SshEditors.ps1')
 	. (Join-Path $PSScriptRoot 'AgentsWSL.SshCodex.ps1')
 	$script:DistroName = 'agents'
-	$config            = Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)
+	if ( $WorkspaceKey ) {
+		# Read the current selection after acquiring the lock. A slower, older
+		# worker must never put an earlier folder list back after a newer launch.
+		$guard = [Threading.Mutex]::new($false, 'Local\AgentsWSL-WorkspaceLaunch-' + $WorkspaceKey)
+		try {
+			$locked = $guard.WaitOne(120000)
+		} catch [Threading.AbandonedMutexException] {
+			$locked = $true
+		}
+		if ( -not $locked ) { throw 'Another app is still opening this workspace. Try again.' }
+	}
+	$config = Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)
 
-	if ( $PolicyHash -ne (Get-AgentsPolicyHash $config) -or -not (Test-AgentsLaunchPolicy $config) ) {
-		throw 'Folder access changed before the editor could open. Check Folder access and try again.'
+	$changed = 'Folder access changed. Check Folder access and try again.'
+	if ( $PolicyHash -ne (Get-AgentsPolicyHash $config) ) { throw $changed }
+
+	$workspace = ''
+	if ( -not (Test-AgentsLaunchPolicy $config) ) {
+		if ( -not $OpenAnyway ) { throw $changed }
+		$effective = Get-AgentsAddingLaunchConfig $config
+		if ( -not $effective ) { throw $changed }
+		if ( -not $WorkspaceKey ) { $workspace = Get-AgentsAddingWorkspace $config $effective $App }
+		$config = $effective
 	}
 
-	if ( -not (Test-AgentsSshClientReady $App) ) {
+	if ( $sync ) {
+		# Save can update open clients, but must never start a stopped distro.
+		. (Join-Path $PSScriptRoot 'AgentsWSL.WorkspacePower.ps1')
+		if ( -not (Test-AgentsWorkspaceRunning) ) {
+			'Deferred'
+			return
+		}
+	} elseif ( -not $Terminal -and -not (Test-AgentsSshClientReady $App) ) {
 		throw 'The editor SSH connection needs setup.'
 	}
-	Invoke-AgentsEditorLaunch $App $config
+	if ( $WorkspaceKey ) {
+		. (Join-Path $PSScriptRoot 'AgentsWSL.Workspaces.ps1')
+		$workspace = Initialize-AgentsNamedWorkspace $config $WorkspaceKey $WorkspaceRevision $PolicyHash -OpenAnyway:$OpenAnyway -SyncOnly:$sync
+		if ( $sync ) { return }
+
+		if ( $Terminal ) {
+			Start-AgentsWorkspaceTerminal $config $workspace $App $PolicyHash
+		} else {
+			Invoke-AgentsEditorLaunch $App $config $workspace -NamedWorkspace
+		}
+	} elseif ( $Terminal -or $config['ActiveWorkspace'] ) {
+		throw 'The workspace selection changed. Open the app again from Home.'
+	} else {
+		Invoke-AgentsEditorLaunch $App $config $workspace
+	}
 } catch {
 	[Console]::Error.WriteLine($_.Exception.Message)
 	exit 1
+} finally {
+	if ( $locked ) { $guard.ReleaseMutex() }
+	if ( $guard ) { $guard.Dispose() }
 }

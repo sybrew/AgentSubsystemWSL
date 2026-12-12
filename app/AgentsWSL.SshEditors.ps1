@@ -3,12 +3,14 @@
 
 . (Join-Path $PSScriptRoot 'AgentsWSL.Apps.ps1')
 
-function Invoke-AgentsEditorLaunch ($App, $Config, [string] $RemoteFolder) {
+function Invoke-AgentsEditorLaunch ($App, $Config, [string] $RemoteFolder, [switch] $NamedWorkspace) {
 
+	if ( $NamedWorkspace -and -not $RemoteFolder ) { throw 'The named workspace is missing its Linux folder.' }
 	$folder = if ( $RemoteFolder ) { Get-AgentsWorkspacePath $RemoteFolder } else { Get-AgentsRemoteWorkspace $Config $App }
 
 	if ( $App -eq 'antigravity' ) {
-		Start-AgentsNativeAntigravity -SshConfigPath (Get-AgentsAntigravitySshConfigPath) -HostAlias 'agentswsl-antigravity' -RemoteFolder $folder
+		$connection = Get-AgentsAntigravitySshConfigPath
+		Start-AgentsNativeAntigravity -SshConfigPath $connection -HostAlias 'agentswsl-antigravity' -RemoteFolder $folder -NamedWorkspace:$NamedWorkspace
 
 		return
 	}
@@ -23,7 +25,7 @@ function Invoke-AgentsEditorLaunch ($App, $Config, [string] $RemoteFolder) {
 			Start-AgentsSshClaude -SshConfigPath $connection -RemoteFolder $folder
 		}
 		default {
-			Start-AgentsSshEditor -App $App -SshConfigPath $connection -RemoteFolder $folder
+			Start-AgentsSshEditor -App $App -SshConfigPath $connection -RemoteFolder $folder -NamedWorkspace:$NamedWorkspace
 		}
 	}
 }
@@ -348,7 +350,8 @@ function New-AgentsSshEditorStartInfo {
 		  [string]$ProfileDirectory = (Join-Path $env:LOCALAPPDATA ('AgentsWSL\Native-' + $App)),
 		  [string]$ExecutablePath = (Get-AgentsSshEditorExecutable $App),
 		  [string]$VendorExtensions,
-		  [string]$RemoteFolder = '/home/agent/Workspace')
+		  [string]$RemoteFolder = '/home/agent/Workspace',
+		  [switch]$NamedWorkspace)
 
 	$uriPath = ConvertTo-AgentsWorkspaceUriPath $RemoteFolder
 	Initialize-AgentsSshEditor -App $App -SshConfigPath $SshConfigPath -ProfileDirectory $ProfileDirectory -ExecutablePath $ExecutablePath -VendorExtensions $VendorExtensions
@@ -362,7 +365,13 @@ function New-AgentsSshEditorStartInfo {
 	if ( $App -eq 'grok-build' ) {
 		$info.Arguments += ' --classic'
 	}
-	$info.Arguments += ' --folder-uri "vscode-remote://ssh-remote+agentswsl-' + $App + $uriPath + '"'
+	# Only managed workspaces use the sibling file. A directory can also end in .code-workspace.
+	$uri = 'vscode-remote://ssh-remote+agentswsl-' + $App + $uriPath
+	if ( $NamedWorkspace ) {
+		$info.Arguments += ' --file-uri "{0}.code-workspace"' -f $uri
+	} else {
+		$info.Arguments += ' --folder-uri "{0}"' -f $uri
+	}
 	[void]$info.EnvironmentVariables.Remove('ELECTRON_RUN_AS_NODE')
 	[void]$info.EnvironmentVariables.Remove('VSCODE_IPC_HOOK_CLI')
 
@@ -371,7 +380,8 @@ function New-AgentsSshEditorStartInfo {
 
 function Start-AgentsSshEditor {
 	param([Parameter(Mandatory)][ValidateSet('vscode', 'grok-build')][string]$App,
-		  [Parameter(Mandatory)][string]$SshConfigPath, [string]$RemoteFolder = '/home/agent/Workspace')
+		  [Parameter(Mandatory)][string]$SshConfigPath, [string]$RemoteFolder = '/home/agent/Workspace',
+		  [switch]$NamedWorkspace)
 
 	$info    = New-AgentsSshEditorStartInfo @PSBoundParameters
 	$process = [Diagnostics.Process]::Start($info)

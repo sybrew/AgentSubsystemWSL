@@ -277,6 +277,12 @@ function Invoke-UiHomeChecks {
 				param($sender, $eventArgs)
 				$dialog = $script:workspaceDialog
 
+				if ( -not $dialog -and $script:namedWorkspacesDialog -and $script:namedWorkspacesDialog.Visible ) {
+					$manager = $script:namedWorkspacesDialog
+					$manager.Controls.Find('EditorDefaults', $true)[0].PerformClick()
+					$manager.DialogResult = 'Cancel'
+					return
+				}
 				if ( -not $dialog -or -not $dialog.Visible ) { return }
 
 				$sender.Stop()
@@ -301,7 +307,7 @@ function Invoke-UiHomeChecks {
 				}
 			})
 			$clock.Start()
-			$script:form.Controls.Find('EditSshWorkspaces', $true)[0].PerformClick()
+			$script:form.Controls.Find('EditWorkspaces', $true)[0].PerformClick()
 		} finally {
 			$clock.Dispose()
 		}
@@ -688,11 +694,70 @@ function Invoke-UiProtectionGateChecks {
 		Update-UiAvailability
 		$native     = @($script:homeAppTiles | Where-Object { $_.Launch.Tag.Command -ceq 'antigravity' })[0]
 		$nativeTray = @($script:launchItems | Where-Object Tag -ceq 'antigravity')[0]
+		$claude     = @($script:homeAppTiles | Where-Object { $_.Launch.Tag.Command -ceq 'ssh:claude' })[0]
 		$ssh        = $script:homeSections['IDE over SSH']
 		Assert-Ui ($native.Launch.Enabled -and $nativeTray.Enabled -and -not $native.Caption.Text -and -not $native.Caption.Visible) 'an enrolled Windows editor launches without a redundant caption when the Linux desktop app is missing'
+		& {
+			$verified     = $script:testState
+			$before       = $native.Launch.RectangleToScreen($native.Launch.ClientRectangle)
+			$approval     = (Get-AgentsPolicyHash $script:config)
+			$script:testOverrideLaunches = @()
+			$script:testCanOpen = $true
+			function Get-AgentsAddingLaunchConfig ($Requested) {
+				if ( $script:testCanOpen ) { return $Requested }
+			}
+			function Start-AgentsWslTerminal ($Arguments, [switch]$PreferTerminal, $AddingPolicyHash) {
+				Assert-Ui ($PreferTerminal -and $Arguments -like '*agentswsl-launch' -and $AddingPolicyHash -ceq $approval) 'the terminal receives the guarded launcher and pending policy'
+				$script:testOverrideLaunches += 'shell'
+			}
+			function Start-UiEditorWorker ($App, $PolicyHash, [switch]$OpenAnyway) {
+				Assert-Ui ($OpenAnyway -and $PolicyHash -ceq $approval) 'the SSH worker must revalidate this exact pending policy'
+				$script:testOverrideLaunches += $App
+				return @{ Process = [pscustomobject]@{ HasExited = $false } }
+			}
+			function Get-AgentsStatePath { return $script:configPath }
+			$script:testState = [pscustomobject]@{
+				Status = 'Pending'; Phase = 'Checking'; Folders = @(); Progress = @()
+				WorkerPid = $PID; PolicyHash = $approval; Message = 'Checking'
+			}
+			$script:mountBusy = $true
+			$script:mountState = $script:testState
+			$script:phaseStamp = 0L
+			try {
+				Update-UiAvailability
+				Update-UiWorkerPhase
+				Assert-Ui (-not $native.Launch.Enabled -and -not $native.Card.OpenAnyway.Visible -and
+					$native.Caption.Text -eq 'Checking folders' -and $script:homeStatusText -match 'Folder access') 'the initial check explains paused launches'
+				$script:testState.Phase = 'NewExclusions'
+				$script:phaseStamp = 0L
+				Update-UiWorkerPhase
+				$override = $native.Card.OpenAnyway
+				Assert-Ui ($override.Visible -and $override.CanFocus -and $override.AccessibleName -match 'Antigravity.*Open anyway' -and
+					$override.Left -ge $native.Caption.Right -and $override.Right -le $native.Card.ClientSize.Width -and
+					$native.Launch.RectangleToScreen($native.Launch.ClientRectangle) -eq $before) 'Open anyway fits inside the original tile and has an app-specific name'
+				Assert-Ui (-not $shell.Enabled -and -not $trayShell.Enabled -and $shell.Parent.OpenAnyway.Visible -and
+					-not $claude.Card.OpenAnyway.Visible -and $claude.Setup.Visible) 'Home offers explicit overrides only on available apps and preserves Install'
+				$shell.Parent.OpenAnyway.PerformClick()
+				$override.PerformClick()
+				Assert-Ui (($script:testOverrideLaunches -join ',') -ceq 'shell,antigravity' -and -not $override.Visible -and
+					-not $script:pendingSshLaunches.Count -and -not $script:homeReady) 'only explicit clicks dispatch during a private scan'
+				$script:testCanOpen = $false
+				$shell.Parent.OpenAnyway.PerformClick()
+				Assert-Ui ($script:testOverrideLaunches.Count -eq 2 -and -not $shell.Parent.OpenAnyway.Visible) 'a stale override click rechecks access and stops'
+			} finally {
+				$script:editorLaunchJobs.Remove('antigravity')
+				$script:mountBusy = $false
+				$script:addingLaunchConfig = $null
+				$script:mountPhase = ''
+				$script:phaseStamp = 0L
+				$script:mountState = $script:testState = $verified
+				Set-UiStatus ''
+				Update-UiAvailability
+			}
+			Assert-Ui ($native.Launch.Enabled -and -not $native.Card.OpenAnyway.Visible -and -not $native.Caption.Visible) 'ordinary launch returns after verification'
+		}
 		Assert-Ui ($ssh.Visible -and $ssh.AccessibleName -ceq 'IDE over SSH' -and $ssh.GetControlFromPosition(0, 0).Text -ceq 'IDE over SSH' -and $native.Container.Parent -eq $ssh) 'the native launcher must be under the accessible IDE over SSH heading'
 		$firstEditor = @($script:homeAppTiles | Where-Object { $_.Launch.Tag.Command -ceq 'grok-build' })[0]
-		$claude      = @($script:homeAppTiles | Where-Object { $_.Launch.Tag.Command -ceq 'ssh:claude' })[0]
 		Assert-Ui ($firstEditor.Container.Parent -eq $script:homeSections['IDE'] -and $shell.Parent.Parent -eq $script:homeSections['CLI']) 'WSL editors and terminal apps stay outside the SSH group'
 		Assert-Ui ([Math]::Abs($native.Launch.Width - $firstEditor.Launch.Width) -le 1) 'launch buttons in separate editor sections should be equally wide'
 		Assert-Ui ($native.Launch.Focus() -and $script:form.SelectNextControl($native.Launch, $true, $true, $true, $false) -and $claude.Setup.Focused) 'Tab reaches setup for the missing Windows app in the SSH group'
@@ -819,6 +884,132 @@ function Invoke-UiProtectionGateChecks {
 		$script:protectionState = 'Ready'
 		Update-UiProtectionSession
 		Assert-Ui ($script:pendingSshLaunches.Count -eq 0 -and $script:testGateDispatch.Count -eq 2) 'cold Shell opens exactly once after readiness'
+		& {
+			$original = $script:config
+			$verified = $script:testState
+			$script:workspaceFixture = $original.Clone()
+			$script:workspaceFixture.Folders = @(@{ Windows = 'C:\Examples'; Mount = '/work/web'; Access = 'read-only' })
+			$script:workspaceFixture.NamedWorkspaces = @(@{
+				Name = 'Client libraries'
+				Folders = @(
+					@{ Windows = 'C:\Examples\Alpha'; Mount = '/work/web/Alpha' }
+					@{ Windows = 'C:\Examples\Beta'; Mount = '/work/web/Beta' }
+				)
+			})
+			$script:workspaceFixture.ActiveWorkspace = ''
+			$script:workspaceCalls = @()
+			function Read-UiConfig {
+				$copy = $script:workspaceFixture.Clone()
+				Add-Member -InputObject $copy -NotePropertyName AgentsUiRevision -NotePropertyValue 'fixture'
+				return $copy
+			}
+			function Save-SandboxConfig ($Data, $Path, $ExpectedHash, [switch]$PassThru) {
+				Assert-Ui ($ExpectedHash -ceq 'fixture' -and $PassThru) 'workspace selection must use revision-checked settings'
+				$script:workspaceFixture = $Data.Clone()
+				return 'fixture'
+			}
+			function Start-UiEditorWorker ($App, $PolicyHash, $WorkspaceKey, $WorkspaceRevision, [switch]$Terminal, [switch]$OpenAnyway) {
+				if ( $App -ceq 'sync' ) {
+					$script:syncCalls += $WorkspaceRevision
+					$process = [pscustomobject]@{ HasExited = $false; ExitCode = 0; Disposed = $false }
+					$process | Add-Member ScriptMethod Dispose { $this.Disposed = $true }
+					$script:syncOutput = [Threading.Tasks.TaskCompletionSource[string]]::new()
+					$script:syncErrors = [Threading.Tasks.TaskCompletionSource[string]]::new()
+					return @{ Process = $process; Output = $script:syncOutput.Task; Errors = $script:syncErrors.Task }
+				}
+				Assert-Ui ($WorkspaceKey -cmatch '^Client-libraries-[a-f0-9]{16}$' -and
+					$WorkspaceRevision -ceq (Get-AgentsWorkspaceRevision (Get-AgentsActiveWorkspace $script:workspaceFixture)) -and
+					$PolicyHash -ceq (Get-AgentsPolicyHash $script:workspaceFixture)) 'Home passes a stable key without changing the mount policy'
+				$script:workspaceCalls += "$App/$Terminal"
+				return @{ Process = [pscustomobject]@{ HasExited = $false } }
+			}
+			function Show-UiNamedWorkspaces { return $script:workspaceFixture.NamedWorkspaces }
+			function Complete-TestWorkspaceSync ([int] $Code = 0, [string] $Output = '', [string] $Detail = '') {
+				$process = $script:workspaceSyncJob.Process
+				$process.ExitCode = $Code
+				$process.HasExited = $true
+				$script:syncOutput.SetResult($Output)
+				Update-UiWorkspaceSync
+				Assert-Ui (-not $process.Disposed) 'workspace updates drain both streams before reporting completion'
+				$script:syncErrors.SetResult($Detail)
+				Update-UiWorkspaceSync
+				Assert-Ui $process.Disposed 'finished workspace updates release the worker'
+			}
+
+			try {
+				$script:config = Read-UiConfig
+				$script:testState = [pscustomobject]@{ Status = 'Verified'; Folders = $script:config.Folders; Message = 'Verified' }
+				$script:mountState = $script:testState
+				$box = $script:workspaceSelector
+				Update-UiWorkspaceSelector
+				Assert-Ui ($box.Visible -and $box.Items.Count -eq 2 -and $box.SelectedIndex -eq 0) 'named groups make the Home selector available alongside App defaults'
+				$box.SelectedIndex = 1
+				Set-UiActiveWorkspace $box
+				Assert-Ui ($script:workspaceFixture.ActiveWorkspace -ceq 'Client libraries' -and
+					$box.Parent.Controls['WorkspaceSummary'].Text -ceq '2 folders') 'selecting a group updates the folder count and stored choice'
+				Update-UiAvailability
+				$trayShell.PerformClick()
+				$vscode.PerformClick()
+				Assert-Ui (($script:workspaceCalls -join ',') -ceq 'shell/True,vscode/False') 'the tray terminal and the SSH tile launch the selected group'
+				$script:editorLaunchJobs.Clear()
+				$script:protectionState = 'Idle'
+				Start-UiAgent ''
+				$identity = Get-AgentsActiveWorkspace $script:workspaceFixture
+				$script:workspaceFixture.NamedWorkspaces = @(
+					New-AgentsNamedWorkspace $script:workspaceFixture $identity.Name @($identity.Folders[0]) -Original $identity
+				)
+				$script:config = Read-UiConfig
+				$script:protectionState = 'Ready'
+				Update-UiProtectionSession
+				Assert-Ui ($script:workspaceCalls.Count -eq 2 -and -not $script:pendingSshLaunches.Count -and
+					$script:testGateDispatch.Count -eq 2) 'a queued launch never opens a changed list of folders under the same key'
+				$script:protectionState = 'Idle'
+				Start-UiAgent ''
+				$box.SelectedIndex = 0
+				Set-UiActiveWorkspace $box
+				$script:protectionState = 'Ready'
+				Update-UiProtectionSession
+				Assert-Ui (-not $script:workspaceFixture.ActiveWorkspace -and $script:testGateDispatch.Count -eq 2 -and
+					$script:workspaceCalls.Count -eq 2 -and -not $script:pendingSshLaunches.Count) 'a queued launch never opens a different workspace after switching'
+
+				$edit = $script:form.Controls.Find('EditWorkspaces', $true)[0]
+				$script:syncCalls = @()
+				$script:protectionState = 'Idle'
+				$coldStarts = $script:testColdStarts
+				$edit.PerformClick()
+				Update-UiProtectionSession
+				Assert-Ui ($script:workspaceSyncJob -and $script:syncCalls.Count -eq 1 -and -not $script:editorLaunchJobs.Count -and
+					$script:testColdStarts -eq $coldStarts -and (Get-UiWorkspacePowerState) -eq 'Busy') 'saving publishes an inactive workspace without waking WSL or launching a client'
+				$script:workspaceFixture.NamedWorkspaces = @($identity)
+				$edit.PerformClick()
+				$edit.PerformClick()
+				Assert-Ui ($script:workspaceSyncPending.Count -eq 1 -and $script:syncCalls.Count -eq 1) 'rapid workspace edits coalesce per group'
+				Complete-TestWorkspaceSync 1 '' 'Old request'
+				Assert-Ui ($script:syncCalls.Count -eq 2 -and $script:syncCalls[1] -ceq (Get-AgentsWorkspaceRevision $identity) -and
+					-not $script:workspaceSyncError) 'a superseded failure leaves only the latest folder list to publish'
+				Complete-TestWorkspaceSync
+				Assert-Ui (-not $script:workspaceSyncJob -and $script:actionText -like '*updated in WSL*') 'a confirmed live refresh reaches the status row'
+				$edit.PerformClick()
+				Complete-TestWorkspaceSync 0 'Deferred'
+				Assert-Ui ($script:actionText -like '*next launch*') 'offline saves do not promise a live refresh'
+				$edit.PerformClick()
+				Complete-TestWorkspaceSync 1 '' 'Example conflict'
+				Assert-Ui ($script:actionText -like 'Saved.*Example conflict*' -and $script:workspaceCalls.Count -eq 2) 'failed live updates are distinct from failed saves'
+				$script:mountBusy = $true
+				$edit.PerformClick()
+				Assert-Ui (-not $script:workspaceSyncJob -and $script:workspaceSyncPending.Count -eq 1) 'a workspace update waits for the folder transaction'
+				$script:mountBusy = $false
+				Update-UiWorkspaceSync
+				Complete-TestWorkspaceSync
+				Assert-Ui (-not $script:workspaceSyncJob -and -not $script:workspaceSyncPending.Count) 'saved edits resume after the mount transaction'
+			} finally {
+				$script:editorLaunchJobs.Clear()
+				$script:mountState = $script:testState = $verified
+				$script:config = $original
+				Update-UiWorkspaceSelector
+				Set-UiStatus ''
+			}
+		}
 	} finally {
 		$script:tray.ContextMenuStrip.Dispose()
 		$script:tray.Dispose()

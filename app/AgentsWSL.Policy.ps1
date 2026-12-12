@@ -642,7 +642,7 @@ function Get-AgentsMountState {
 }
 
 function Set-AgentsMountState {
-	param([string] $Status, [string] $Message, $Config, [string] $Phase, [switch] $Restarted)
+	param([string] $Status, [string] $Message, $Config, [string] $Phase, [switch] $Restarted, $Addition)
 
 	$state = [ordered]@{
 		Status       = $Status
@@ -656,6 +656,14 @@ function Set-AgentsMountState {
 	if ( $Status -eq 'Pending' -and $Phase ) {
 		$state.Phase     = $Phase
 		$state.WorkerPid = $PID
+		if ( $Addition ) {
+			$state.WorkerStartedUtc = $Addition.WorkerStartedUtc
+			$state.PolicyHash       = $Addition.PolicyHash
+			$state.OwnerId          = $Addition.OwnerId
+			$state.PriorHash        = $Addition.PriorHash
+			$state.Folders          = $Addition.Folders
+			$state.Progress         = $Addition.Progress
+		}
 	}
 
 	if ( $Status -eq 'Verified' ) {

@@ -56,6 +56,14 @@ try {
 	if ( -not $custom.Arguments.Contains(('ssh-remote+' + $encoded + '/work/Example%20%231"')) ) {
 		throw 'Incorrect custom workspace URI.'
 	}
+	$folder = '/home/agent/Workspaces/Example-0123456789abcdef'
+	$parameters = @{ SshConfigPath = $config; ProfileDirectory = $profileDir; ExecutablePath = $editor }
+	$multi = New-AgentsNativeAntigravityStartInfo @parameters -RemoteFolder $folder -NamedWorkspace
+	$target = '--file-uri "vscode-remote://ssh-remote+' + $encoded + $folder + '.code-workspace"'
+	if ( -not $multi.Arguments.EndsWith($target) -or $multi.Arguments.Contains('--folder-uri') -or
+		$multi.EnvironmentVariables['AGENTSWSL_SSH_CONFIG'] -cne $config ) {
+		throw 'The multi-root workspace changed the private Antigravity connection or used the wrong URI.'
+	}
 	$bytes  = for ( $i = 0; $i -lt $encoded.Length; $i+=2 ) { [Convert]::ToByte($encoded.Substring($i, 2), 16) }
 	$remote = [Text.Encoding]::UTF8.GetString([byte[]]$bytes) | ConvertFrom-Json
 

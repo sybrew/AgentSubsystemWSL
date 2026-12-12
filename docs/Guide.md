@@ -47,15 +47,37 @@ Once **Folder access** shows verified permissions, open PowerShell in the instal
 | Antigravity | Run `.\Setup.cmd -EnableAntigravitySSH`. This release pairs Antigravity IDE 2.9.0 (package 1.107.0) on Windows with a matching SSH server. Updating the separate Linux desktop app on **Software** leaves that pair unchanged. |
 | Claude desktop | Use Anthropic’s direct-download Windows app and Microsoft OpenSSH 9.4 or newer. Choose **Refresh** on Home, then **Set up SSH** on the Claude desktop button. On first connection Claude asks you to confirm the host and workspace. |
 
-On Home, launch the editor under **IDE over SSH**. Use **Refresh** (the circular arrow beside the power menu) after installing or removing an app outside AgentSubSystem, or to retry a failed check. Refresh can start `agents` to check its installed apps. To select a starting directory for each client, choose **SSH workspaces**. The first launch may install the editor’s remote helper in Linux. Sign in to your provider when its app asks. **Claude Code** under **CLI** has its own **Install** action for the Linux command-line tool.
+On Home, launch the editor under **IDE over SSH**. Use **Refresh** (the circular arrow beside the power menu) after installing or removing an app outside AgentSubSystem, or to retry a failed check. Refresh can start `agents` to check its installed apps. To select a starting directory for each client, choose **Workspaces → Editor defaults**. The first launch may install the editor’s remote helper in Linux. Sign in to your provider when its app asks. **Claude Code** under **CLI** has its own **Install** action for the Linux command-line tool.
 
 Each SSH client has its own Windows key and pins the guest host key. It reaches the registered distro through WSL, independently of the guest IP. The remote connection waits for verified folder access. The Windows application and its local extensions have your usual Windows permissions.
 
 **Files missing in Grok Build after a restart?** Restarting the distro ends its editor server and terminal sessions. In the affected editor press **Ctrl+Shift+P** and choose **Developer: Reload Window** to start a fresh workspace session. Your enrolled key survives the restart.
 
+## Group projects in a workspace
+
+1. Open **Home → Workspaces**. Name your first workspace or choose **+ New**.
+2. Choose **+ Add folders**. Select shared Windows folders or subfolders, such as a website and two libraries. Hold **Ctrl** to select several at once. Choose **Save**.
+3. Use the **Workspace** list on Home to switch groups. The selection applies to new Home and tray launches. **App defaults** restores each editor’s starting folder and the usual CLI directory. File Explorer always opens the folder you clicked.
+
+Grok Build, VS Code and Antigravity open a multi-root workspace over SSH. Codex desktop, Claude desktop and CLIs use a Linux directory with a symbolic link to each project. Duplicate folder names get suffixes such as `-2`. The original files stay in place.
+
+**Folder access still controls permissions.** A workspace groups projects without granting or revoking access. If a member is unavailable, reconnect its drive or choose another workspace. During a folder check, **Open anyway** requires every member of the selected workspace to be verified.
+
+**Editing an open workspace?** Choose **Save**. While `agents` is running, AgentSubSystem updates the folder links and the `.code-workspace` file under `~/Workspaces` in the background. The status row reports the result. If `agents` is stopped, the next launch applies the changes.
+
+To retry, select the group in **Workspaces** and save again. If an app still shows an old list after the update, reopen the workspace from Home. Codex desktop sees one project containing links to the folders.
+
+Renaming a group changes its label on Home while keeping the same Linux paths and editor settings. Removing a folder from a group leaves the project itself alone.
+
+Deleting a group leaves its generated files on disk for existing sessions. A new group with the same name gets its own files. Workspace selections and folder paths stay on this PC.
+
 ## Control shared folders
 
 Each folder keeps the WSL path assigned when you add it. For example, two Windows folders named `Project` can have the paths `/work/Project` and `/work/Project-2`. Their order and paths survive a reboot.
+
+Watch **Verified access** for each folder’s progress. When filename exclusions are enabled, the counter shows how many entries have been scanned. Hover for the exact count and elapsed time. AgentSubSystem can check two new folders at a time and shares them together when the batch is ready.
+
+Once existing access is confirmed, **Home → Open anyway** lets you work in verified folders while new ones are checked. If your selected SSH workspace is still pending, the editor opens its default Linux folder for this launch. Changes to existing permissions still pause launches.
 
 If a drive is offline when `agents` starts, you can work in the other verified folders. The missing folder's Linux path stays reserved and inaccessible. While the distro is running, AgentSubSystem retries unavailable shares, including the inbox. When a share returns, it checks the source, access and filename exclusions before making it available to existing sessions. A drive returning does not restart WSL.
 

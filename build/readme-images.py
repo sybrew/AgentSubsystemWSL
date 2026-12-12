@@ -22,6 +22,8 @@ INPUTS = (
     'app/AgentsWSL.Apps.ps1',
     'app/AgentsWSL.AppLauncher.ps1',
     'app/AgentsWSL.HomeWindow.ps1',
+    'app/AgentsWSL.WorkspaceDialog.ps1',
+    'app/AgentsWSL.Workspaces.ps1',
     'app/AgentsWSL.NativeIDE.ps1',
     'app/AgentsWSL.ResourceWindow.ps1',
     'app/AgentsWSL.SshEditors.ps1',

@@ -12,6 +12,11 @@ $script:homeProbe             = $null
 $script:homeCheckKey          = $null
 $script:pendingSshLaunches    = @{}
 $script:editorLaunchJobs      = @{}
+$script:workspaceSyncPending  = [ordered]@{}
+$script:workspaceSyncJob      = $null
+$script:workspaceSyncError    = ''
+$script:workspaceSyncBusyText = 'Updating workspace folders...'
+$script:workspaceSyncWaitText = 'Saved. Waiting for folder access...'
 $script:claudeDesktopState    = $null
 $script:claudeEnrollment      = $null
 $script:claudeEnrollmentError = ''
@@ -116,11 +121,23 @@ function Start-UiBackgroundProcess ($Program, $Arguments) {
 }
 
 function Start-UiEditorWorker {
-	param([ValidateSet('antigravity', 'grok-build', 'vscode', 'codex', 'claude')][string]$App,
-		  [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$PolicyHash)
+	param(
+		[ValidateSet('antigravity', 'grok-build', 'vscode', 'codex', 'claude', 'shell', 'grok', 'agy', 'sync')][string] $App,
+		[ValidatePattern('^[a-fA-F0-9]{64}$')][string] $PolicyHash,
+		[switch] $OpenAnyway,
+		[ValidatePattern('\A[A-Za-z0-9_-]{1,48}-[a-f0-9]{16}\z')][string] $WorkspaceKey,
+		[ValidatePattern('\A[a-f0-9]{64}\z')][string] $WorkspaceRevision,
+		[switch] $Terminal
+	)
 
 	$worker    = Join-Path $PSScriptRoot 'AgentsWSL.EditorWorker.ps1'
 	$arguments = '-NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "{0}" -App {1} -PolicyHash {2}' -f $worker, $App, $PolicyHash
+	if ( $OpenAnyway ) { $arguments += ' -OpenAnyway' }
+	if ( $WorkspaceKey ) {
+		if ( -not $WorkspaceRevision ) { throw 'The workspace revision is missing.' }
+		$arguments += ' -WorkspaceKey ' + $WorkspaceKey + ' -WorkspaceRevision ' + $WorkspaceRevision
+	}
+	if ( $Terminal ) { $arguments += ' -Terminal' }
 	Start-UiBackgroundProcess (Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe') $arguments
 }
 
@@ -130,6 +147,96 @@ function Close-UiEditorLaunchJob ($Job) {
 		$reader.Dispose()
 	}
 	$Job.Process.Dispose()
+}
+
+function Request-UiWorkspaceSync ($Updates) {
+
+	# Save can change an inactive group, too. Keep only the latest request for
+	# each key, without treating a refresh as an app launch that wakes WSL.
+	foreach ( $entry in $Updates ) {
+		$script:workspaceSyncPending[$entry.Key] = $entry
+	}
+	if ( -not ($script:workspaceSyncJob -or $script:workspaceSyncPending.Count) ) { return }
+
+	$script:workspaceSyncError = ''
+	if ( $script:mountBusy ) {
+		Set-UiStatus $script:workspaceSyncWaitText 'Busy'
+	} else {
+		Set-UiStatus $script:workspaceSyncBusyText 'Busy'
+	}
+	Update-UiWorkspaceSync
+}
+
+function Update-UiWorkspaceSync {
+
+	$job = $script:workspaceSyncJob
+	$pending = $script:workspaceSyncPending
+	if ( -not ($job -or $pending.Count) ) { return }
+	$updated = $false
+
+	if ( $job ) {
+		if ( -not ($job.Process.HasExited -and $job.Errors.IsCompleted -and $job.Output.IsCompleted) ) { return }
+		try {
+			# A later Save supersedes this result. The next worker reads the latest
+			# settings under the same per-workspace mutex as a regular launch.
+			if ( -not $pending.Contains($job.Key) -and (Get-AgentsRequestedWorkspace $script:config $job.Key -SyncOnly) ) {
+				if ( $job.Process.ExitCode -ne 0 ) {
+					$detail = $job.Errors.GetAwaiter().GetResult().Trim()
+					if ( -not $detail ) { $detail = 'Try saving the workspace again.' }
+					$script:workspaceSyncError = "Saved. Could not update $($job.Name) in WSL. $detail"
+				} elseif ( $job.Output.GetAwaiter().GetResult().Trim() -ceq 'Deferred' ) {
+					$pending.Clear()
+					if ( -not $script:workspaceSyncError ) {
+						Set-UiStatus 'Saved. Workspace folders will update on the next launch.' 'Info'
+						return
+					}
+				} else {
+					$updated = $true
+				}
+			}
+		} catch {
+			$script:workspaceSyncError = 'Saved. Could not confirm the workspace update. Try saving again.'
+		} finally {
+			Close-UiEditorLaunchJob $job
+			$script:workspaceSyncJob = $null
+		}
+	}
+
+	if ( $pending.Count -and ($script:workspacePowerJob -or $script:wslShutdownJob) ) {
+		$pending.Clear()
+		Set-UiStatus 'Saved. Workspace folders will update on the next launch.' 'Info'
+		return
+	}
+	if ( $pending.Count -and $script:mountBusy ) { return }
+
+	foreach ( $key in @($pending.Keys) ) {
+		$entry = $pending[$key]
+		$pending.Remove($key)
+		try {
+			$revision = Get-AgentsWorkspaceRevision $entry
+			$current  = Get-AgentsRequestedWorkspace $script:config $key -SyncOnly
+			if ( -not $current -or (Get-AgentsWorkspaceRevision $current) -cne $revision ) { continue }
+
+			if ( $script:actionText -eq $script:workspaceSyncWaitText ) {
+				Set-UiStatus $script:workspaceSyncBusyText 'Busy'
+			}
+			$job = Start-UiEditorWorker -App sync -PolicyHash (Get-AgentsPolicyHash $script:config) -WorkspaceKey $key -WorkspaceRevision $revision
+			$job.Key  = $key
+			$job.Name = $entry.Name
+			$script:workspaceSyncJob = $job
+			return
+		} catch {
+			$script:workspaceSyncError = "Saved. Could not update $($entry.Name) in WSL. Try saving again."
+		}
+	}
+
+	if ( $script:workspaceSyncError ) {
+		Set-UiStatus $script:workspaceSyncError 'Error'
+	} elseif ( $updated -and $script:actionText -eq $script:workspaceSyncBusyText ) {
+		Set-UiStatus 'Workspace folders updated in WSL.' 'Ready'
+	} elseif ( $script:actionText -in $script:workspaceSyncWaitText, $script:workspaceSyncBusyText ) {
+		Set-UiStatus ''
+	}
 }
 
 function Update-UiEditorLaunchJobs {
@@ -145,7 +252,7 @@ function Update-UiEditorLaunchJobs {
 			# A Windows client can inherit a pipe and keep it open after handoff.
 			# Its lifetime must never keep the launch button busy.
 			if ( $job.Process.ExitCode -ne 0 ) {
-				$failure = 'Windows could not open the editor. Try opening it again.'
+				$failure = 'Windows could not open the app. Try opening it again.'
 
 				if ( $job.Errors.IsCompleted ) {
 					$detail = $job.Errors.GetAwaiter().GetResult().Trim()

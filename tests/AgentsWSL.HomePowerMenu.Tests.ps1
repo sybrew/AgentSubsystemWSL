@@ -56,7 +56,7 @@ try {
 	$power   = $bar.Controls['HomePower']
 	$refresh = $bar.Controls['RefreshHomeApps']
 	$actions = $bar.Controls['HomeToolbarActions']
-	$peer    = $actions.Controls['EditSshWorkspaces']
+	$peer    = $actions.Controls['EditWorkspaces']
 	$menu = $power.ContextMenuStrip
 	Assert-PowerMenu ($power.TabStop -and $power.AccessibleName -ceq 'Workspace power' -and
 		$power.AccessibleRole -eq 'ButtonMenu' -and -not $power.Text) 'Power needs a named, keyboard-accessible native menu button.'

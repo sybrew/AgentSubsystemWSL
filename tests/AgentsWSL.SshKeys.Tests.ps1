@@ -39,6 +39,7 @@ try {
 		function Get-AgentsConfigPath { Join-Path $testRoot 'fixture.psd1' }
 		function Get-AgentsOwner { return $fixtureOwner }
 		function Test-AgentsWorkerActive { return $workerActive }
+		function New-AgentsExplorerPriority { return 'priority' }
 
 		$fixtureOwner = [pscustomobject]@{ Id = [guid]::NewGuid().ToString('B'); Token = [guid]::NewGuid().ToString('N') }
 		$workerActive = $true
@@ -61,6 +62,56 @@ try {
 
 		$effective = Get-AgentsSshLaunchConfig $fixtureOwner
 		Assert ($waits.Count -eq 1 -and $effective -and (Get-AgentsPolicyHash $effective) -ceq (Get-AgentsPolicyHash $old)) 'The SSH transport did not wait for the strictly additive update to yield its verified subset.'
+		# Open anyway may reuse the verified subset only while this worker
+		# owns an add-only transaction. Existing SSH transports must not wait.
+		$waits.Clear()
+		$last = Join-Path $testRoot 'last-verified.psd1'
+		$journalPath = Join-Path $testRoot 'mount-transaction.json'
+		$journal = @{ Owner = $fixtureOwner.Id; PriorHash = (Get-AgentsConfigRevision $last); Phase = 'Adding' }
+		$addition = New-AgentsAdditionProgress $old $request $fixtureOwner (Get-AgentsPolicyHash $request) $journal.PriorHash
+		foreach ( $phase in 'Checking', 'Adding', 'NewExclusions' ) {
+			Set-AgentsMountState Pending 'Private staging.' $null $phase -Addition $addition
+			Assert (-not (New-AgentsSshPriority $request)) 'An SSH connection interrupted a live folder addition.'
+			Assert (-not (Get-AgentsAddingLaunchConfig $request)) 'A missing transaction enabled an early launch.'
+		}
+		Write-AgentsAtomicText $journalPath ($journal | ConvertTo-Json)
+		$effective = Get-AgentsSshLaunchConfig $fixtureOwner -TimeoutSeconds 0
+		Assert ($waits.Count -eq 0 -and $effective.Folders.Count -eq 1 -and $effective.Folders[0].Mount -ceq '/work/existing') 'The SSH transport waited for a purely additive scan or included the private mount.'
+
+		$pending = Get-AgentsMountState
+		foreach ( $field in 'WorkerStartedUtc', 'WorkerPid', 'OwnerId', 'PolicyHash', 'PriorHash', 'Phase' ) {
+			$bad = $pending.PSObject.Copy()
+			$bad.$field = switch ($field) {
+				'WorkerStartedUtc' { [DateTime]::UtcNow.AddDays(-1).ToString('o') }
+				'WorkerPid' { -1 }
+				'Phase' { 'Removing' }
+				default { '0' * 64 }
+			}
+			Write-AgentsAtomicText (Get-AgentsStatePath) ($bad | ConvertTo-Json -Depth 7)
+			Assert (-not (Get-AgentsAddingLaunchConfig $request)) "Stale $field admitted an early SSH launch."
+		}
+
+		$pending.Phase = 'Adding'
+		Write-AgentsAtomicText (Get-AgentsStatePath) ($pending | ConvertTo-Json -Depth 7)
+		foreach ( $field in 'Owner', 'PriorHash', 'Phase' ) {
+			$bad = $journal.Clone()
+			$bad[$field] = 'Changed'
+			Write-AgentsAtomicText $journalPath ($bad | ConvertTo-Json)
+			Assert (-not (Get-AgentsAddingLaunchConfig $request)) "The $field of the active transaction was ignored."
+		}
+
+		Write-AgentsAtomicText $journalPath ($journal | ConvertTo-Json)
+		$workerActive = $false
+		Assert (-not (Get-AgentsAddingLaunchConfig $request)) 'A dead worker still allowed early launch.'
+		$workerActive = $true
+		$changed = $request.Clone()
+		$changed.Folders = @($old.Folders[0].Clone(), $request.Folders[1])
+		$changed.Folders[0].Access = 'read-write'
+		$pending.PolicyHash = Get-AgentsPolicyHash $changed
+		Write-AgentsAtomicText (Get-AgentsStatePath) ($pending | ConvertTo-Json -Depth 7)
+		Assert (-not (Get-AgentsAddingLaunchConfig $changed)) 'A simultaneous access grant admitted an early SSH launch.'
+		Assert ((New-AgentsSshPriority $changed) -ceq 'priority') 'A permission change lost its existing scheduling behavior.'
+		[IO.File]::Delete($journalPath)
 		$request.Folders = @($request.Folders[1])
 		Save-SandboxConfig $request (Get-AgentsConfigPath)
 		[void](Set-AgentsQueuedPolicy (Get-AgentsConfigPath) (Get-AgentsPolicyHash $request))

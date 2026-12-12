@@ -47,7 +47,8 @@ function New-AgentsNativeAntigravityStartInfo {
 		  [ValidateSet('agentswsl-antigravity')][string]$HostAlias = 'agentswsl-antigravity',
 		  [string]$RemoteFolder = '/home/agent/Antigravity',
 		  [string]$ProfileDirectory = (Join-Path $env:LOCALAPPDATA 'AgentsWSL\NativeAntigravity'),
-		  [string]$ExecutablePath = (Get-AgentsNativeAntigravityExecutable))
+		  [string]$ExecutablePath = (Get-AgentsNativeAntigravityExecutable),
+		  [switch]$NamedWorkspace)
 
 	$uriPath = ConvertTo-AgentsWorkspaceUriPath $RemoteFolder
 	$config  = [IO.Path]::GetFullPath($SshConfigPath)
@@ -147,8 +148,12 @@ function New-AgentsNativeAntigravityStartInfo {
 	$start.FileName         = $ExecutablePath
 	$start.UseShellExecute  = $false
 	$start.WorkingDirectory = $profile
-	$start.Arguments        = ('--new-window --user-data-dir "{0}" --extensions-dir "{1}" ' -f $data, $extensions) +
-		('--folder-uri "{0}"' -f $uri)
+	$start.Arguments        = '--new-window --user-data-dir "{0}" --extensions-dir "{1}"' -f $data, $extensions
+	if ( $NamedWorkspace ) {
+		$start.Arguments += ' --file-uri "{0}.code-workspace"' -f $uri
+	} else {
+		$start.Arguments += ' --folder-uri "{0}"' -f $uri
+	}
 	# The Google extension runs "ssh -V" through a shell before using spawn.
 	# An unquoted absolute adapter path fails on Windows paths containing spaces.
 	$start.EnvironmentVariables['PATH'] = $packageDir + ';' + $start.EnvironmentVariables['PATH']
@@ -161,7 +166,8 @@ function New-AgentsNativeAntigravityStartInfo {
 function Start-AgentsNativeAntigravity {
 	param([Parameter(Mandatory)][string]$SshConfigPath,
 		  [ValidateSet('agentswsl-antigravity')][string]$HostAlias = 'agentswsl-antigravity',
-		  [string]$RemoteFolder = '/home/agent/Antigravity')
+		  [string]$RemoteFolder = '/home/agent/Antigravity',
+		  [switch]$NamedWorkspace)
 
 	$start   = New-AgentsNativeAntigravityStartInfo @PSBoundParameters
 	$process = [Diagnostics.Process]::Start($start)

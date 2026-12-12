@@ -1,12 +1,15 @@
 # SPDX-FileCopyrightText: 2026 Sybre Waaijer, CyberWire B.V.
 # SPDX-License-Identifier: MIT
 
-# Home uses the same verified Linux launch path as the notification-area menu.
+# Home and the notification area use the same verified Linux launch path.
 . (Join-Path $PSScriptRoot 'AgentsWSL.ExplorerMenu.ps1')
-$script:homeAppTiles      = @()
-$script:homeReady         = $false
-$script:homeRefreshButton = $null
-$script:workspaceDialog   = $null
+$script:homeAppTiles          = @()
+$script:homeReady             = $false
+$script:addingLaunchConfig    = $null
+$script:homeRefreshButton     = $null
+$script:workspaceDialog       = $null
+$script:namedWorkspacesDialog = $null
+$script:workspaceSelector     = $null
 
 function Update-UiHomeAvailability {
 	param([bool]$Ready)
@@ -20,6 +23,18 @@ function Update-UiHomeAvailability {
 	}
 	$protected = $Ready -and (Test-UiProtectionReady)
 	$idle      = $Ready -and $script:protectionState -eq 'Idle'
+	$checking  = -not $Ready -and $script:mountBusy -and -not ($script:wslShutdownJob -or $script:workspacePowerJob)
+	$canOpen   = $checking -and $script:addingLaunchConfig -and -not $script:mountChangeQueued
+	$waitingForGroup = $false
+	if ( $canOpen -and $script:config['ActiveWorkspace'] ) {
+		# Never offer to open a different or incomplete group during an addition.
+		try {
+			$group = Get-AgentsActiveWorkspace $script:config
+			$plan  = Get-AgentsWorkspacePlan $script:addingLaunchConfig $group
+			$waitingForGroup = [bool]($plan.folders | Where-Object { $_.root -cin $script:pendingFolderMounts })
+		} catch { $waitingForGroup = $true }
+		if ( $waitingForGroup ) { $canOpen = $false }
+	}
 
 	foreach ( $tile in $script:homeAppTiles ) {
 		$app                     = $tile.Launch.Tag
@@ -31,13 +46,16 @@ function Update-UiHomeAvailability {
 		$tile.Launch.IsLaunching = $pending
 		$tile.Launch.Enabled     = $Ready -and ($pending -or (($protected -or $waitable) -and $available -and -not $profileIssue))
 		$caption                 = [string]$app.Description
+		$waiting                 = $checking -and -not $pending
 
 		if ( $app.Section -ceq 'IDE' -and (Test-AgentsHeadless $script:config) ) {
 			$tile.Launch.Enabled = $false
 			$caption = 'Linux GUI apps are off in WSL resources.'
 			$profileIssue = $null
+			$waiting = $false
 		} elseif ( $profileIssue ) {
 			$caption = 'Profile needs repair'
+			$waiting = $false
 		} elseif ( -not $tile.Setup -and $false -eq $app.Available ) {
 			$caption = 'Not installed in WSL'
 		}
@@ -81,6 +99,16 @@ function Update-UiHomeAvailability {
 			$caption = ''
 		}
 
+		$waiting = $waiting -and $false -ne $app.Available -and -not ($tile.Setup -and ($primary -or $status))
+		$offer = $waiting -and $canOpen -and ($available -or -not $app.Command)
+		if ( $waiting ) {
+			$caption = if ( $offer ) { 'New folders pending' } else { 'Checking folders' }
+		}
+		$hadOverrideFocus = $tile.Card.OpenAnyway.Focused
+		$tile.Card.SetOpenAnyway($offer)
+		if ( $hadOverrideFocus -and $tile.Launch.Enabled ) { [void]$tile.Launch.Focus() }
+		if ( $hadLaunchFocus -and $offer ) { [void]$tile.Card.OpenAnyway.Focus() }
+
 		if ( $tile.Setup ) {
 			if ( $tile.Launch.Enabled -and -not $status ) {
 				$caption = ''
@@ -104,6 +132,8 @@ function Update-UiHomeAvailability {
 			'Opening ' + $app.Name
 		} elseif ( $profileIssue ) {
 			$profileIssue
+		} elseif ( $waiting ) {
+			$caption
 		} elseif ( $tile.Setup ) {
 			$tile.Setup.AccessibleDescription
 		} else {
@@ -114,7 +144,17 @@ function Update-UiHomeAvailability {
 	$kind    = 'Info'
 
 	if ( -not $Ready ) {
-		$message = if ( $script:mountBusy -or $script:wslShutdownJob -or $script:workspacePowerJob ) { '' } else { 'Review folder access before launching apps.' }
+		$message = if ( $waitingForGroup ) {
+			'This workspace needs a pending folder. Wait or choose another workspace.'
+		} elseif ( $canOpen ) {
+			'Open anyway uses verified folders. New folders appear when ready.'
+		} elseif ( $checking ) {
+			'Launch paused. See progress in Folder access.'
+		} elseif ( $script:wslShutdownJob -or $script:workspacePowerJob ) {
+			''
+		} else {
+			'Review folder access before launching apps.'
+		}
 	} elseif ( $script:protectionState -in @('Checking', 'Failed') ) {
 		$message = $script:protectionMessage
 		$kind    = if ( $script:protectionState -eq 'Failed' ) { 'Error' } else { 'Busy' }
@@ -212,6 +252,11 @@ function New-UiHomeTile {
 	$card.AccessibleRole = 'Grouping'
 	$card.AccessibleName = $App.Name
 	$card.Dock           = 'Fill'
+	$card.OpenAnyway.Name = 'OpenAnyway_' + $App.Command
+	$card.OpenAnyway.Tag = [string]$App.Command
+	$card.OpenAnyway.AccessibleName = $App.Name + ' - Open anyway'
+	Set-UiSettingHelp $card.OpenAnyway 'Use verified folders while new folders are checked. If your SSH workspace is pending, the editor opens its default Linux folder.'
+	$card.OpenAnyway.Add_Click({ param($sender, $eventArgs) Start-UiAgent ([string]$sender.Tag) -OpenAnyway })
 
 	return @{ Container = $card; Launch = $button; Caption = $card.Status; Setup = $setup; Info = $info; Card = $card }
 }
@@ -219,6 +264,7 @@ function New-UiHomeTile {
 function Refresh-UiHomeApps {
 	param([switch]$RefreshIcons)
 
+	Update-UiWorkspaceSelector
 	$showMissing                    = $script:config['ShowMissingApps'] -ne $false
 	$script:showMissingApps.Checked = $showMissing
 	$catalog                        = @(Get-UiHomeApps)
@@ -321,7 +367,7 @@ function Refresh-UiHomeApps {
 }
 
 function Set-UiHomeDialogTheme ([bool]$Dark) {
-	foreach ( $dialog in $script:workspaceDialog, $script:explorerDialog, $script:restrictionsDialog ) {
+	foreach ( $dialog in $script:workspaceDialog, $script:namedWorkspacesDialog, $script:explorerDialog, $script:restrictionsDialog ) {
 		if ( $dialog -and -not $dialog.IsDisposed ) {
 			$dialog.DarkTitleBar = $Dark
 			[AgentsWSL.AppTheme]::Apply($dialog, $Dark)
@@ -330,12 +376,13 @@ function Set-UiHomeDialogTheme ([bool]$Dark) {
 }
 
 function Show-UiWorkspaceDialog {
+	param($OwnerWindow = $script:form)
 
 	$dialog                 = New-Object AgentsWSL.MonitorAwareForm
 	$script:workspaceDialog = $dialog
 
 	try {
-		Initialize-UiHomeDialog $dialog 'SSH workspaces'
+		Initialize-UiHomeDialog $dialog 'Editor defaults'
 		$dialog.ClientSize = [Drawing.Size]::new(464, 440)
 		$layout            = New-UiHomeDialogLayout
 		$layout.Name       = 'WorkspaceLayout'
@@ -508,7 +555,7 @@ function Show-UiWorkspaceDialog {
 		$dialog.CancelButton  = $cancel
 		$dialog.ActiveControl = $choices['grok-build']
 		Set-UiHomeDialogTheme ((Get-UiThemeMode) -eq 'Dark')
-		[void]$dialog.ShowDialog($script:form)
+		[void]$dialog.ShowDialog($OwnerWindow)
 	} finally {
 		$script:workspaceDialog = $null
 		$dialog.Dispose()
@@ -586,6 +633,94 @@ function New-UiWorkspacePowerButton ( $HeightReference ) {
 	return $button
 }
 
+function Update-UiWorkspaceSelector {
+
+	$box = $script:workspaceSelector
+	if ( -not $box -or $box.IsDisposed ) { return }
+
+	$groups = @($script:config['NamedWorkspaces'] | Where-Object { $_ -and $_.Name })
+	$active = [string]$script:config['ActiveWorkspace']
+	$names  = @('App defaults') + @($groups | ForEach-Object Name)
+	$box.Parent.Visible = $groups.Count -gt 0 -or $active.Length -gt 0
+	$signature = $names -join [char]0
+
+	if ( $box.Tag -cne $signature ) {
+		$box.BeginUpdate()
+		try {
+			$box.Items.Clear()
+			$box.Items.AddRange([object[]]$names)
+			$box.Tag = $signature
+		} finally { $box.EndUpdate() }
+	}
+	$box.SelectedIndex = if ( $active ) { $box.Items.IndexOf($active) } else { 0 }
+	$selection = $box.SelectedIndex
+	$hint = $box.Parent.Controls['WorkspaceSummary']
+	$hint.MinimumSize = [Drawing.Size]::new([Windows.Forms.TextRenderer]::MeasureText('999 folders', $box.Font).Width, 0)
+	if ( $selection -gt 0 ) {
+		$count = $groups[$selection - 1].Folders.Count
+		$hint.Text = if ( $count -eq 1 ) { '1 folder' } else { "$count folders" }
+	} else {
+		$hint.Text = if ( $active ) { 'Choose a workspace' } else { '' }
+	}
+}
+
+function Set-UiActiveWorkspace ($Box) {
+
+	try {
+		$next = Read-UiConfig
+		if ( (ConvertTo-AgentsDataLiteral $next['NamedWorkspaces']) -cne
+			(ConvertTo-AgentsDataLiteral $script:config['NamedWorkspaces']) ) {
+			$script:config = $next
+			throw 'Workspaces changed. Choose a workspace again.'
+		}
+		$choice = if ( $Box.SelectedIndex -gt 0 ) { [string]$Box.SelectedItem } else { '' }
+		if ( $choice -ceq [string]$next['ActiveWorkspace'] ) { return }
+		$next['ActiveWorkspace'] = $choice
+		$revision = Save-SandboxConfig $next $script:configPath -ExpectedHash $next.AgentsUiRevision -PassThru
+
+		if ( $script:settingsRevision -ceq $next.AgentsUiRevision ) {
+			$script:settingsRevision = $revision
+		}
+		$next.AgentsUiRevision = $revision
+		$script:config = $next
+	} catch {
+		Show-UiError $_.Exception.Message -Failure $_
+	} finally {
+		Update-UiWorkspaceSelector
+		Update-UiHomeAvailability $script:homeReady
+	}
+}
+
+function New-UiWorkspaceSelector {
+
+	$row = [Windows.Forms.TableLayoutPanel]::new()
+	$row.Name        = 'HomeWorkspace'
+	$row.Dock        = 'Fill'
+	$row.AutoSize    = $true
+	$row.ColumnCount = 3
+	$row.Margin      = [Windows.Forms.Padding]::new(6, 0, 6, 2)
+	[void]$row.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('AutoSize'))
+	[void]$row.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent', 100))
+	[void]$row.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('AutoSize'))
+	$row.Controls.Add((New-UiLabel 'Workspace'), 0, 0)
+	$box = [AgentsWSL.ThemeChoiceBox]::new()
+	$box.Name           = 'ActiveWorkspace'
+	$box.AccessibleName = 'Workspace for Home and tray apps'
+	$box.DropDownStyle  = 'DropDownList'
+	$box.Dock           = 'Fill'
+	$box.Margin         = [Windows.Forms.Padding]::new(8, 3, 8, 3)
+	$box.Add_SelectionChangeCommitted({ param($sender, $eventArgs) Set-UiActiveWorkspace $sender })
+	Set-UiSettingHelp $box 'Applies to new launches from Home and the tray. App defaults restores your usual starting folders.'
+	$row.Controls.Add($box, 1, 0)
+	$summary = New-UiLabel ''
+	$summary.Name = 'WorkspaceSummary'
+	$summary.TextAlign = 'MiddleRight'
+	$row.Controls.Add($summary, 2, 0)
+	$script:workspaceSelector = $box
+	$row.Visible = $false
+	return $row
+}
+
 function New-UiHomeToolbar {
 
 	$bar             = New-Object AgentsWSL.HomeToolbar
@@ -653,10 +788,15 @@ function New-UiHomeToolbar {
 		}
 	})
 	$actions.Controls.Add($restrictions)
-	$workspace = New-UiButton 'SSH workspaces...' 'EditSshWorkspaces'
+	$workspace = New-UiButton 'Workspaces...' 'EditWorkspaces'
+	Set-UiSettingHelp $workspace 'Group shared folders for editors and terminals, or set a starting folder for each SSH editor.'
 	$workspace.Add_Click({
 		try {
-			Show-UiWorkspaceDialog
+			$updates = @(Show-UiNamedWorkspaces)
+			$script:config = Read-UiConfig
+			Update-UiWorkspaceSelector
+			Update-UiHomeAvailability $script:homeReady
+			if ( $updates.Count ) { Request-UiWorkspaceSync $updates }
 		} catch {
 			Show-UiError $_.Exception.Message -Failure $_
 		}
@@ -694,6 +834,7 @@ function New-UiHomePage {
 
 	$page = New-UiPage 'Home'
 	Add-UiLine $page (New-UiHomeToolbar)
+	Add-UiLine $page (New-UiWorkspaceSelector)
 	$scroll              = New-Object Windows.Forms.Panel
 	$scroll.Dock         = 'Fill'
 	$scroll.AutoScroll   = $true

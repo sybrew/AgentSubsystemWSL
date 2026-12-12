@@ -168,6 +168,100 @@ try {
 	$script:mockReg.Id = $ownerFixture.Id
 
 	& {
+		$prior             = $config.Clone()
+		$prior.HiddenGlobs = @('*.key')
+		$request           = $prior.Clone()
+		$first             = @{ Windows = (Join-Path $testRoot 'alpha'); Mount = '/work/alpha'; Access = 'read-write' }
+		$second            = @{ Windows = (Join-Path $testRoot 'beta'); Mount = '/work/beta'; Access = 'read-only' }
+		$request.Folders   = @($first, $prior.Folders[0], $second)
+		$hash              = Get-AgentsPolicyHash $request
+		$addition          = New-AgentsAdditionProgress $prior $request $ownerFixture $hash $revision
+		$rows              = $addition.Progress
+		Check ($addition.Phase -ceq 'NewExclusions' -and $rows.Count -eq 2 -and $rows[0].Mount -ceq $first.Mount -and
+			$rows[1].Mount -ceq $second.Mount) 'Progress indexes must follow the ordered difference, skipping old folders.'
+		Check ($rows[0].Phase -ceq 'Checking' -and $rows[1].Phase -ceq 'Checking') 'A new row already reported a guest event.'
+
+		# Independent scans can report in either order. Ticks within one phase keep its start time.
+		foreach ( $line in 'folder 1 Mounting', 'folder 1 Scanning 4', 'folder 0 Mounting', 'folder 0 Scanning 0' ) {
+			Check (Update-AgentsAdditionProgress $addition $line) 'A valid progress event was ignored.'
+		}
+		$started = $rows[1].StartedUtc
+		Check (Update-AgentsAdditionProgress $addition 'folder 1 Scanning 4294967296') 'A large scan count was dropped.'
+		Check ($rows[0].Items -eq 0 -and $rows[1].Items -eq 4294967296 -and $rows[1].StartedUtc -ceq $started) 'Interleaved counts changed another row or reset the scan timer.'
+		Check (-not $first.ContainsKey('Phase') -and -not $second.ContainsKey('Items')) 'Progress modified the requested settings.'
+		$before = $addition | ConvertTo-Json -Compress -Depth 7
+
+		foreach ( $line in 'folder -1 Staged', 'folder 2 Offline', 'folder 000000000 Mounting', 'folder 0 Verified',
+			'folder 1 scanning 12', 'folder 0 Publishing 3', 'folder 0 Scanning -1', 'folder 0 Scanning 1000000000000000',
+			'folder 1 Scanning 7 private-name', 'download 1 4', 'unrelated output' ) {
+			Check (-not (Update-AgentsAdditionProgress $addition $line)) 'An invalid guest event was accepted.'
+		}
+		Check (($addition | ConvertTo-Json -Compress -Depth 7) -ceq $before) 'Invalid guest output changed the receipt.'
+		Check (Update-AgentsAdditionProgress $addition 'folder 0 Verifying') 'A valid phase transition was ignored.'
+		Check (-not $rows[0].ContainsKey('Items') -and $rows[1].Items -eq 4294967296) 'Advancing one row left stale counts or lost another scan.'
+		Set-AgentsMountState Pending 'Private staging.' $null $addition.Phase -Addition $addition
+		$state = Get-AgentsMountState
+		Check ($state.Status -ceq 'Pending' -and $state.WorkerPid -eq $PID -and $state.WorkerStartedUtc -ceq $addition.WorkerStartedUtc -and
+			$state.OwnerId -ceq $ownerFixture.Id -and $state.PolicyHash -ceq $hash -and $state.PriorHash -ceq $revision) 'The pending receipt lost its worker or policy identity.'
+		Check ($state.Folders.Count -eq 1 -and $state.Folders[0].Mount -ceq $prior.Folders[0].Mount -and $state.Progress.Count -eq 2 -and
+			$state.Progress[1].Items -eq 4294967296) 'The pending receipt mixed verified folders and new scans.'
+
+		# Exercise the transport loop without launching a process. The second line
+		# stays incomplete until the next process poll, then the remaining lines
+		# arrive together at exit, including a final line without a newline.
+		$script:DistroName = 'fixture'
+		$addition = New-AgentsAdditionProgress $prior $request $ownerFixture $hash $revision
+		$lines    = [IO.StringReader]::new("folder 1 Scanning 8`nfolder 0 Offline`nnoise`nfolder 1 Verifying`nfolder 1 Staged`nfolder 1 Publishing")
+		$pending  = [pscustomobject]@{ IsCompleted = $false; Lines = $lines }
+		$pending | Add-Member ScriptMethod GetAwaiter {
+			if ( -not $this.IsCompleted ) { throw 'A silent guest blocked the priority check.' }
+			return $this.Lines.ReadLineAsync().GetAwaiter()
+		}
+		$reader = [pscustomobject]@{ Reads = 0; Lines = $lines; Pending = $pending }
+		$reader | Add-Member ScriptMethod ReadLineAsync {
+			$this.Reads++
+			if ( $this.Reads -eq 2 ) { return $this.Pending }
+			return $this.Lines.ReadLineAsync()
+		}
+		$pipe = [pscustomobject]@{
+			StandardInput  = [IO.StreamWriter]::new([IO.MemoryStream]::new())
+			StandardOutput = $reader
+			StandardError  = [IO.StringReader]::new('')
+			ExitCode       = 0
+			Waits          = 0
+			Signals        = 0
+			During         = $null
+		}
+		$pipe | Add-Member ScriptMethod WaitForExit {
+			$this.Waits++
+			if ( $this.Waits -eq 1 ) { return $false }
+			if ( $this.Waits -eq 2 ) {
+				$this.During = Get-AgentsMountState
+				$this.StandardOutput.Pending.IsCompleted = $true
+			}
+			return $true
+		}
+		$pipe | Add-Member ScriptMethod Dispose {
+			$this.StandardInput.Dispose()
+			$this.StandardOutput.Lines.Dispose()
+			$this.StandardError.Dispose()
+		}
+		function Start-AgentsPipeProcess { return $pipe }
+		function Test-AgentsExplorerPriority { return $true }
+		function Invoke-AgentsGuest ( $Action, $Values, $RegistrationId ) {
+			if ( $Action -ceq 'yield-add' -and $Values[0] -ceq $ownerFixture.Token -and
+				[guid]$RegistrationId -eq $ownerFixture.Id -and $pipe.Waits -eq 1 ) { $pipe.Signals++ }
+		}
+		Invoke-WslRoot 'fixture' -RegistrationId $ownerFixture.Id -YieldOwner $ownerFixture.Token -YieldToExplorer -Addition $addition -TimeoutSeconds 5
+		Check ($pipe.Signals -eq 1 -and $pipe.During.Progress[1].Items -eq 8 -and $pipe.During.Progress[0].Phase -ceq 'Checking') 'The worker did not report progress and yield while waiting for more lines.'
+		$state = Get-AgentsMountState
+		Check ($state.Progress[0].Phase -ceq 'Offline' -and $state.Progress[1].Phase -ceq 'Publishing' -and
+			-not (Test-AgentsLaunchPolicy $request)) 'The last batch was lost or granted access before verification.'
+		Set-AgentsMountState Verified 'Verified fixture.' $config
+		Check (-not (Get-AgentsMountState).PSObject.Properties['Progress']) 'A completed check retained stale progress.'
+	}
+
+	& {
 		$script:stages = [Collections.Generic.List[string]]::new()
 
 		function Invoke-WslRoot {}
@@ -379,10 +473,17 @@ try {
 		$roots = $config.InboxMount + [char]10 + $config.Folders[0].Mount
 		function Confirm-AgentsEffectivePolicy($Owner, $Config) { $script:events.Add('check-' + @($Config.Folders).Count) }
 		function Set-AgentsGuestPolicy { throw 'Unexpected restart of the distro.' }
-		function Invoke-AgentsGuest($Action, $Values, $RegistrationId) {
+		function Invoke-AgentsGuest($Action, $Values, $RegistrationId, $Addition) {
 			$script:events.Add($Action)
-			if ( $Action -eq 'live-add' ) {
+			if ( $Action -eq 'begin' ) {
+				$state = Get-AgentsMountState
+				Check ($state.Phase -ceq 'Checking' -and $state.Progress.Count -eq 1 -and $state.Progress[0].Phase -ceq 'Checking' -and
+					$state.Progress[0].Mount -ceq '/work/second') 'The new row was missing during the existing folder check.'
+			} elseif ( $Action -eq 'live-add' ) {
 				Check ($RegistrationId -eq $ownerFixture.Id -and $Values.Count -eq 8) 'The live operation did not pin the expected registration and policy payload.'
+				$state = Get-AgentsMountState
+				Check ($state.Phase -ceq 'Adding' -and $state.Progress[0].Phase -ceq 'Queued' -and $state.PriorHash -ceq (Get-AgentsConfigRevision $last) -and
+					$Addition.PolicyHash -ceq (Get-AgentsPolicyHash $expanded) -and $state.PolicyHash -ceq $Addition.PolicyHash) 'The guest received progress for the wrong transaction.'
 				$oldRoots = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Values[3]))
 				$newRoots = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Values[4]))
 				Check ($oldRoots -ceq $roots -and $newRoots -ceq ($roots + [char]10 + '/work/second')) 'The guest received the wrong baseline or desired mounts.'

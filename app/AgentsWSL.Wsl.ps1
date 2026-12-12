@@ -71,7 +71,7 @@ function Invoke-AgentsWslText {
 }
 
 function Start-AgentsWslTerminal {
-	param([string] $Arguments, [switch] $PreferTerminal)
+	param([string] $Arguments, [switch] $PreferTerminal, [ValidatePattern('^[a-fA-F0-9]{64}$')][string] $AddingPolicyHash)
 
 	# Terminal can reuse an existing process and its environment. Start the
 	# isolated WSL child inside the tab. Pass folder names as data, never code.
@@ -79,6 +79,7 @@ function Start-AgentsWslTerminal {
 	$worker  = Join-Path $PSScriptRoot 'AgentsWSL.Wsl.ps1'
 	$payload = [Convert]::ToBase64String( [Text.Encoding]::Unicode.GetBytes( $Arguments ) )
 	$options = '-NoLogo -NoProfile -ExecutionPolicy Bypass -File "{0}" {1}' -f $worker, $payload
+	if ( $AddingPolicyHash ) { $options += ' ' + $AddingPolicyHash }
 
 	if ( $PreferTerminal -and $worker -notmatch ';' ) {
 		$terminal = Get-Command wt.exe -CommandType Application -ErrorAction SilentlyContinue
@@ -108,9 +109,16 @@ function New-AgentsTerminalStartInfo {
 	return $start
 }
 
-function Initialize-AgentsTerminalWorkspace ($StartInfo) {
+function Initialize-AgentsTerminalWorkspace ($StartInfo, [string] $AddingPolicyHash) {
 
-	$owner = Get-AgentsOwner (Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath))
+	$config = Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)
+	if ( $AddingPolicyHash -and (
+		$AddingPolicyHash -cne (Get-AgentsPolicyHash $config) -or
+		(-not (Test-AgentsLaunchPolicy $config) -and -not (Get-AgentsAddingLaunchConfig $config))
+	) ) {
+		throw 'Folder access changed before the terminal could open. Check Folder access and try again.'
+	}
+	$owner = Get-AgentsOwner $config
 	$id    = ([guid]$owner.Id).ToString('B')
 
 	if ( $StartInfo.Arguments.StartsWith('-d agents ', [StringComparison]::Ordinal) ) {
@@ -128,7 +136,8 @@ if ( $MyInvocation.InvocationName -ne '.' ) {
 	. (Join-Path $PSScriptRoot 'AgentsWSL.Portable.ps1')
 	. (Join-Path $PSScriptRoot 'AgentsWSL.Apply.ps1')
 	$script:DistroName = 'agents'
-	Initialize-AgentsTerminalWorkspace $start
+	$addingPolicyHash = if ( $args.Count -gt 1 ) { $args[1] }
+	Initialize-AgentsTerminalWorkspace $start $addingPolicyHash
 	$child = [Diagnostics.Process]::Start( $start )
 
 	try {

@@ -1119,7 +1119,9 @@ namespace AgentsWSL {
 		private readonly Button primary, info;
 		private readonly string widestAction;
 		public readonly Label Status;
+		public readonly Button OpenAnyway;
 		private bool hasActions;
+		private bool canOpenAnyway;
 		private ToolTip detailTip;
 		private string detail = "";
 
@@ -1155,7 +1157,10 @@ namespace AgentsWSL {
 			Status.Visible = false;
 			AutoSize     = true;
 			AutoSizeMode = AutoSizeMode.GrowAndShrink;
-			Controls.AddRange( new Control[] { Status, launch } );
+			OpenAnyway = new ThemeButton {
+				Text = "Open anyway", Visible = false, AutoSize = false, TabIndex = 3
+			};
+			Controls.AddRange( new Control[] { Status, launch, OpenAnyway } );
 
 			if ( primary != null ) {
 				primary.AutoSize = info.AutoSize = false;
@@ -1166,6 +1171,14 @@ namespace AgentsWSL {
 				Controls.AddRange( new Control[] { primary, info } );
 			}
 			launch.SendToBack();
+		}
+
+		public void SetOpenAnyway( bool visible ) {
+
+			if ( canOpenAnyway == visible ) return;
+			canOpenAnyway = visible;
+			OpenAnyway.Visible = visible;
+			PerformLayout();
 		}
 
 		public void SetContent( string status, bool actions ) {
@@ -1229,12 +1242,14 @@ namespace AgentsWSL {
 					+ gap
 					+ Margin.Horizontal;
 
-				if ( primary != null )
-					width += ActionSize( widestAction, primary.Font, gap ).Width
-						+ ActionSize( info.Text, info.Font, gap ).Width
-						+ 2 * gap;
+				int actions = ActionSize( OpenAnyway.Text, OpenAnyway.Font, gap ).Width + gap;
 
-				return width;
+				if ( primary != null )
+					actions = Math.Max( actions, ActionSize( widestAction, primary.Font, gap ).Width
+						+ ActionSize( info.Text, info.Font, gap ).Width
+						+ 2 * gap );
+
+				return width + actions;
 			}
 		}
 
@@ -1294,6 +1309,12 @@ namespace AgentsWSL {
 
 				if ( hasActions )
 					right = Math.Max( left, firstLeft - gap );
+			}
+			if ( canOpenAnyway ) {
+				Size action = ActionSize( OpenAnyway.Text, OpenAnyway.Font, gap );
+				int start   = Math.Max( left, right - action.Width );
+				OpenAnyway.SetBounds( start, ( height - action.Height ) / 2, right - start, action.Height );
+				right = Math.Max( left, start - gap );
 			}
 			int textWidth   = right - left;
 			int line        = launch.Font.Height;

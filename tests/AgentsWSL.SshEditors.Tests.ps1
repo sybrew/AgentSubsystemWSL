@@ -4,6 +4,46 @@ Set-StrictMode -Version 2
 
 function Assert ([bool]$Value, [string]$Reason) { if ( -not $Value ) { throw $Reason } }
 
+function Test-NamedWorkspaceRoutes {
+
+	function Get-AgentsSshConfigPath ($App) { return $App }
+	function Get-AgentsAntigravitySshConfigPath { return 'antigravity' }
+	function Start-AgentsSshEditor ($App, $SshConfigPath, $RemoteFolder, [switch]$NamedWorkspace) {
+		Assert ($App -ceq $SshConfigPath) 'An editor changed its SSH route.'
+		return "$App $RemoteFolder $($NamedWorkspace.IsPresent)"
+	}
+	function Start-AgentsNativeAntigravity ($SshConfigPath, $HostAlias, $RemoteFolder, [switch]$NamedWorkspace) {
+		Assert ($HostAlias -ceq 'agentswsl-antigravity') 'A workspace changed the Antigravity host.'
+		return "$SshConfigPath $RemoteFolder $($NamedWorkspace.IsPresent)"
+	}
+	function Start-AgentsSshCodex ($SshConfigPath, $RemoteFolder) {
+		Assert (-not $args.Count) 'Codex received an unsupported file option.'
+		return "$SshConfigPath $RemoteFolder"
+	}
+	function Start-AgentsSshClaude ($SshConfigPath, $RemoteFolder) {
+		Assert (-not $args.Count) 'Claude received an unsupported file option.'
+		return "$SshConfigPath $RemoteFolder"
+	}
+
+	$folder = '/home/agent/Workspaces/Example-0123456789abcdef'
+	foreach ( $id in 'vscode', 'grok-build', 'antigravity' ) {
+		$workspace = Invoke-AgentsEditorLaunch $id @{} $folder -NamedWorkspace
+		Assert ($workspace -ceq "$id $folder True") "$id did not select the multi-root workspace."
+		$direct = Invoke-AgentsEditorLaunch $id @{} '/work/project.code-workspace'
+		Assert ($direct -ceq "$id /work/project.code-workspace False") "$id confused a folder with a workspace file."
+	}
+	foreach ( $id in 'codex', 'claude' ) {
+		$workspace = Invoke-AgentsEditorLaunch $id @{} $folder -NamedWorkspace
+		Assert ($workspace -ceq "$id $folder") "$id did not open the linked folder."
+	}
+	try {
+		Invoke-AgentsEditorLaunch 'vscode' @{} -NamedWorkspace
+		throw 'A missing workspace opened a default project.'
+	} catch {
+		if ( $_.Exception.Message -notlike 'The named workspace is missing*' ) { throw }
+	}
+}
+
 function Test-EditorWorker ($FixtureRoot) {
 
 	$appDir = [IO.Directory]::CreateDirectory((Join-Path $FixtureRoot 'Portable app\app')).FullName
@@ -15,7 +55,8 @@ function Test-EditorWorker ($FixtureRoot) {
 	# Keep process boundaries, policy checks and SSH enrollment real. Replace host
 	# discovery, software dependencies and the final vendor handoff with fixtures.
 	[IO.File]::AppendAllText((Join-Path $appDir 'AgentsWSL.Apply.ps1'), [Environment]::NewLine +
-		'function Get-AgentsOwner ($Config) { @{Id="fixture-owner"} }')
+		'function Get-AgentsOwner ($Config) { @{Id="fixture-owner"; Token="fixture-token"} }' + [Environment]::NewLine +
+		'function Test-AgentsWorkerActive { return $true }')
 	[IO.File]::WriteAllText((Join-Path $appDir 'AgentsWSL.Portable.ps1'),
 		'function Get-AgentsConfigPath { Join-Path $PSScriptRoot "settings.psd1" }')
 
@@ -24,8 +65,8 @@ function Test-EditorWorker ($FixtureRoot) {
 	}
 	[IO.File]::WriteAllText((Join-Path $appDir 'AgentsWSL.SshEditors.ps1'), @'
 . (Join-Path $PSScriptRoot 'AgentsWSL.Apps.ps1')
-function Invoke-AgentsEditorLaunch ($App,$Config) {
-    $folder = Get-AgentsRemoteWorkspace $Config $App
+function Invoke-AgentsEditorLaunch ($App,$Config,$RemoteFolder) {
+    $folder = if ($RemoteFolder) { $RemoteFolder } else { Get-AgentsRemoteWorkspace $Config $App }
     [IO.File]::AppendAllLines((Join-Path $PSScriptRoot 'handoffs.txt'),[string[]]@("$App $folder"))
 }
 '@)
@@ -49,10 +90,10 @@ function Invoke-AgentsEditorLaunch ($App,$Config) {
 
 	function Set-UiLaunchAvailability ($Ready) { Assert $Ready 'Finishing an editor handoff changed folder readiness.' }
 
-	function Check-Handoff ($PolicyHash, [string]$ExpectedError) {
+	function Check-Handoff ($PolicyHash, [string]$ExpectedError, [switch]$OpenAnyway) {
 
 		$key = 'ssh:vscode'
-		$job = Start-UiEditorWorker 'vscode' $PolicyHash
+		$job = Start-UiEditorWorker 'vscode' $PolicyHash -OpenAnyway:$OpenAnyway
 		$script:editorLaunchJobs[$key] = $job
 
 		try {
@@ -83,11 +124,44 @@ function Invoke-AgentsEditorLaunch ($App,$Config) {
 	$transaction = Join-Path $appDir 'mount-transaction.json'
 	[IO.File]::WriteAllText($transaction, '{}')
 	Check-Handoff $hash 'Folder access changed'
+	Check-Handoff $hash 'Folder access changed' -OpenAnyway
+
+	$last = Join-Path $appDir 'last-verified.psd1'
+	[IO.File]::Copy($settings, $last)
+	$request = Import-PowerShellDataFile -LiteralPath $settings
+	$request.Folders = @(@{ Windows = (Join-Path $FixtureRoot 'Pending'); Mount = '/work/pending'; Access = 'read-only' })
+	$request.EditorWorkspaces.vscode = '/work/pending/nested'
+	Save-SandboxConfig $request $settings
+	$requestHash = Get-AgentsPolicyHash $request
+	$journal = @{ Owner = 'fixture-owner'; Phase = 'Adding'; PriorHash = (Get-AgentsConfigRevision $last) }
+	$pending = @{
+		Status = 'Pending'; Phase = 'Adding'; OwnerId = $journal.Owner; WorkerPid = $PID
+		WorkerStartedUtc = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().ToString('o')
+		PriorHash = $journal.PriorHash; PolicyHash = $requestHash; Folders = @()
+	}
+	Write-AgentsAtomicText $transaction ($journal | ConvertTo-Json)
+	Write-AgentsAtomicText (Join-Path $appDir 'mount-state.json') ($pending | ConvertTo-Json)
+	Check-Handoff $requestHash 'Folder access changed'
+	Check-Handoff $hash 'Folder access changed' -OpenAnyway
+	Check-Handoff $requestHash '' -OpenAnyway
+	$request.EditorWorkspaces.vscode = '/work/pending-other'
+	Save-SandboxConfig $request $settings
+	Check-Handoff $requestHash '' -OpenAnyway
 	[IO.File]::Delete($transaction)
+	Check-Handoff $requestHash 'Folder access changed' -OpenAnyway
+
+	# The same request can finish verifying between the click and the worker.
+	$request.EditorWorkspaces.vscode = '/work/pending/nested'
+	Save-SandboxConfig $request $settings
+	$receipt.PolicyHash = $requestHash
+	$receipt.Folders = $request.Folders
+	Write-AgentsAtomicText (Join-Path $appDir 'mount-state.json') ($receipt | ConvertTo-Json)
+	Check-Handoff $requestHash '' -OpenAnyway
 	[IO.File]::Delete((Join-Path $ssh '.ready'))
-	Check-Handoff $hash 'The editor SSH connection needs setup'
+	Check-Handoff $requestHash 'The editor SSH connection needs setup' -OpenAnyway
 	$launches = [IO.File]::ReadAllLines((Join-Path $appDir 'handoffs.txt'))
-	Assert ($launches.Count -eq 1 -and $launches[0] -ceq 'vscode /work/fixture project') 'An unverified worker dispatched an editor or used an unexpected workspace.'
+	$expected = 'vscode /work/fixture project', 'vscode /home/agent/Workspace', 'vscode /work/pending-other', 'vscode /work/pending/nested'
+	Assert (($launches -join '|') -ceq ($expected -join '|')) 'The worker opened an unverified workspace or ignored the selected workspace.'
 }
 $base    = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
 $fixture = Join-Path $base ('agentswsl-editor-' + [guid]::NewGuid().ToString('N'))
@@ -115,6 +189,13 @@ try {
 		Assert ($info.Arguments -notmatch '--disable-(?:extension|updates)') 'Launch overrides editor extensions or updates.'
 		$selected = New-AgentsSshEditorStartInfo @parameters -RemoteFolder '/work/App #1'
 		Assert ($selected.Arguments.Contains(('ssh-remote+agentswsl-' + $app + '/work/App%20%231"'))) 'The selected remote workspace was not encoded safely.'
+		$folder = '/home/agent/Workspaces/Example-0123456789abcdef'
+		$multi  = New-AgentsSshEditorStartInfo @parameters -RemoteFolder $folder -NamedWorkspace
+		$target = '--file-uri "vscode-remote://ssh-remote+agentswsl-' + $app + $folder + '.code-workspace"'
+		Assert ($multi.Arguments.EndsWith($target) -and -not $multi.Arguments.Contains('--folder-uri') -and
+			$multi.Arguments.Contains('--classic') -eq ($app -eq 'grok-build')) 'The multi-root SSH file URI or editor mode changed.'
+		$direct = New-AgentsSshEditorStartInfo @parameters -RemoteFolder '/work/project.code-workspace'
+		Assert ($direct.Arguments.Contains('--folder-uri "') -and $direct.Arguments.EndsWith('/work/project.code-workspace"')) 'An ordinary folder was routed as a file.'
 		Assert ($info.Arguments.Contains('--user-data-dir "') -and $info.Arguments.Contains('--extensions-dir "') -and
 			-not $info.EnvironmentVariables.ContainsKey('VSCODE_IPC_HOOK_CLI')) 'Editor profile is not isolated.'
 		$extensionDir = Join-Path $profile 'Extensions'
@@ -189,6 +270,7 @@ try {
 		}
 		Assert $refused 'Launcher accepted a changed SSH route.'
 	}
+	Test-NamedWorkspaceRoutes
 	Test-EditorWorker $fixture
 	'PASS Native editor identity, resolver, workspace, profile repair, worker handoff, failure reporting and cleanup.'
 } finally {

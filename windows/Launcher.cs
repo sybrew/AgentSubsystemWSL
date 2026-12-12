@@ -12,8 +12,8 @@ using System.Reflection;
 [assembly: AssemblyCopyright( "Copyright (c) 2026 Sybre Waaijer, CyberWire B.V." )]
 #if !RELEASE_VERSION
 [assembly: AssemblyVersion( "1.0.0.0" )]
-[assembly: AssemblyFileVersion( "1.0.1.0" )]
-[assembly: AssemblyInformationalVersion( "1.0.1" )]
+[assembly: AssemblyFileVersion( "1.1.0.0" )]
+[assembly: AssemblyInformationalVersion( "1.1.0" )]
 #endif
 
 internal static class AgentsWslLauncher {

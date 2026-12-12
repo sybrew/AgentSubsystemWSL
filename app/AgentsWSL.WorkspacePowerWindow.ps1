@@ -15,7 +15,7 @@ function Get-UiWorkspacePowerState {
 	if ( $script:workspacePowerJob -or $script:wslShutdownJob -or $script:mountBusy -or $script:mountProcess -or
 		$script:mountChangeQueued -or $script:waitingForExplorer -or $script:displayModeJob -or
 		($script:softwareJob -and -not (Test-UiBackgroundPublisherCheck)) -or $script:softwareBatch -or $deferred -or
-		$script:pendingSshLaunches.Count -or $script:editorLaunchJobs.Count -or $script:pendingAppSetup -or
+		$script:pendingSshLaunches.Count -or $script:editorLaunchJobs.Count -or $script:workspaceSyncJob -or $script:pendingAppSetup -or
 		$script:claudeEnrollment -or $script:claudeCliInstall -or (Test-UiExternalWorker) ) {
 		return 'Busy'
 	}

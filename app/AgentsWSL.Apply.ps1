@@ -65,13 +65,13 @@ function Write-AgentsLog {
 	Add-Content -LiteralPath (Join-Path $script:LogDir 'apply.log') -Value $line -Encoding UTF8
 }
 
-function Set-AgentsMountPhase( [string] $Phase, [string] $EventName = $Phase ) {
+function Set-AgentsMountPhase( [string] $Phase, [string] $EventName = $Phase, $Addition ) {
 
 	# Booting follows a successful managed termination. The Restarting phase
 	# alone only records intent and can also precede a failure.
 	if ( $Phase -eq 'Booting' ) { $script:mountRestarted = $true }
 	$message = $script:applyMessages[$EventName]
-	Set-AgentsMountState Pending $message $null $Phase
+	Set-AgentsMountState Pending $message $null $Phase -Addition $Addition
 	Write-AgentsLog $EventName
 
 	if ( $script:mountProgressChanged ) {
@@ -79,8 +79,52 @@ function Set-AgentsMountPhase( [string] $Phase, [string] $EventName = $Phase ) {
 	}
 }
 
+function New-AgentsAdditionProgress ( $Previous, $Config, $Owner, $RequestHash, $PriorHash ) {
+
+	# live_add identifies new rows by their position in this ordered difference.
+	$known = @($Previous.Folders | ForEach-Object Mount)
+	$now   = [DateTime]::UtcNow.ToString('o')
+	$rows  = @(foreach ( $folder in $Config.Folders ) {
+		if ( $known -ccontains $folder.Mount ) { continue }
+		$row            = $folder.Clone()
+		$row.Phase      = 'Checking'
+		$row.StartedUtc = $now
+		$row
+	})
+	$process = [Diagnostics.Process]::GetCurrentProcess()
+	try {
+		return @{
+			WorkerStartedUtc = $process.StartTime.ToUniversalTime().ToString('o')
+			OwnerId          = $Owner.Id
+			PolicyHash       = $RequestHash
+			PriorHash        = $PriorHash
+			Folders          = @($Previous.Folders)
+			Progress         = $rows
+			Phase            = if ( $Config.HiddenGlobs ) { 'NewExclusions' } else { 'Adding' }
+		}
+	} finally { $process.Dispose() }
+}
+
+function Update-AgentsAdditionProgress ( $Addition, [string] $Line ) {
+
+	# Ignore unrelated guest output. Nothing from this stream grants access.
+	if ( $Line -cnotmatch '^folder ([0-9]{1,8}) (Mounting|Scanning|Verifying|Staged|Offline|Publishing)(?: ([0-9]{1,15}))?$' ) { return }
+	$index = [int]$Matches[1]
+	$stage = $Matches[2]
+	if ( $index -ge $Addition.Progress.Count -or ($Matches[3] -and $stage -cne 'Scanning') ) { return }
+
+	$row = $Addition.Progress[$index]
+	if ( $row.Phase -cne $stage ) {
+		$row.Phase      = $stage
+		$row.StartedUtc = [DateTime]::UtcNow.ToString('o')
+		$row.Remove('Items')
+	}
+	if ( $Matches[3] ) { $row.Items = [long]$Matches[3] }
+	return $true
+}
+
 function Invoke-WslRoot {
-	param([string] $Bash, [int] $TimeoutSeconds = 1800, [guid] $RegistrationId = [guid]::Empty, [string] $YieldOwner, [string] $YieldPolicyHash, [switch] $YieldToExplorer, [switch] $PassThru, [switch] $ForwardDownloadProgress)
+	param([string] $Bash, [int] $TimeoutSeconds = 1800, [guid] $RegistrationId = [guid]::Empty, [string] $YieldOwner, [string] $YieldPolicyHash, [switch] $YieldToExplorer, [switch] $PassThru, [switch] $ForwardDownloadProgress, $Addition)
 
 	if ( $script:DistroName -notmatch '^[A-Za-z0-9._-]+$' ) {
 		throw 'Invalid distribution name.'
@@ -95,7 +139,9 @@ function Invoke-WslRoot {
 	$proc                         = Start-AgentsPipeProcess $start
 
 	try {
-		if ( -not $ForwardDownloadProgress ) {
+		if ( $Addition ) {
+			$lineTask = $proc.StandardOutput.ReadLineAsync()
+		} elseif ( -not $ForwardDownloadProgress ) {
 			$stdout = $proc.StandardOutput.ReadToEndAsync()
 		}
 		$stderr = $proc.StandardError.ReadToEndAsync()
@@ -128,12 +174,30 @@ function Invoke-WslRoot {
 			}
 		}
 
-		if ( $YieldOwner ) {
+		if ( $YieldOwner -or $Addition ) {
 			# Only private staging can yield. Its helper decides whether publication
 			# has already started and keeps ownership of cleanup in either case.
 			$path = Get-AgentsConfigPath
 			$stamp = -1L
-			while ( $timer.Elapsed.TotalSeconds -lt $TimeoutSeconds -and -not $proc.WaitForExit(350) ) {
+			while ( $timer.Elapsed.TotalSeconds -lt $TimeoutSeconds ) {
+				$finished = $proc.WaitForExit(350)
+				if ( $Addition ) {
+					$changed = $false
+					while ( $lineTask -and ($finished -or $lineTask.IsCompleted) ) {
+						$record = $lineTask.GetAwaiter().GetResult()
+						if ( $null -eq $record ) { $lineTask = $null; break }
+						if ( Update-AgentsAdditionProgress $Addition $record ) { $changed = $true }
+						$lineTask = $proc.StandardOutput.ReadLineAsync()
+					}
+					if ( $changed ) {
+						# Reporting must never abandon a running mount transaction.
+						try {
+							Set-AgentsMountState Pending $script:applyMessages[$Addition.Phase] $null $Addition.Phase -Addition $Addition
+						} catch [IO.IOException] { }
+					}
+				}
+				if ( $finished ) { break }
+				if ( -not $YieldOwner ) { continue }
 				$yield = $YieldToExplorer -and (Test-AgentsExplorerPriority)
 				$nextStamp = [IO.File]::GetLastWriteTimeUtc($path).Ticks
 				if ( $YieldPolicyHash -and $stamp -ne $nextStamp ) {
@@ -150,7 +214,7 @@ function Invoke-WslRoot {
 					} catch {
 						Write-AgentsLog PauseFailed
 					}
-					break
+					$YieldOwner = ''
 				}
 			}
 		}
@@ -160,7 +224,7 @@ function Invoke-WslRoot {
 			throw 'The WSL operation timed out.'
 		}
 		$detail = $stderr.GetAwaiter().GetResult().Trim()
-		if ( -not $ForwardDownloadProgress ) { $output = $stdout.GetAwaiter().GetResult() }
+		if ( -not $ForwardDownloadProgress -and -not $Addition ) { $output = $stdout.GetAwaiter().GetResult() }
 
 		if ( $proc.ExitCode -ne 0 ) {
 			$lines   = @($detail -split '\r?\n' | Select-Object -Last 3)
@@ -181,7 +245,7 @@ function ConvertTo-AgentsShellWord {
 
 function Invoke-AgentsGuest {
 	param([string] $Action, [string[]] $Values = @(), [guid] $RegistrationId = [guid]::Empty, [switch] $YieldToExplorer, [string] $YieldPolicyHash,
-		[ValidateRange(1, 14400)][int] $TimeoutSeconds, [switch] $PassThru)
+		[ValidateRange(1, 14400)][int] $TimeoutSeconds, [switch] $PassThru, $Addition)
 
 	$helper = switch ( $Action ) {
 		'display-mode'   { 'guest\gui-mode.py' }
@@ -204,6 +268,7 @@ function Invoke-AgentsGuest {
 	$timeout = if ( $Action -in @('effective', 'probe', 'live-add', 'live-access') ) { 14400 } else { 1800 }
 	$options = @{}
 	if ( $PassThru ) { $options.PassThru = $true }
+	if ( $Action -eq 'live-add' -and $Addition ) { $options.Addition = $Addition }
 	if ( $Action -eq 'live-add' -and ($YieldToExplorer -or $YieldPolicyHash) ) {
 		$options.YieldOwner = $Values[0]
 		$options.YieldToExplorer = $YieldToExplorer
@@ -601,6 +666,65 @@ function Get-AgentsVerifiedLaunchConfig ($Requested) {
 	}
 }
 
+# An active add stages its new mounts outside the agent's reach. The worker
+# rechecked the prior policy before opening this transaction. Never use a
+# saved snapshot alone as permission to launch during a pending change.
+function Get-AgentsAddingLaunchConfig ($Requested) {
+
+	try {
+		$state = Get-AgentsMountState
+		if ( $state.Status -cne 'Pending' -or $state.Phase -cnotin 'Adding', 'NewExclusions' -or
+			-not (Test-AgentsWorkerActive) -or $state.PolicyHash -cne (Get-AgentsPolicyHash $Requested) ) {
+			return
+		}
+
+		$process = [Diagnostics.Process]::GetProcessById($state.WorkerPid)
+		try {
+			$started = [DateTimeOffset]$state.WorkerStartedUtc
+			if ( $process.StartTime.ToUniversalTime().Ticks -ne $started.UtcTicks -or $process.HasExited ) { return }
+		} finally {
+			$process.Dispose()
+		}
+
+		$directory = [IO.Path]::GetDirectoryName((Get-AgentsConfigPath))
+		$last = Join-Path $directory 'last-verified.psd1'
+		$transaction = Join-Path $directory 'mount-transaction.json'
+		$previous = Import-PowerShellDataFile -LiteralPath $last -ErrorAction Stop
+		if ( $state.PriorHash -cne (Get-AgentsConfigRevision $last) -or
+			-not (Test-AgentsOnlyAddedFolders $previous $Requested) ) { return }
+
+		$owner = Get-AgentsOwner $Requested
+		$priorOwner = Get-AgentsOwner $previous
+		if ( $owner.Id -ne $state.OwnerId -or $owner.Id -ne $priorOwner.Id -or
+			$owner.Token -cne $priorOwner.Token -or (Get-ToolField $owner 'PendingAction') ) { return }
+
+		$journal = [IO.File]::ReadAllText($transaction) | ConvertFrom-Json -ErrorAction Stop
+		if ( $journal.Phase -cne 'Adding' -or $journal.Owner -ne $owner.Id -or
+			$journal.PriorHash -cne $state.PriorHash ) { return }
+
+		$effective = $Requested.Clone()
+		$effective.Folders = $previous.Folders
+		return $effective
+	} catch {
+		# A missing or replaced worker, receipt or transaction needs the normal check.
+		return
+	}
+}
+
+function Get-AgentsAddingWorkspace ($Requested, $Effective, [string] $App) {
+
+	$workspace = Get-AgentsRemoteWorkspace $Requested $App
+	foreach ( $folder in $Requested.Folders ) {
+		if ( $workspace -ceq $folder.Mount -or $workspace.StartsWith($folder.Mount + '/', [StringComparison]::Ordinal) ) {
+			if ( $folder.Mount -cnotin @($Effective.Folders | ForEach-Object Mount) ) {
+				return Get-AgentsRemoteWorkspace @{} $App
+			}
+			break
+		}
+	}
+	return $workspace
+}
+
 function Get-AgentsNextFolderPolicy ($Previous, $Requested, [string[]] $Order) {
 
 	$next         = $Requested.Clone()
@@ -678,7 +802,7 @@ function Assert-AgentsFolderRequest ($Path, $ExpectedPolicyHash, $CurrentHash) {
 }
 
 function Update-AgentsLiveFolders {
-	param($Owner, $Previous, $Config, [ValidateSet('Adding', 'Removing', 'ChangingAccess')][string] $Phase, [switch] $YieldToExplorer, [string] $YieldPolicyHash)
+	param($Owner, $Previous, $Config, [ValidateSet('Adding', 'Removing', 'ChangingAccess')][string] $Phase, [switch] $YieldToExplorer, [string] $YieldPolicyHash, $Addition)
 
 	$old      = Get-AgentsGuestPolicyArguments $Previous
 	$new      = Get-AgentsGuestPolicyArguments $Config
@@ -691,12 +815,8 @@ function Update-AgentsLiveFolders {
 	switch ( $Phase ) {
 		'Adding' {
 			$action = 'live-add'
-
-			if ( $Config.HiddenGlobs ) {
-				Set-AgentsMountPhase NewExclusions
-			} else {
-				Set-AgentsMountPhase $Phase
-			}
+			foreach ( $row in $Addition.Progress ) { $row.Phase = 'Queued' }
+			Set-AgentsMountPhase $Addition.Phase -Addition $Addition
 		}
 		'Removing' {
 			$action = 'live-remove'
@@ -708,7 +828,7 @@ function Update-AgentsLiveFolders {
 		}
 	}
 	$values = @($Owner.Token, $old.Fstab, $new.Fstab, $old.Roots, $new.Roots, $new.Globs) + $programs
-	Invoke-AgentsGuest $action $values -RegistrationId ([guid]$Owner.Id) -YieldToExplorer:$YieldToExplorer -YieldPolicyHash $YieldPolicyHash
+	Invoke-AgentsGuest $action $values -RegistrationId ([guid]$Owner.Id) -YieldToExplorer:$YieldToExplorer -YieldPolicyHash $YieldPolicyHash -Addition $Addition
 }
 
 function Invoke-AgentsChecks {
@@ -1094,12 +1214,14 @@ function Invoke-AgentsUpdate {
 		$opened   = $false
 		$verified = $false
 		$changesStarted = $false
+		$addition = $null
 
 		try {
 			# The removal helper checks its baseline directly. Starting the old exclusion
 			# service here could traverse a folder the operator has just removed.
 			if ( $phase -eq 'Adding' ) {
-				Set-AgentsMountPhase Checking CheckingExisting
+				$addition = New-AgentsAdditionProgress $previous $config $owner $requestHash $priorHash
+				Set-AgentsMountPhase Checking CheckingExisting -Addition $addition
 				Confirm-AgentsEffectivePolicy $owner $previous
 			}
 			Assert-AgentsFolderRequest $configPath $ExpectedPolicyHash
@@ -1115,7 +1237,7 @@ function Invoke-AgentsUpdate {
 				try {
 					$yieldHash = if ( $phase -eq 'Adding' -and -not $AllowRecoveryRestart ) { $ExpectedPolicyHash }
 					$canYield = $yieldHash -and $ExpectedOwnerId -eq [guid]::Empty
-					Update-AgentsLiveFolders $owner $previous $config $phase -YieldToExplorer:$canYield -YieldPolicyHash $yieldHash
+					Update-AgentsLiveFolders $owner $previous $config $phase -YieldToExplorer:$canYield -YieldPolicyHash $yieldHash -Addition $addition
 				} catch {
 					$exitCode = $_.Exception.Data['WslExitCode']
 					# Only an operator-confirmed helper upgrade may restart a live addition.

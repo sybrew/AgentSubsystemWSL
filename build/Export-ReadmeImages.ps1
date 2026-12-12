@@ -174,6 +174,11 @@ $script:config.Folders      = @(
 	@{ Windows = 'C:\Examples\Reference'; Mount = '/work/reference'; Access = 'read-only' }
 	@{ Windows = 'C:\Examples\Website';   Mount = '/work/website';   Access = 'read-write' }
 )
+$script:config['NamedWorkspaces'] = @(@{
+	Name    = 'Website and reference'
+	Folders = @($script:config.Folders)
+})
+$script:config['ActiveWorkspace'] = 'Website and reference'
 $script:mountState      = [pscustomobject]@{ Status = 'Verified'; Folders = $script:config.Folders }
 $script:mountProcess    = $null
 $script:mountBusy       = $false

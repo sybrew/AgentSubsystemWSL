@@ -44,8 +44,10 @@ app/AgentsWSL.Updates.ps1
 app/AgentsWSL.UpdateWorker.ps1
 app/AgentsWSL.Volume.ps1
 app/AgentsWSL.Window.ps1
+app/AgentsWSL.WorkspaceDialog.ps1
 app/AgentsWSL.WorkspacePower.ps1
 app/AgentsWSL.WorkspacePowerWindow.ps1
+app/AgentsWSL.Workspaces.ps1
 app/AgentsWSL.Wsl.ps1
 assets/AgentsWSL.ico
 assets/AgentsWSL.Light.ico
@@ -100,6 +102,7 @@ guest/provider-settings.py
 guest/provision-guest.sh
 guest/repair-agent-profile.py
 guest/resource-telemetry.py
+guest/workspace.py
 LICENSE
 README.md
 Setup.cmd
@@ -156,8 +159,12 @@ tests/AgentsWSL.Updates.Tests.py
 tests/AgentsWSL.Volume.Tests.ps1
 tests/AgentsWSL.ValidationDialogs.Tests.ps1
 tests/AgentsWSL.WindowPlacement.Tests.ps1
+tests/AgentsWSL.WorkspaceDialog.Tests.ps1
+tests/AgentsWSL.WorkspaceLaunch.Tests.ps1
 tests/AgentsWSL.WorkspacePower.Tests.ps1
 tests/AgentsWSL.WorkspacePowerWindow.Tests.ps1
+tests/AgentsWSL.Workspaces.Tests.ps1
+tests/AgentsWSL.Workspaces.Tests.py
 tests/AgentsWSL.WslEnvironment.Tests.ps1
 tests/policy-recorder.c
 tests/Test-DisposableDistro.ps1

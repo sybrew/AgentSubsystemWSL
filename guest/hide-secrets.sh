@@ -8,6 +8,8 @@ trap 'status=$?; printf "Secret masking failed at line %s (exit %s).\n" "$LINENO
 umask 077
 state=/var/lib/agentswsl
 receipt=/run/agentswsl-mask-ready
+reader=(find)
+tick=(-true)
 
 policy_signature() {
 	sha256sum /etc/fstab /etc/agentswsl-hide-roots /etc/agentswsl-hidden-globs /usr/local/sbin/agentswsl-hide-secrets /usr/local/sbin/agentswsl-check-folders | sha256sum | cut -d' ' -f1
@@ -39,6 +41,13 @@ elif [[ $# -eq 2 && "$1" == --stage && "$2" =~ ^/run/agentswsl-add\.[a-zA-Z0-9_-
 	ready=
 	roots=("$2")
 	mapfile -t globs < /etc/agentswsl-hidden-globs
+	# Only private staging opts into numeric progress. No entry names cross
+	# this pipe, and every reader writes its matches to a separate file.
+	if [[ ${AGENTSWSL_SCAN_PROGRESS:-} == 1 ]]; then
+		# Flush small batches on slow shares without a write per file.
+		reader=(stdbuf -o256 find)
+		tick=(-printf .)
+	fi
 elif [[ $# -eq 2 && "$1" == --probe && "$2" == /run/agentswsl-probe.????????/approved-read ]]; then
 	# A probe owns a separate mount. Waiting behind a full host tree scan adds
 	# no protection and can delay a completed access change for many minutes.
@@ -111,7 +120,7 @@ collect_matches() {
 	local -a pids=()
 	local -a selection=('(' "${patterns[@]}" ')' -prune)
 	# A protected root itself is covered as one entry.
-	find "$root" -maxdepth 0 "${selection[@]}" -print0 >"$matches"
+	"${reader[@]}" "$root" -maxdepth 0 "${selection[@]}" -fprint0 "$matches" "${tick[@]}"
 
 	if [[ -s "$matches" ]]; then return; fi
 
@@ -119,8 +128,9 @@ collect_matches() {
 	# find writes to a private file, keeping even long or unusual names intact.
 	# Preserve -xdev at the partition boundary as well as within each subtree.
 	device=$(stat -c %d -- "$root")
-	find "$root" -mindepth 1 -maxdepth 1 "${selection[@]}" -fprint0 "$scratch/direct" -o \
-		-type d -printf '%D %p\0' >"$scratch/children"
+	# Count a directory passed to a subtree reader there, exactly once.
+	"${reader[@]}" "$root" -mindepth 1 -maxdepth 1 "${selection[@]}" -fprint0 "$scratch/direct" "${tick[@]}" -o \
+		-type d -fprintf "$scratch/children" '%D %p\0' -o "${tick[@]}"
 
 	for index in 0 1 2 3; do : >"$scratch/roots.$index"; done
 	index=0
@@ -133,7 +143,7 @@ collect_matches() {
 	done <"$scratch/children"
 
 	for index in 0 1 2 3; do
-		find -files0-from "$scratch/roots.$index" -xdev "${selection[@]}" -print0 >"$scratch/out.$index" &
+		"${reader[@]}" -files0-from "$scratch/roots.$index" -xdev "${tick[@]}" "${selection[@]}" -fprint0 "$scratch/out.$index" &
 		pids+=("$!")
 	done
 

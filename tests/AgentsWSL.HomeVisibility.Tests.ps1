@@ -61,7 +61,7 @@ function Invoke-UiHomeVisibilityChecks {
 			$script:form.Size = $script:form.MinimumSize
 			$bar              = $toggle.Parent
 			$names = @($bar.Controls | ForEach-Object Name)
-			Assert-Ui (($names -join '|') -ceq 'ShowMissingApps|EditExplorerMenu|EditRestrictions|EditSshWorkspaces') 'Restrictions is beside the folder menu in keyboard order'
+			Assert-Ui (($names -join '|') -ceq 'ShowMissingApps|EditExplorerMenu|EditRestrictions|EditWorkspaces') 'Restrictions is beside the folder menu in keyboard order'
 			$previous = $null
 
 			foreach ( $control in $bar.Controls ) {

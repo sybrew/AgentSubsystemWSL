@@ -18,6 +18,9 @@ $suites                = @(
 	@{ Name = 'Window status row'; File = 'AgentsWSL.StatusRow.Tests.ps1'; Args = @() }
 	@{ Name = 'Error diagnostics'; File = 'AgentsWSL.Diagnostics.Tests.ps1'; Args = @() }
 	@{ Name = 'Home app shortcuts'; File = 'AgentsWSL.Apps.Tests.ps1'; Args = @() }
+	@{ Name = 'Named workspace settings'; File = 'AgentsWSL.Workspaces.Tests.ps1'; Args = @() }
+	@{ Name = 'Workspace manager'; File = 'AgentsWSL.WorkspaceDialog.Tests.ps1'; Args = @() }
+	@{ Name = 'Workspace launches'; File = 'AgentsWSL.WorkspaceLaunch.Tests.ps1'; Args = @() }
 	@{ Name = 'Home power menu'; File = 'AgentsWSL.HomePowerMenu.Tests.ps1'; Args = @() }
 	@{ Name = 'Workspace power operations'; File = 'AgentsWSL.WorkspacePower.Tests.ps1'; Args = @() }
 	@{ Name = 'Workspace power feedback'; File = 'AgentsWSL.WorkspacePowerWindow.Tests.ps1'; Args = @() }
@@ -60,6 +63,11 @@ if ( $python -and $python.Source -notlike '*\Microsoft\WindowsApps\python.exe' )
 }
 
 if ( $pythonReady ) {
+	& $python.Source -I -B (Join-Path $PSScriptRoot 'AgentsWSL.Workspaces.Tests.py')
+
+	if ( $LASTEXITCODE -ne 0 ) {
+		$failed.Add('Linux workspace creation')
+	}
 	& $python.Source -I -B (Join-Path $PSScriptRoot 'AgentsWSL.GitPolicy.Tests.py')
 
 	if ( $LASTEXITCODE -ne 0 ) {

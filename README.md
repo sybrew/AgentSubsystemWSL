@@ -23,7 +23,9 @@ If setup reports that WSL components are missing, open PowerShell in the install
 
 **Home** groups Windows clients that connect over SSH, Linux editors, and command-line tools. You can use Grok Build, VS Code, Codex desktop, Antigravity or Claude desktop with a separate local SSH key for each. The editor window runs on Windows. The remote workspace and terminal run in Linux. The Home power menu starts, shuts down or restarts just `agents`. [Connect a Windows editor](docs/Guide.md#connect-a-windows-editor)
 
-![Home shows separate groups for Windows editors over SSH and Linux command-line tools](.github/assets/home.png)
+**Working across projects?** Choose **Home → Workspaces**, name a group and add folders you already share. Select it on Home to open those projects together in an editor or terminal. [Create a workspace](docs/Guide.md#group-projects-in-a-workspace)
+
+![Home with a two-folder workspace selected above the SSH editor and Linux terminal launchers](.github/assets/home.png)
 
 ## Share a project
 
