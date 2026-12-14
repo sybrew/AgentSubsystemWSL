@@ -8,7 +8,9 @@ import hashlib
 import json
 import os
 import re
+from http.client import HTTPException
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -28,6 +30,40 @@ def workflow_tag(event, ref):
     if event == 'workflow_dispatch' or (event == 'push' and ref == 'refs/tags/' + tag):
         return tag
     raise ValueError(f'The pushed tag must match the launcher version {tag}.')
+
+
+def github_error(request, error, token):
+    """Keep the original API operation visible even if a signed download failed."""
+    path = request.selector.partition('?')[0]
+    summary = f'GitHub {request.get_method()} {path} returned HTTP {error.code}.'
+    if error.geturl() != request.full_url:
+        return summary + ' The redirected request failed.'
+
+    try:
+        data = json.loads(error.read(8192))
+    except (ValueError, RecursionError, OSError, HTTPException):
+        return summary
+
+    if not isinstance(data, dict):
+        return summary
+
+    # Never echo arbitrary response bodies, URLs, credentials or validation values.
+    message = data.get('message')
+    if (isinstance(message, str) and re.fullmatch(r"[\w .,'()/:+-]{1,240}", message, re.ASCII)
+            and '//' not in message and token not in message
+            and not re.search(r'\b(?:authorization|bearer|basic|token|password|signature)\b', message, re.I)):
+        summary += ' ' + message
+
+    errors = data.get('errors')
+    if isinstance(errors, list):
+        for item in errors[:3]:
+            if not isinstance(item, dict):
+                continue
+            values = [item.get(key) for key in ('resource', 'field', 'code')]
+            if all(isinstance(v, str) and re.fullmatch(r'[A-Za-z0-9_]{1,48}', v) and token not in v for v in values):
+                resource, field, code = values
+                summary += f' ({resource}.{field} {code})'
+    return summary
 
 
 class GitHub:
@@ -56,8 +92,12 @@ class GitHub:
         # Release downloads may redirect to a signed storage URL.
         request.add_unredirected_header('Authorization', 'Bearer ' + self.token)
 
-        with urlopen(request, timeout=90) as response:
-            return response.read() if download else json.load(response)
+        try:
+            with urlopen(request, timeout=90) as response:
+                return response.read() if download else json.load(response)
+        except HTTPError as error:
+            with error:
+                raise RuntimeError(github_error(request, error, self.token)) from None
 
     def releases(self):
         page = 1
@@ -71,7 +111,8 @@ class GitHub:
             page += 1
 
     def tag_commit(self, tag):
-        return self.request(f'commits/tags/{tag}')['sha']
+        # The full ref resolves annotated and lightweight tags to the commit.
+        return self.request(f'commits/refs/tags/{tag}')['sha']
 
     def notes(self, tag):
         result = self.request('releases/generate-notes', method='POST', data={'tag_name': tag})
@@ -245,9 +286,15 @@ def main():
     prepare(client, args.directory, tag, os.environ['TESTED_COMMIT'], os.environ['SIGNED_MENU'] == 'true')
 
 
+def report_error(error):
+    message = f"{error} Tested packages: {os.environ.get('ARTIFACT_URL', '')}"
+    escaped = message.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+    print(f'::error::{escaped}')
+
+
 if __name__ == '__main__':
     try:
         main()
     except (OSError, ValueError, RuntimeError, KeyError) as error:
-        print(f"::error::{error} Tested packages: {os.environ.get('ARTIFACT_URL', '')}")
+        report_error(error)
         raise SystemExit(1)

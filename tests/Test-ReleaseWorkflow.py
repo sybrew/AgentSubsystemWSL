@@ -36,6 +36,7 @@ class WorkflowTests(unittest.TestCase):
         self.uploads = {}
         self.downloads = []
         self.tag_commit = 'a' * 40
+        self.tag_object = None
         self.env = {
             'GITHUB_EVENT_NAME': 'push', 'GITHUB_REF': 'refs/tags/v1.2.3',
             'GITHUB_REPOSITORY': 'example/fixture', 'GH_TOKEN': 'test-token',
@@ -92,8 +93,12 @@ class WorkflowTests(unittest.TestCase):
 
             if query['page'] == ['1']:
                 result = [{'tag_name': f'v0.0.{index}'} for index in range(100)]
-        elif method == 'GET' and route == 'commits/tags/v1.2.3':
+        elif method == 'GET' and route == 'commits/refs/tags/v1.2.3':
+            # The fully qualified ref resolves both kinds of tag to the commit.
             result = {'sha': self.tag_commit}
+        elif method == 'GET' and route == 'commits/tags/v1.2.3' and self.tag_object:
+            body = json.dumps({'message': 'No commit found for SHA: tags/v1.2.3'}).encode()
+            raise HTTPError(request.full_url, 422, 'Unprocessable Entity', {}, io.BytesIO(body))
         elif method == 'GET' and route.startswith('releases/assets/'):
             self.assertEqual(request.get_header('Accept'), 'application/octet-stream')
             asset, = [a for a in self.draft['assets'] if a['name'] == 'SHA256SUMS.txt']
@@ -124,12 +129,27 @@ class WorkflowTests(unittest.TestCase):
             self.fail(f'Unexpected request: {method} {route}')
         return io.BytesIO(json.dumps(result).encode())
 
-    def test_sha1_push_creates_draft_and_reads_back_manifest(self):
+    def test_lightweight_tag_creates_draft_and_reads_back_manifest(self):
         self.assertEqual(self.invoke('--check-version'), 'v1.2.3')
         self.http.assert_not_called()
         self.invoke(str(self.directory))
         self.assertTrue(self.draft['draft'])
         self.assertFalse(self.draft['prerelease'])
+        self.assertEqual(self.uploads, self.files)
+        self.assertEqual(self.downloads, ['SHA256SUMS.txt'])
+
+    def test_annotated_tag_requires_the_commit_not_the_tag_object(self):
+        self.tag_object = 'c' * 40
+        self.env['TESTED_COMMIT'] = self.tag_object
+
+        with self.assertRaisesRegex(RuntimeError, 'tested commit'):
+            self.invoke(str(self.directory))
+        self.assertIsNone(self.draft)
+        self.assertFalse(self.uploads)
+        self.assertTrue(all(call.args[0].get_method() == 'GET' for call in self.http.call_args_list))
+
+        self.env['TESTED_COMMIT'] = self.tag_commit
+        self.invoke(str(self.directory))
         self.assertEqual(self.uploads, self.files)
         self.assertEqual(self.downloads, ['SHA256SUMS.txt'])
 
@@ -208,10 +228,84 @@ class WorkflowTests(unittest.TestCase):
         self.addCleanup(error.close)
         self.http.side_effect = error
 
-        with self.assertRaises(HTTPError):
+        with self.assertRaisesRegex(RuntimeError, 'GET /repos/example/fixture/releases .*403'):
             self.invoke(str(self.directory))
         self.http.assert_called_once()
         self.assertEqual(self.http.call_args.args[0].get_method(), 'GET')
+
+    def test_failed_tag_lookup_reports_github_message_and_stops_before_writes(self):
+        def missing_tag(request, timeout):
+            if '/commits/' in request.full_url:
+                body = io.BytesIO(b'{"message":"No commit found for SHA: refs/tags/v1.2.3"}')
+                raise HTTPError(request.full_url, 422, 'Unprocessable Entity', {}, body)
+            return self.respond(request, timeout)
+
+        self.http.side_effect = missing_tag
+        with self.assertRaises(RuntimeError) as failure:
+            self.invoke(str(self.directory))
+        message = str(failure.exception)
+        self.assertIn('GET /repos/example/fixture/commits/refs/tags/v1.2.3', message)
+        self.assertIn('HTTP 422', message)
+        self.assertIn('No commit found for SHA: refs/tags/v1.2.3', message)
+        self.assertTrue(all(call.args[0].get_method() == 'GET' for call in self.http.call_args_list))
+
+    def test_duplicate_upload_identifies_the_validation_error_without_the_query(self):
+        client = release_draft.GitHub('example/fixture', 'test-token')
+        body = io.BytesIO(json.dumps({
+            'message': 'Validation Failed',
+            'errors': [{'resource': 'ReleaseAsset', 'field': 'name', 'code': 'already_exists'}],
+        }).encode())
+
+        def duplicate(request, timeout):
+            raise HTTPError(request.full_url, 422, 'Unprocessable Entity', {}, body)
+
+        self.http.side_effect = duplicate
+        with self.assertRaises(RuntimeError) as failure:
+            client.upload(42, self.directory / 'SHA256SUMS.txt')
+        message = str(failure.exception)
+        self.assertIn('POST /repos/example/fixture/releases/42/assets', message)
+        self.assertIn('HTTP 422', message)
+        self.assertIn('Validation Failed', message)
+        self.assertIn('ReleaseAsset.name already_exists', message)
+        self.assertNotIn('?name=', message)
+        self.assertTrue(body.closed)
+
+    def test_failed_redirect_does_not_log_the_signed_location_or_response(self):
+        client = release_draft.GitHub('example/fixture', 'test-token')
+        body = io.BytesIO(b'{"message":"private response"}')
+        url = 'https://storage.example.invalid/download?sig=private'
+        self.http.side_effect = HTTPError(url, 403, 'private reason', {}, body)
+        with self.assertRaises(RuntimeError) as failure:
+            client.download(42, {'id': 12})
+        message = str(failure.exception)
+        self.assertIn('GET /repos/example/fixture/releases/assets/12', message)
+        self.assertIn('HTTP 403', message)
+        self.assertNotIn('private', message)
+        self.assertNotIn('storage.example.invalid', message)
+        self.assertTrue(body.closed)
+
+    def test_malformed_or_sensitive_error_bodies_keep_only_safe_context(self):
+        client = release_draft.GitHub('example/fixture', 'test-token')
+        url = 'https://api.github.com/repos/example/fixture/releases/generate-notes'
+        expected = 'GitHub POST /repos/example/fixture/releases/generate-notes returned HTTP 502.'
+
+        for data in (b'<html>private</html>', b'[]', b'{"message":42,"errors":null}',
+                     b'{"message":"test-token"}', b'{"message":"https://storage.invalid/?sig=private"}',
+                     b'{"message":"Bearer private","errors":[null,{"message":"private"}]}',
+                     b'{"message":"private\\n::warning::unsafe"}', b'{"message":"' + b'x' * 9000 + b'"}'):
+            self.http.side_effect = HTTPError(url, 502, 'private reason', {}, io.BytesIO(data))
+            with self.subTest(data=data[:32]), self.assertRaises(RuntimeError) as failure:
+                client.notes('v1.2.3')
+            self.assertEqual(str(failure.exception), expected)
+
+    def test_actions_error_stays_in_one_annotation_and_keeps_the_artifact_link(self):
+        output = io.StringIO()
+        with patch.dict(os.environ, {'ARTIFACT_URL': 'https://github.com/example/fixture/artifacts/1'}):
+            with redirect_stdout(output):
+                release_draft.report_error(RuntimeError('bad%0A\r\n::warning::extra'))
+        self.assertEqual(output.getvalue().splitlines(), [
+            '::error::bad%250A%0D%0A::warning::extra Tested packages: https://github.com/example/fixture/artifacts/1',
+        ])
 
 
 if __name__ == '__main__':
