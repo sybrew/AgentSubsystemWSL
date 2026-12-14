@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
@@ -93,14 +94,13 @@ static int open_package( void ) {
 int main( int argc, char **argv ) {
 
 	uid_t ruid = getuid();
-	gid_t rgid = getgid();
 	char *name;
 	int dashed;
 	int transport;
 	const char *sub;
 	int fd;
 
-	if ( argc < 1 || argv[0] == NULL || geteuid() != ruid ) {
+	if ( argc < 1 || argv[0] == NULL || geteuid() != ruid || getegid() != getgid() ) {
 		fputs( "git: invalid command wrapper installation or invocation.\n", stderr );
 
 		return 126;
@@ -115,29 +115,30 @@ int main( int argc, char **argv ) {
 	/* Package helpers invoke Git built-ins by name. Apply the same decision to that verb. */
 	if ( ruid != 0 && ( is_blocked( sub ) || transport ) ) {
 		fprintf( stderr, "AgentSubSystem: '%s' is refused because the operator enabled Restrict Git commands.\n"
-			"Leave the work as it is and report what is ready for review. Do not retry through a script or another tool.\n", sub );
+			"Skip this operation and report what is ready for review. Do not retry through a script or another tool.\n", sub );
 
 		return 1;
 	}
-	/* Only the wrapper's group can traverse the directory holding the package binary. */
-	fd = open_package();
 
-	if ( fd < 0 ) {
-		perror( "git" );
-
-		return 127;
-	}
-
-	if ( setresgid( rgid, rgid, rgid ) != 0 ) {
-		perror( "git" );
-		close( fd );
+	/* A status check can otherwise refresh the on-disk index, even on a read-only share. */
+	if ( ruid != 0 && sub && strcmp( sub, "status" ) == 0 && setenv( "GIT_OPTIONAL_LOCKS", "0", 1 ) != 0 ) {
+		perror( "AgentSubSystem: cannot disable optional Git locks" );
 
 		return 126;
 	}
 
+	/* Use the caller's existing credentials throughout, including under no_new_privs. */
+	fd = open_package();
+
+	if ( fd < 0 ) {
+		perror( "AgentSubSystem: cannot open the installed Git package" );
+
+		return 127;
+	}
+
 	argv[0] = dashed ? name : "git";
 	fexecve( fd, argv, environ );
-	perror( "git" );
+	perror( "AgentSubSystem: cannot start the installed Git package" );
 
 	return 127;
 }

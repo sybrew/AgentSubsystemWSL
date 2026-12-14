@@ -115,15 +115,24 @@ class ClaudeInventoryTests(unittest.TestCase):
             self.assertFalse(self.inventory([], self.home)['legacyGitGate'])
             revision = paths[-1].with_suffix('.revision')
             revision.write_text('2\n')
+            self.assertFalse(self.inventory([], self.home)['legacyGitGate'], 'A revision alone is not a gate.')
 
             for path in paths:
                 path.write_bytes(b'disposable fixture')
-                path.chmod(0o4755)
-                self.assertTrue(self.inventory([], self.home)['legacyGitGate'])
-                path.chmod(0o2755)
-                self.assertFalse(self.inventory([], self.home)['legacyGitGate'])
+                path.chmod(0o755)
+            self.assertTrue(self.inventory([], self.home)['legacyGitGate'])
             revision.unlink()
             self.assertTrue(self.inventory([], self.home)['legacyGitGate'])
+            revision.write_text('3\n')
+            self.assertFalse(self.inventory([], self.home)['legacyGitGate'])
+
+            for path in paths:
+                for mode in (0o4755, 0o2755):
+                    with self.subTest(path=path, mode=oct(mode)):
+                        path.chmod(mode)
+                        self.assertTrue(self.inventory([], self.home)['legacyGitGate'])
+                        path.chmod(0o755)
+                        self.assertFalse(self.inventory([], self.home)['legacyGitGate'])
 
 
 @unittest.skipUnless(os.name == 'posix', 'requires the Linux launcher shell')

@@ -15,6 +15,8 @@
 	GitName             = ''
 	GitEmail            = ''
 	RestrictGitCommands = $false
+	AgentPermissionMode = 'Inherit'
+	AgentNetwork        = $false
 	PlaywrightConfig    = ''
 	KeepWarm            = $false
 	StopAgentsOnExit    = $false

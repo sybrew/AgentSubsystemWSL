@@ -114,43 +114,76 @@ for glob in "${globs[@]}"; do
 	patterns+=(-iname "$glob")
 done
 
+reader_limit() {
+
+	# Live additions divide one WSL CPU allowance between their private scans.
+	if [[ -z "$ready" && ${AGENTSWSL_SCAN_PROGRESS:-} == 1 && -n ${AGENTSWSL_SCAN_READERS:-} ]]; then
+		local requested=$AGENTSWSL_SCAN_READERS
+		[[ $requested =~ ^([1-9]|1[0-6])$ ]] || return 1
+		echo "$requested"
+		return
+	fi
+
+	# Boot and returning drives scan one folder at a time. Keep periodic
+	# refreshes at their previous ceiling. nproc always reports at least one.
+	local count limit=16
+	if [[ -n "$ready" && -s "$ready" ]]; then limit=4; fi
+	count=$(nproc --ignore=2)
+	echo "$(( count < limit ? count : limit ))"
+}
+
 collect_matches() {
 
-	local root=$1 record child index=0 device pid failed=0
-	local -a pids=()
+	local root=$1 readers device input index pid failed=0 level=0
+	local -a inputs=("$scratch/roots.00") pids outputs children depth branch
 	local -a selection=('(' "${patterns[@]}" ')' -prune)
 	# A protected root itself is covered as one entry.
 	"${reader[@]}" "$root" -maxdepth 0 "${selection[@]}" -fprint0 "$matches" "${tick[@]}"
 
 	if [[ -s "$matches" ]]; then return; fi
 
-	# Partition independent subtrees across four DrvFS directory readers. Each
-	# find writes to a private file, keeping even long or unusual names intact.
-	# Preserve -xdev at the partition boundary as well as within each subtree.
+	readers=$(reader_limit)
 	device=$(stat -c %d -- "$root")
-	# Count a directory passed to a subtree reader there, exactly once.
-	"${reader[@]}" "$root" -mindepth 1 -maxdepth 1 "${selection[@]}" -fprint0 "$scratch/direct" "${tick[@]}" -o \
-		-type d -fprintf "$scratch/children" '%D %p\0' -o "${tick[@]}"
+	printf '%s\0' "$root" >"${inputs[0]}"
 
-	for index in 0 1 2 3; do : >"$scratch/roots.$index"; done
-	index=0
+	# A share may have just one top-level directory. Expand a level at a time
+	# until every reader has work, then let find traverse the remaining trees.
+	# Bound the extra passes for long chains of single directories.
+	while (( ${#inputs[@]} )); do
+		pids=() outputs=() children=() depth=()
+		if (( ${#inputs[@]} < readers && level < 8 )); then depth=(-maxdepth 1); fi
 
-	while IFS= read -r -d '' record; do
-		[[ ${record%% *} == "$device" ]] || continue
-		child=${record#* }
-		printf '%s\0' "$child" >>"$scratch/roots.$index"
-		index=$(( (index + 1) % 4 ))
-	done <"$scratch/children"
+		for input in "${inputs[@]}"; do
+			branch=()
+			if (( ${#depth[@]} )); then
+				branch=(-o -type d -fprintf "$input.dirs" '%D %p\0')
+				children+=("$input.dirs")
+			fi
+			# Parent entries were already counted and checked for exclusions.
+			"${reader[@]}" -files0-from "$input" -mindepth 1 -xdev "${depth[@]}" \
+				"${tick[@]}" '(' "${selection[@]}" -fprint0 "$input.hits" "${branch[@]}" ')' &
+			pids+=("$!")
+			outputs+=("$input.hits")
+		done
 
-	for index in 0 1 2 3; do
-		"${reader[@]}" -files0-from "$scratch/roots.$index" -xdev "${tick[@]}" "${selection[@]}" -fprint0 "$scratch/out.$index" &
-		pids+=("$!")
+		for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+
+		if (( failed )); then echo 'Could not enumerate every approved subtree.' >&2; return 1; fi
+		cat "${outputs[@]}" >>"$matches"
+		if (( ! ${#children[@]} )); then break; fi
+
+		# Preserve -xdev across partitions. Stream NUL-delimited paths through
+		# coreutils so huge directories never become shell arrays of filenames.
+		LC_ALL=C sed -zn "s/^$device //p" "${children[@]}" |
+			split -t '\0' -n "r/$readers" -d -a 2 - "$scratch/roots."
+		inputs=()
+
+		for (( index=0; index<readers; ++index )); do
+			printf -v input '%s/roots.%02d' "$scratch" "$index"
+			if [[ -s "$input" ]]; then inputs+=("$input"); fi
+		done
+		level=$(( level + 1 ))
 	done
-
-	for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
-
-	if (( failed )); then echo 'Could not enumerate every approved subtree.' >&2; return 1; fi
-	cat "$scratch/direct" "$scratch"/out.[0-3] >"$matches"
 }
 
 for root in "${roots[@]}"; do

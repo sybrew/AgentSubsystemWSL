@@ -1,5 +1,5 @@
 # Opt-in integration test. Imports a new WSL 2 distro; requires network and local NTFS storage.
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Provision')]
 param(
 	[Parameter(Mandatory)][string] $FixtureParent,
 	[Parameter(ParameterSetName = 'Collision')][switch] $CollisionOnly,
@@ -127,6 +127,8 @@ for target in codex grok grok-build agy antigravity; do
 done
 '@
 	Invoke-WslRoot $versionChecks
+	$baseline = Import-PowerShellDataFile -LiteralPath (Join-Path $script:LogDir 'last-verified.psd1')
+	$journal  = Join-Path $script:LogDir 'mount-transaction.json'
 	$cfg.Folders[1].Access = 'read-only'
 	Save-SandboxConfig $cfg (Get-AgentsConfigPath)
 	# Fail once during verification. The recovery path must verify the old policy for real.
@@ -152,11 +154,21 @@ done
 			}
 		}
 	}
+	# The new mode reached the live mount before host verification failed.
+	# Recovery must block launches until this disposable distro restarts.
+	if ( (Get-AgentsMountState).Status -ne 'Failed' -or -not [IO.File]::Exists($journal) -or
+		(Test-AgentsLaunchPolicy $cfg) -or (Test-AgentsLaunchPolicy $baseline) ) {
+		throw 'An unverified live change must retain its recovery record and block launches.'
+	}
+	Save-SandboxConfig $baseline (Get-AgentsConfigPath)
+	Invoke-AgentsMounts -AllowRecoveryRestart
 	$previous = Get-AgentsMountState
 
-	if ( $previous.Status -ne 'Verified' -or $previous.Folders[1].Access -ne 'read-write' -or (Test-AgentsLaunchPolicy $cfg) ) {
+	if ( [IO.File]::Exists($journal) -or -not (Test-AgentsLaunchPolicy $baseline) -or
+		$previous.Folders[1].Access -ne 'read-write' -or (Test-AgentsLaunchPolicy $cfg) ) {
 		throw 'Rollback failed to distinguish the formerly verified and requested permissions.'
 	}
+	Save-SandboxConfig $cfg (Get-AgentsConfigPath)
 	Invoke-AgentsMounts
 
 	if ( -not (Test-AgentsLaunchPolicy $cfg) ) {

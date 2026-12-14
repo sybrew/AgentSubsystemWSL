@@ -1,6 +1,39 @@
-# Spacing, braces and control flow
+# Code and interface conventions
 
-These conventions adapt The SEO Framework's formatting to the languages used in this project. They apply to application code, build scripts and tests.
+The [Windows interface](#windows-interface) section covers new screens and changes to existing ones. The formatting rules adapt The SEO Framework's conventions to application code, build scripts and tests.
+
+## Windows interface
+
+Use **Home → Restrictions** as the reference for settings. Start with the [shared WinForms controls](../app/AgentsWSL.UiControls.ps1) and the [Restrictions dialog](../app/AgentsWSL.RestrictionsWindow.ps1). Match the behavior and spacing of related controls. Let the content determine the window size.
+
+### Make each decision clear
+
+- Group related settings under short, bold headings. State the scope once. Keep a setting's effect visible beside or below its label. Use tooltips for extra detail.
+- Use a [switch](https://learn.microsoft.com/en-us/windows/apps/design/controls/toggles) for an immediate on/off change such as **Show missing apps**. Use checkboxes for a group of independent options. For two to five mutually exclusive choices, prefer a native radio group with a short explanation for each choice. Use a dropdown for longer lists.
+- Save simple choices immediately. Give drafts a specific action such as **Save instructions**. On failure, restore the confirmed choice and preserve unsaved text, keyboard focus and scroll position.
+- Prefer text labels for unfamiliar actions. Give icon buttons an accessible name, a tooltip and a keyboard path. Keep focus cues for keyboard users and ensure disabled captions remain readable in both themes. Respect Windows contrast colors.
+
+### Space and size the layout
+
+Use these starting values in logical pixels at 96 DPI. Keep related items closer together than separate groups.
+
+| Relationship | Spacing |
+| --- | --- |
+| Control to its explanation | 2–4 px, aligned with the caption |
+| Heading to its contents | 4–8 px |
+| Adjacent action buttons | 8 px |
+| Related choices | 12 px |
+| Body to action row | 12–16 px |
+| Between sections | 24 px |
+| Dialog edges | 24 px horizontally, 20 px vertically |
+
+- Build the complete dialog between `SuspendLayout()` and `ResumeLayout($true)`. Use `MonitorAwareForm` and `Initialize-UiHomeDialog`. On load and monitor changes, measure the current font, wrapped text, buttons and available working area. Avoid scaling an already scaled size.
+- Use `SectionHeading` for headings that follow the parent font. In a table, set `AutoSize` on native dropdowns so the row follows the current font and border height. Let related panels stack when they no longer fit side by side.
+- Use `New-UiHomeDialogLayout` for the body and `New-UiHomeDialogActions` with `Set-UiHomeDialogActionStyle` for the footer. Give extra space to the main editor or list. On short screens, scroll the body vertically and keep actions visible. Derive minimum width from the actions and padding.
+- Keep actions, column dividers and inputs stationary during checks, loading, hover and errors. Reserve space for changing text at the current width. Use the status row for background work or show progress on the initiating button.
+- Gray out unavailable actions, including their icons. During a launch, keep the progress indicator distinct, preserve keyboard focus and prevent repeat activation. Leave independent actions at full contrast.
+
+These conventions apply [Microsoft’s Windows settings guidance](https://learn.microsoft.com/en-us/windows/apps/design/app-settings/guidelines-for-app-settings) and [Nielsen Norman Group’s guidance on grouping with whitespace](https://www.nngroup.com/articles/form-design-white-space/). Use the [interface checks](Verification.md#interface-checks) when reviewing changes.
 
 ## Spacing between statements
 

@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
+Add-Type -Path (Join-Path $PSScriptRoot 'AgentsWSL.TestMonitor.cs') -ReferencedAssemblies 'System.Windows.Forms.dll','System.Drawing.dll'
 $native = Join-Path $PSScriptRoot '..\windows'
 Add-Type -Path @((Join-Path $native 'AgentsWSL.FolderGrid.cs'), (Join-Path $native 'AgentsWSL.Theme.cs')) -ReferencedAssemblies 'System.dll','System.Windows.Forms.dll','System.Drawing.dll','Accessibility.dll'
 Add-Type -TypeDefinition @'
@@ -164,6 +165,18 @@ try {
 			Invoke-TestWorkspaceDialog {
 				Assert-Manager ( $model.Name.Focused -and $model.Groups.Items.Count -eq 1 ) 'A fresh workspace starts at its name.'
 				Assert-Manager ( -not $new.Enabled -and -not $delete.Enabled ) 'An empty placeholder enabled redundant actions.'
+				if ( $scale -eq 1.0 ) {
+					$start = $dialog.MonitorDpi
+
+					foreach ( $dpi in 96, 144, 96, $start ) {
+						[AgentsTestMonitor]::MoveDialog( $dialog, $dialog.MonitorDpi, $dpi )
+						Assert-Manager ( $dialog.MonitorDpi -eq $dpi -and $model.Name.Focused ) "Lost the focused workspace at $dpi DPI."
+
+						foreach ( $control in $new, $delete, $add, $model.Remove, $defaults, $save, $cancel, $model.Members ) {
+							Assert-Manager ($control.Parent.ClientRectangle.Contains($control.Bounds)) "Clipped $($control.Name) at $dpi DPI."
+						}
+					}
+				}
 				$dialog.Size = $dialog.MinimumSize
 				$dialog.PerformLayout()
 				[Windows.Forms.Application]::DoEvents()

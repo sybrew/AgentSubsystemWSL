@@ -122,9 +122,22 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('gcc libc6-dev coreutils systemd util-linux xz-utils example=2:1.0-1', self.apt[0])
 
         for call in self.apt:
-            for option in ('--no-download', '--no-remove', '/empty.list', '/empty ',
+            for option in ('--no-remove', '/empty.list', '/empty ',
                            'Dir::Cache::pkgcache= ', 'Dir::Cache::srcpkgcache= '):
                 self.assertIn(option, call)
+            for key, leaf in (('Etc::sourceparts', 'empty'), ('Etc::sourcelist', 'empty.list'),
+                              ('State::lists', 'empty')):
+                self.assertRegex(call, rf'Dir::{key}=/\S+/\.install\.\w+/{leaf} ')
+
+    def test_first_local_deb_install_preserves_the_verified_absolute_path(self):
+        root = self.run_setup(algorithms=('sha256',), cached=None)
+        payload = root / 'cache' / (hashlib.sha256(b'valid').hexdigest() + '.deb')
+        self.assertEqual(payload.read_bytes(), b'valid')
+        self.assertEqual(len(self.installs), 1)
+        self.assertEqual(self.updates, [])
+        self.assertEqual(self.installs[0].split()[-1], str(payload))
+        # APT can simulate successfully with this option, then fail at the dpkg handoff.
+        self.assertNotIn('--no-download', self.installs[0].split())
 
     def test_unhealthy_or_mismatched_packages_require_repair(self):
         for scenario in ('missing', 'wrong', 'partial', 'removed', 'broken', 'audit', 'audit-error', 'solver'):

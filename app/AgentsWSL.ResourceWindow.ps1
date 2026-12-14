@@ -223,6 +223,8 @@ function New-UiResourceLimitEditor ([string]$Name, [string]$Label, $Choices, [st
 	$editor.Name           = $Name
 	$editor.AccessibleName = $Label
 	$editor.DropDownStyle  = 'DropDownList'
+	# Measure the native height at the current DPI instead of reusing the last row height.
+	$editor.AutoSize       = $true
 	$legacy                = $null
 
 	if ( $SavedValue ) {
@@ -358,6 +360,114 @@ function Set-UiWorkspacePreference ( $Control, [ValidateSet('KeepWarm', 'StopAge
 	}
 }
 
+function New-UiResourceGroup ( $Page, [string] $Name, [string] $Title ) {
+
+	$group                = [Windows.Forms.TableLayoutPanel]::new()
+	$group.Name           = $Name
+	$group.AccessibleRole = 'Grouping'
+	$group.AccessibleName = $Title
+	$group.BorderStyle    = 'FixedSingle'
+	$group.Dock           = 'Fill'
+	$group.AutoSize       = $true
+	$group.AutoSizeMode   = 'GrowAndShrink'
+	$group.ColumnCount    = 1
+	[void] $group.ColumnStyles.Add( [Windows.Forms.ColumnStyle]::new( 'Percent', 100 ) )
+	Add-UiLine $Page $group
+	$heading      = [AgentsWSL.SectionHeading]::new()
+	$heading.Name = $Name + 'Title'
+	$heading.Text = $Title
+	Add-UiLine $group $heading
+
+	return $group
+}
+
+function Set-UiResourceColumns ( $Page ) {
+
+	# Match the two chart columns. Stack both settings groups when text grows
+	# or the window narrows, without moving focus or recreating the editors.
+	$charts      = $Page.Controls['ResourceCharts']
+	$limits      = $Page.Controls['ResourceLimits']
+	$preferences = $Page.Controls['WorkspacePreferences']
+	$paired      = $charts.SideBySide( $Page.ClientSize.Width )
+	$gap         = if ( $paired ) { $charts.Gap } else { 0 }
+	$column      = [int]$paired
+
+	if ( $Page.GetColumn( $preferences ) -eq $column -and
+		$limits.Margin.Right + $preferences.Margin.Left -eq $gap ) { return }
+
+	$Page.SuspendLayout()
+	try {
+		$inset = [int][Math]::Floor( $gap / 2 )
+		$limits.Margin      = [Windows.Forms.Padding]::new( 0, $limits.Margin.Top, $inset, 0 )
+		$preferences.Margin = [Windows.Forms.Padding]::new( $gap - $inset, $preferences.Margin.Top, 0, 0 )
+		$Page.SetColumnSpan( $limits, 2 - $column )
+		$Page.SetColumnSpan( $preferences, 2 - $column )
+		$Page.SetCellPosition( $preferences, [Windows.Forms.TableLayoutPanelCellPosition]::new( $column, 2 - $column ) )
+	} finally {
+		$Page.ResumeLayout( $true )
+	}
+}
+
+function Set-UiResourceLayout ( $Page, [int] $Dpi ) {
+
+	$scale       = [Math]::Max( 96, $Dpi ) / 96.0
+	$limits      = $Page.Controls['ResourceLimits']
+	$preferences = $Page.Controls['WorkspacePreferences']
+	$outer       = [int]( 16 * $scale )
+	$horizontal  = [int]( 20 * $scale )
+	$gap         = [int]( 4 * $scale )
+	$inset       = [int]( [AgentsWSL.ResourceCheckBox]::CaptionInset * $scale )
+
+	# Rebuild from logical measurements. Repeatedly scaling the last monitor's
+	# rounded margins gradually separates hints from their controls.
+	$Page.SuspendLayout()
+	$limits.SuspendLayout()
+	$preferences.SuspendLayout()
+
+	try {
+		foreach ( $group in $limits, $preferences ) {
+			$group.Padding  = [Windows.Forms.Padding]::new( $horizontal, $outer, $horizontal, $outer )
+			$group.Margin   = [Windows.Forms.Padding]::new( 0, [int]( 24 * $scale ), 0, 0 )
+			$heading        = $group.Controls[$group.Name + 'Title']
+			$heading.Margin = [Windows.Forms.Padding]::new( 0, 0, 0, [int]( 6 * $scale ) )
+		}
+		$limits.Controls['LimitsScope'].Margin = [Windows.Forms.Padding]::new( 0, 0, 0, $outer )
+		$editors = @( $limits.Controls['ProcessorLimit'], $limits.Controls['MemoryLimit'] )
+		$width   = [int]( 224 * $scale )
+
+		foreach ( $editor in $editors ) {
+			# Numeric choices are shorter than the default and any legacy entry.
+			foreach ( $caption in $editor.Items[0], $editor.Tag.Legacy ) {
+				if ( -not $caption ) { continue }
+				$text  = [Windows.Forms.TextRenderer]::MeasureText( $caption, $editor.Font )
+				$width = [Math]::Max( $width, $text.Width + 2 * $editor.Font.Height )
+			}
+		}
+
+		foreach ( $editor in $editors ) {
+			$row = $limits.GetRow( $editor )
+			$limits.GetControlFromPosition( 0, $row - 1 ).Margin = [Windows.Forms.Padding]::new( 0, 0, 0, $gap )
+			$editor.Width = $width
+			$limits.GetControlFromPosition( 0, $row + 1 ).Margin = [Windows.Forms.Padding]::new( 0, $gap, 0, $outer )
+		}
+
+		foreach ( $control in $preferences.Controls ) {
+			if ( $control -is [AgentsWSL.ResourceCheckBox] ) {
+				$top = if ( $control.Name -eq 'StartAtSignIn' ) { 0 } else { [int]( 12 * $scale ) }
+				$control.Margin = [Windows.Forms.Padding]::new( 0, $top, 0, 0 )
+			} elseif ( $control.Name.EndsWith( 'Hint' ) ) {
+				$control.Margin      = [Windows.Forms.Padding]::new( $inset, [int]( 2 * $scale ), 0, 0 )
+				$control.MaximumSize = [Drawing.Size]::new( [int]( 560 * $scale ), 0 )
+			}
+		}
+		Set-UiResourceColumns $Page
+	} finally {
+		$preferences.ResumeLayout( $true )
+		$limits.ResumeLayout( $true )
+		$Page.ResumeLayout( $true )
+	}
+}
+
 function New-UiResourcePage {
 
 	$page = New-UiPage 'WSL resources'
@@ -387,45 +497,11 @@ function New-UiResourcePage {
 		$script:resourceCharts.AutoSizeMode = 'GrowAndShrink'
 		Add-UiLine $page $script:resourceCharts -Fill
 
-		$limits                = New-Object Windows.Forms.TableLayoutPanel
-		$limits.Name           = 'ResourceLimits'
-		$limits.AccessibleRole = 'Grouping'
-		$limits.AccessibleName = 'WSL 2 resource limits'
-		$limits.BorderStyle    = 'FixedSingle'
-		$limits.Padding        = [Windows.Forms.Padding]::new(20, 16, 20, 16)
-		$limits.Margin         = [Windows.Forms.Padding]::new(0, 16, 0, 0)
-		$limits.Dock           = 'Top'
-		$limits.AutoSize       = $true
-		$limits.AutoSizeMode   = 'GrowAndShrink'
-		$limits.ColumnCount    = 2
-		# Size both native inputs from the same column at every monitor scale.
-		[void]$limits.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('AutoSize'))
-		[void]$limits.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent', 100))
-		Add-UiLine $page $limits
-		$heading        = New-UiLabel $limits.AccessibleName
-		$heading.Name   = 'ResourceLimitsTitle'
-		$heading.Margin = [Windows.Forms.Padding]::new(0, 0, 0, 6)
-		Add-UiLine $limits $heading
-		$limits.SetColumnSpan($heading, 2)
-		$setHeadingFont = {
-			param($sender, $eventArgs)
-			$title      = $sender.Controls['ResourceLimitsTitle']
-			$oldFont    = $title.Tag
-			$title.Tag  = [Drawing.Font]::new($sender.Font, [Drawing.FontStyle]::Bold)
-			$title.Font = $title.Tag
-
-			if ( $oldFont ) {
-				$oldFont.Dispose()
-			}
-		}
-		& $setHeadingFont $limits
-		$limits.Add_FontChanged($setHeadingFont)
-		$heading.Add_Disposed({ param($sender, $eventArgs) $sender.Tag.Dispose() })
-		$description        = New-UiLabel 'These limits apply to all WSL 2 distributions for this Windows account.'
-		$description.Dock   = 'Fill'
-		$description.Margin = [Windows.Forms.Padding]::new(0, 0, 0, 16)
+		$limits           = New-UiResourceGroup $page 'ResourceLimits' 'WSL 2 resource limits'
+		$description      = New-UiLabel 'Applies to all WSL 2 distros on this account.'
+		$description.Name = 'LimitsScope'
+		$description.Dock = 'Fill'
 		Add-UiLine $limits $description
-		$limits.SetColumnSpan($description, 2)
 
 		$script:processors    = New-UiCpuLimitEditor (Get-UiProcessorCount) $script:config.Processors
 		$script:memory        = New-UiMemoryLimitEditor (Get-UiHostMemoryBytes) $script:config.Memory
@@ -438,48 +514,37 @@ function New-UiResourcePage {
 			$label             = New-UiLabel $field.Label
 			$label.UseMnemonic = $true
 			$label.TabIndex    = $limits.Controls.Count
-			$label.Margin      = [Windows.Forms.Padding]::new(0, 0, 0, 4)
 			Add-UiLine $limits $label
-			$limits.SetColumnSpan($label, 2)
-			$field.Control.TabIndex    = $limits.Controls.Count
-			$field.Control.Margin      = [Windows.Forms.Padding]::Empty
-			$field.Control.Dock        = 'Top'
-			$captionWidth              = [Windows.Forms.TextRenderer]::MeasureText($field.Control.Items[0], $script:uiFont).Width
-			$field.Control.MinimumSize = [Drawing.Size]::new(($captionWidth + 2 * $script:uiFont.Height), 0)
+			$field.Control.TabIndex = $limits.Controls.Count
+			$field.Control.Margin   = [Windows.Forms.Padding]::Empty
+			$field.Control.Anchor   = 'Left'
 			Add-UiLine $limits $field.Control
 			$hint        = New-UiLabel $field.Hint
 			$hint.Dock   = 'Fill'
-			$hint.Margin = [Windows.Forms.Padding]::new(0, 4, 0, 16)
 			Add-UiLine $limits $hint
-			$limits.SetColumnSpan($hint, 2)
 		}
 		Set-UiSettingHelp $script:processors 'The WSL default provides one virtual CPU per Windows logical processor (hardware thread). Choose a count to set a fixed limit.'
 		Set-UiSettingHelp $script:memory "WSL takes memory as needed, up to this limit. Default is half of Windows RAM. $memoryRecommendation"
 		$script:shutdown          = New-UiButton 'Apply limits and shut down WSL' 'ApplyResourceLimits'
 		$script:shutdown.TabIndex = $limits.Controls.Count
-		$script:shutdown.Anchor   = 'Left'
+		$script:shutdown.Anchor   = 'Top, Left'
 		$script:shutdown.Margin   = [Windows.Forms.Padding]::Empty
 		$script:shutdown.Add_Click({ Apply-UiLimits })
 		Add-UiLine $limits $script:shutdown
-		$limits.SetColumnSpan($script:shutdown, 2)
 
-		# WinForms scales these logical margins with the page. A startup font
-		# height is already in device pixels and would be scaled twice.
-		$captionInset                  = [AgentsWSL.ResourceCheckBox]::CaptionInset
+		$preferences                   = New-UiResourceGroup $page 'WorkspacePreferences' 'App and workspace'
 		$script:signInControl          = [AgentsWSL.ResourceCheckBox]::new()
 		$script:signInControl.Name     = 'StartAtSignIn'
 		$script:signInControl.Text     = 'Start AgentSubSystem when I sign in'
 		$script:signInControl.AutoSize = $true
 		$script:signInControl.Anchor   = 'Left'
-		$script:signInControl.Margin   = [Windows.Forms.Padding]::new(0, 16, 0, 0)
 		Set-UiSettingHelp $script:signInControl 'Windows starts the tray app for this account. You can also manage it in Settings > Apps > Startup.'
 		$script:signInControl.Add_Click({ param($sender, $eventArgs) Set-UiSignIn $sender })
-		Add-UiLine $page $script:signInControl
+		Add-UiLine $preferences $script:signInControl
 		$script:signInHint        = New-UiLabel 'Open in the system tray without starting WSL.'
 		$script:signInHint.Name   = 'SignInHint'
 		$script:signInHint.Dock   = 'Fill'
-		$script:signInHint.Margin = [Windows.Forms.Padding]::new( $captionInset, 2, 0, 0 )
-		Add-UiLine $page $script:signInHint
+		Add-UiLine $preferences $script:signInHint
 		# Re-read Windows changes after returning from Settings, without polling.
 		$script:signInControl.Add_VisibleChanged({ Update-UiSignIn })
 		$script:form.Add_Activated({ Update-UiSignIn })
@@ -488,33 +553,29 @@ function New-UiResourcePage {
 		$keepWarm.Name     = 'KeepWarm'
 		$keepWarm.AutoSize = $true
 		$keepWarm.Anchor   = 'Left'
-		$keepWarm.Margin   = [Windows.Forms.Padding]::new(0, 12, 0, 0)
 		$keepWarm.Text     = 'Start the agents distro in the background'
 		Set-UiSettingHelp $keepWarm 'Opening Home or the tray menu starts the distro and checks folder access. After you leave Home and close the tray menu, the launcher releases its connection after five idle minutes.'
 		$keepWarm.Checked = [bool]$script:config['KeepWarm']
 		$keepWarm.Add_Click({ param($sender, $eventArgs) Set-UiWorkspacePreference $sender 'KeepWarm' })
-		Add-UiLine $page $keepWarm
+		Add-UiLine $preferences $keepWarm
 		$trigger        = New-UiLabel 'Opening Home or the tray menu prepares the distro for faster launches.'
 		$trigger.Name   = 'KeepWarmHint'
 		$trigger.Dock   = 'Fill'
-		$trigger.Margin = [Windows.Forms.Padding]::new( $captionInset, 2, 0, 0 )
-		Add-UiLine $page $trigger
+		Add-UiLine $preferences $trigger
 
 		$stopOnExit          = [AgentsWSL.ResourceCheckBox]::new()
 		$stopOnExit.Name     = 'StopAgentsOnExit'
 		$stopOnExit.Text     = 'Stop agents on exit'
 		$stopOnExit.AutoSize = $true
 		$stopOnExit.Anchor   = 'Left'
-		$stopOnExit.Margin   = [Windows.Forms.Padding]::new(0, 12, 0, 0)
 		$stopOnExit.Checked  = Test-AgentsStopOnExit $script:config
 		Set-UiSettingHelp $stopOnExit 'Choosing Exit from the tray stops only the agents distro, ending its tasks and SSH sessions. Closing the window hides it and keeps sessions running.'
 		$stopOnExit.Add_Click({ param($sender, $eventArgs) Set-UiWorkspacePreference $sender 'StopAgentsOnExit' })
-		Add-UiLine $page $stopOnExit
+		Add-UiLine $preferences $stopOnExit
 		$exitHint        = New-UiLabel 'Exit from the tray ends tasks and SSH sessions in agents.'
 		$exitHint.Name   = 'StopAgentsOnExitHint'
 		$exitHint.Dock   = 'Fill'
-		$exitHint.Margin = [Windows.Forms.Padding]::new( $captionInset, 2, 0, 0 )
-		Add-UiLine $page $exitHint
+		Add-UiLine $preferences $exitHint
 
 		$sleepAdvice = 'Linux GUI apps can keep Windows and your monitor awake. Turn this on to save energy and reduce the risk of OLED burn-in.'
 		$script:headlessControl          = [AgentsWSL.ResourceCheckBox]::new()
@@ -522,16 +583,33 @@ function New-UiResourcePage {
 		$script:headlessControl.Text     = 'Run agents without Linux GUI apps'
 		$script:headlessControl.AutoSize = $true
 		$script:headlessControl.Anchor   = 'Left'
-		$script:headlessControl.Margin   = [Windows.Forms.Padding]::new(0, 12, 0, 0)
 		$script:headlessControl.Checked  = Test-AgentsHeadless $script:config
 		Set-UiSettingHelp $script:headlessControl "$sleepAdvice Applies only to agents on its next start. Windows IDEs over SSH and command-line apps remain available."
 		$script:headlessControl.Add_Click({ param($sender, $eventArgs) Start-UiDisplayModeChange $sender })
-		Add-UiLine $page $script:headlessControl
+		Add-UiLine $preferences $script:headlessControl
 		$headlessHint        = New-UiLabel $sleepAdvice
 		$headlessHint.Name   = 'HeadlessHint'
 		$headlessHint.Dock   = 'Fill'
-		$headlessHint.Margin = [Windows.Forms.Padding]::new( $captionInset, 2, 0, 8 )
-		Add-UiLine $page $headlessHint
+		Add-UiLine $preferences $headlessHint
+
+		$page.ColumnCount = 2
+		$page.ColumnStyles[0].Width = 50
+		[void]$page.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent', 50))
+		$page.SetColumnSpan($script:resourceCharts, 2)
+		$page.SetColumnSpan($limits, 2)
+		$page.SetColumnSpan($preferences, 2)
+		Set-UiResourceLayout $page 96
+		$page.Add_SizeChanged({ param($sender, $eventArgs) Set-UiResourceColumns $sender })
+		$page.Add_FontChanged({ param($sender, $eventArgs) Set-UiResourceColumns $sender })
+
+		if ( $script:form -is [AgentsWSL.MonitorAwareForm] ) {
+			$fit = {
+				param( $sender, $eventArgs )
+				Set-UiResourceLayout $script:resourceCharts.Parent $sender.MonitorDpi
+			}
+			$script:form.Add_Load( $fit )
+			$script:form.Add_MonitorMetricsChanged( $fit )
+		}
 	} finally {
 		$page.ResumeLayout($true)
 	}

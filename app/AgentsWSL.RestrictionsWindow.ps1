@@ -66,7 +66,7 @@ function New-UiRestrictionRow {
 	$row.AutoSize       = $true
 	$row.AutoSizeMode   = 'GrowAndShrink'
 	$row.ColumnCount    = 1
-	$row.Margin         = [Windows.Forms.Padding]::new( 0, 0, 0, 12 )
+	$row.Margin         = [Windows.Forms.Padding]::Empty
 	[void] $row.ColumnStyles.Add( [Windows.Forms.ColumnStyle]::new( 'Percent', 100 ) )
 	$box                       = [AgentsWSL.ThemeCheckBox]::new()
 	$box.Name                  = $Name
@@ -84,18 +84,110 @@ function New-UiRestrictionRow {
 	if ( $Help ) {
 		$commandList        = New-UiLabel $Help
 		$commandList.Dock   = 'Top'
-		$commandList.Margin = [Windows.Forms.Padding]::new( 21, 2, 0, 0 )
+		$commandList.Margin = [Windows.Forms.Padding]::new( 16, 4, 0, 0 )
 		Add-UiLine $row $commandList
 	}
 
 	$summary                = New-UiLabel $Description
 	$summary.AccessibleName = $Title + ' description'
 	$summary.Dock           = 'Top'
-	$summary.Margin         = [Windows.Forms.Padding]::new( 21, 4, 0, 0 )
+	$summary.Margin         = [Windows.Forms.Padding]::new( 16, 2, 0, 0 )
 	Add-UiLine $row $summary
 	$row.Tag = @{ Box = $box; Feedback = $summary; Commands = $commandList }
 
 	return $row
+}
+
+function Update-UiAgentPermissions ($State) {
+
+	$mode = Get-AgentsPermissionMode $State.Config
+	# Older builds offered Customize with an empty network checkbox.
+	# Its effective policy is the same as using the app's own settings.
+	if ( $mode -ceq 'Custom' -and ( $State.Config['AgentNetwork'] -isnot [bool] -or -not $State.Config['AgentNetwork'] ) ) {
+		$mode = 'Application'
+	}
+
+	$State.Updating = $true
+	try {
+		$State.Choices[$mode].Checked = $true
+	} finally {
+		$State.Updating = $false
+	}
+}
+
+function Add-UiAgentPermissions ( $List ) {
+
+	$title        = [AgentsWSL.SectionHeading]::new()
+	$title.Text   = 'Agent permissions'
+	$title.Margin = [Windows.Forms.Padding]::new( 0, 24, 0, 4 )
+	Add-UiLine $List $title
+	$scope        = New-UiLabel 'Applies to all workspaces. Linked projects follow Folder access.'
+	$scope.Name   = 'PermissionScope'
+	$scope.Dock   = 'Top'
+	$scope.Margin = [Windows.Forms.Padding]::new( 0, 0, 0, 12 )
+	Add-UiLine $List $scope
+
+	# Keep all three radio buttons in one native group for arrow-key navigation.
+	$group                = [Windows.Forms.TableLayoutPanel]::new()
+	$group.Name           = 'AgentPermissionMode'
+	$group.AccessibleName = $title.Text
+	$group.AccessibleRole = 'Grouping'
+	$group.Dock           = 'Top'
+	$group.AutoSize       = $true
+	$group.AutoSizeMode   = 'GrowAndShrink'
+	$group.ColumnCount    = 1
+	$group.Margin         = [Windows.Forms.Padding]::Empty
+	[void] $group.ColumnStyles.Add( [Windows.Forms.ColumnStyle]::new( 'Percent', 100 ) )
+	Add-UiLine $List $group
+
+	$choices = [ordered]@{
+		Inherit     = @( 'Inherit Windows settings', 'Use compatible network and approval settings from Windows.' )
+		Application = @( 'Use Linux app settings', 'Let each app in WSL handle network access and approvals.' )
+		Custom      = @( 'Allow network access', 'Enable DNS, downloads, uploads and local previews in compatible apps.' )
+	}
+	$state = @{ Config = $script:config; Choices = @{}; Group = $group; Heading = $title; Scope = $scope; Updating = $false }
+
+	foreach ( $mode in $choices.Keys ) {
+		$choice                       = [Windows.Forms.RadioButton]::new()
+		$choice.Name                  = 'Permission' + $mode
+		$choice.Tag                   = $mode
+		$choice.Text                  = $choices[$mode][0]
+		$choice.AccessibleName        = $choice.Text
+		$choice.AccessibleDescription = $choices[$mode][1]
+		$choice.AutoSize              = $true
+		$choice.Dock                  = 'Top'
+		$choice.Margin                = [Windows.Forms.Padding]::Empty
+		Add-UiLine $group $choice
+		$state.Choices[$mode] = $choice
+
+		$info        = New-UiLabel $choice.AccessibleDescription
+		$info.Name   = $choice.Name + 'Help'
+		$info.Dock   = 'Top'
+		$gap         = if ( $mode -ceq 'Custom' ) { 0 } else { 12 }
+		$info.Margin = [Windows.Forms.Padding]::new( 16, 2, 0, $gap )
+		Add-UiLine $group $info
+	}
+	Update-UiAgentPermissions $state
+
+	$change = {
+		param( $sender, $eventArgs )
+
+		if ( -not $sender.Checked -or -not $script:restrictionsDialog ) { return }
+		$state = $script:restrictionsDialog.Tag.Permissions
+		if ( $state.Updating ) { return }
+
+		try {
+			$state.Config = Set-UiAgentPermissions $state.Config $sender.Tag ( $sender.Tag -ceq 'Custom' )
+		} catch {
+			Update-UiAgentPermissions $state
+			Show-UiError $_.Exception.Message -Failure $_ -Operation 'Change agent permissions' -Owner $script:restrictionsDialog
+		}
+	}
+
+	foreach ( $choice in $state.Choices.Values ) {
+		$choice.Add_CheckedChanged( $change )
+	}
+	return $state
 }
 
 function Update-UiRestrictionsDialog {
@@ -216,15 +308,73 @@ function Complete-UiRestrictionWorker ($Action, $Report, [string]$Failure, [stri
 	}
 }
 
+function Set-UiRestrictionStatusSize ( $State ) {
+
+	# Reserve the wrapped explanation while a shorter progress message is
+	# visible. Wide dialogs only need a single line.
+	$label = $State.Feedback
+	$width = $label.Parent.ClientSize.Width - $label.Margin.Horizontal
+	if ( $width -le 0 ) { return }
+	$space = [Drawing.Size]::new( $width, [int]::MaxValue )
+	$flags = [Windows.Forms.TextFormatFlags]::WordBreak -bor [Windows.Forms.TextFormatFlags]::NoPrefix
+	$size = [Windows.Forms.TextRenderer]::MeasureText( $State.Purpose, $label.Font, $space, $flags )
+	$label.MinimumSize = [Drawing.Size]::new( 0, $size.Height )
+}
+
+function Set-UiRestrictionLayout ( $Dialog, [Drawing.Rectangle] $WorkingArea ) {
+
+	$state    = $Dialog.Tag
+	$list     = $state.List
+	$layout   = $list.Parent.Parent
+	$footer   = $Dialog.CancelButton.Parent
+	$editor   = $state.Editor
+	$frame    = $Dialog.Size - $Dialog.ClientSize
+	$outer    = $layout.Padding.Horizontal + $frame.Width
+	$scale    = $Dialog.MonitorDpi / 96.0
+	$line     = $Dialog.Font.Height
+	$minWidth = [Math]::Max( $footer.PreferredSize.Width, [int]( 304 * $scale ) ) + $outer
+	$width    = if ( $state.Resized ) { $Dialog.Width } else { [int]( 584 * $scale ) + $frame.Width }
+	$width    = [Math]::Min( $WorkingArea.Width, [Math]::Max( $minWidth, $width ) )
+	$space    = [Drawing.Size]::new( [Math]::Max( 1, $width - $outer ), 0 )
+	$fixed    = $frame.Height + $layout.Padding.Vertical + $footer.PreferredSize.Height + $footer.Margin.Vertical
+
+	# Use the new monitor's font metrics, never the previously scaled height.
+	# The editor takes spare height and the body scrolls only below its minimum.
+	$state.Fitting = $true
+	try {
+		$Dialog.MinimumSize = [Drawing.Size]::new(
+			[Math]::Min( $WorkingArea.Width, $minWidth ),
+			[Math]::Min( $WorkingArea.Height, $fixed + 4 * $line )
+		)
+		$Dialog.Width = $width
+		$list.MinimumSize = [Drawing.Size]::Empty
+		$editor.MinimumSize = [Drawing.Size]::new( 0, $editor.PreferredHeight + 4 * $line )
+		$editor.Height = $editor.MinimumSize.Height
+		Set-UiRestrictionStatusSize $state
+		$height = if ( $state.Resized ) {
+			$Dialog.Height
+		} else {
+			$fixed + $list.GetPreferredSize( $space ).Height + 2 * $line
+		}
+		$Dialog.Height = [Math]::Min( $WorkingArea.Height, $height )
+		$Dialog.Left = [Math]::Max( $WorkingArea.Left, [Math]::Min( $Dialog.Left, $WorkingArea.Right - $Dialog.Width ) )
+		$Dialog.Top  = [Math]::Max( $WorkingArea.Top, [Math]::Min( $Dialog.Top, $WorkingArea.Bottom - $Dialog.Height ) )
+	} finally {
+		$state.Fitting = $false
+	}
+	$list.MinimumSize = [Drawing.Size]::new( 0, $list.Parent.ClientSize.Height )
+}
+
 function Show-UiRestrictionsDialog {
 
 	$dialog = [AgentsWSL.MonitorAwareForm]::new()
 
 	try {
+		# Scale the complete tree once, including margins and footer buttons.
+		$dialog.SuspendLayout()
 		Initialize-UiHomeDialog $dialog 'Restrictions'
 		$dialog.Name        = 'Restrictions'
-		$dialog.ClientSize  = [Drawing.Size]::new( 464, 420 )
-		$dialog.MinimumSize = [Drawing.Size]::new( 304, 166 )
+		$dialog.ClientSize  = [Drawing.Size]::new( 584, 560 )
 		$layout              = New-UiHomeDialogLayout
 		$viewport            = [Windows.Forms.Panel]::new()
 		$viewport.Dock       = 'Fill'
@@ -240,26 +390,26 @@ function Show-UiRestrictionsDialog {
 		$list.ColumnCount  = 1
 		[void] $list.ColumnStyles.Add( [Windows.Forms.ColumnStyle]::new( 'Percent', 100 ) )
 		$viewport.Controls.Add($list)
-		$heading        = New-UiLabel 'Version control'
-		$heading.Font   = [Drawing.Font]::new( $dialog.Font, [Drawing.FontStyle]::Bold )
+		$heading        = [AgentsWSL.SectionHeading]::new()
+		$heading.Text   = 'Version control'
 		$heading.Margin = [Windows.Forms.Padding]::new( 0, 0, 0, 8 )
-		$heading.Add_Disposed({ param( $sender, $eventArgs ) $sender.Font.Dispose() })
 		Add-UiLine $list $heading
 		$help = 'Blocks direct use of commit, merge, rebase, cherry-pick, revert, am and push.'
-		$purpose = 'Also adds a rule asking agents to leave these commands to you.'
+		$purpose = 'Adds this rule to agent instructions. Read-only checks still work.'
 		$git = New-UiRestrictionRow 'RestrictGitCommands' 'Restrict Git commands' $purpose $help
 		Add-UiLine $list $git
 		$box                             = $git.Tag.Box
 		$git.Tag.Feedback.Name           = 'RestrictionStatus'
 		$git.Tag.Feedback.AccessibleName = 'Git restriction status'
 		$git.Tag.Commands.Name           = 'RestrictedCommands'
-		$title        = New-UiLabel 'Agent instructions'
-		$title.Font   = $heading.Font
-		$title.Margin = [Windows.Forms.Padding]::new( 0, 4, 0, 4 )
+		$permissions = Add-UiAgentPermissions $list
+		$title        = [AgentsWSL.SectionHeading]::new()
+		$title.Text   = 'Agent instructions'
+		$title.Margin = [Windows.Forms.Padding]::new( 0, 24, 0, 4 )
 		Add-UiLine $list $title
-		$hint = New-UiLabel 'Write instructions for new agent chats.'
+		$hint = New-UiLabel 'Saved instructions apply to new chats.'
 		$hint.Dock = 'Top'
-		$hint.Margin = [Windows.Forms.Padding]::new( 0, 0, 0, 8 )
+		$hint.Margin = [Windows.Forms.Padding]::new( 0, 0, 0, 12 )
 		Add-UiLine $list $hint
 		$editor = [Windows.Forms.TextBox]::new()
 		$editor.Name                  = 'AgentInstructions'
@@ -268,14 +418,14 @@ function Show-UiRestrictionsDialog {
 		$editor.Multiline             = $true
 		$editor.AcceptsReturn         = $true
 		$editor.ScrollBars            = 'Vertical'
-		$editor.Dock                  = 'Top'
-		$editor.Height                = 6 * $dialog.Font.Height
+		$editor.Dock                  = 'Fill'
 		$editor.MaxLength             = 8192
 		$editor.Margin                = [Windows.Forms.Padding]::Empty
 		$savedText = ([string](Get-AgentsInstructionText -ConfigPath $script:configPath)) -replace '\r?\n', [Environment]::NewLine
 		$editor.Text = if ( $script:softwareJob -and $script:softwareJob.Action -eq 'Instructions' ) { $script:softwareJob.Entry } else { $savedText }
-		Add-UiLine $list $editor
+		Add-UiLine $list $editor -Fill
 		$actions                         = New-UiHomeDialogActions
+		$actions.Margin                  = [Windows.Forms.Padding]::new( 0, 16, 0, 0 )
 		$close                           = New-UiButton 'Close' 'CloseRestrictions'
 		$close.DialogResult              = 'Cancel'
 		Set-UiHomeDialogActionStyle $close -Trailing
@@ -289,7 +439,11 @@ function Show-UiRestrictionsDialog {
 		$dialog.Tag          = @{
 			Purpose = $purpose; List = $list; Box = $box; Feedback = $git.Tag.Feedback; Commands = $git.Tag.Commands
 			NeedsRead = $true; Value = $null; Owner = [guid]::Empty; Message = ''
-			Editor = $editor; SavedText = $savedText; Save = $save
+			Editor = $editor; SavedText = $savedText; Save = $save; Permissions = $permissions
+			Fitting = $false; Resized = $false
+			Headings = @( $heading, $permissions.Heading, $title )
+			Descriptions = @( $git.Tag.Commands, $git.Tag.Feedback, $permissions.Scope, $hint ) +
+				@( $permissions.Group.Controls | Where-Object { $_ -is [Windows.Forms.Label] } )
 		}
 		Initialize-UiRestrictionState $dialog.Tag
 		$script:restrictionsDialog = $dialog
@@ -335,25 +489,31 @@ function Show-UiRestrictionsDialog {
 
 		$fit = {
 			param( $owner, $eventArgs )
-			$state       = $owner.Tag
-			$list        = $state.List
-			$layout      = $list.Parent.Parent
-			$area        = [Windows.Forms.Screen]::GetWorkingArea( $owner )
-			$owner.Width = [Math]::Min( $owner.Width, $area.Width )
-			$space = [Drawing.Size]::new( [Math]::Max( 1, $owner.ClientSize.Width - $layout.Padding.Horizontal ), 0 )
-			# Keep the command list and Close button stationary during a change.
-			$state.Feedback.MinimumSize = [Drawing.Size]::new( 0, 2 * $owner.Font.Height + 2 )
-			$height = $list.GetPreferredSize( $space ).Height
-			$actions = $owner.CancelButton.Parent
-			$height += $actions.GetPreferredSize( $space ).Height + $actions.Margin.Vertical + $layout.Padding.Vertical
-			$owner.Height = [Math]::Min( $area.Height, $height + $owner.Height - $owner.ClientSize.Height )
-			$owner.Left = [Math]::Max( $area.Left, [Math]::Min( $owner.Left, $area.Right - $owner.Width ) )
-			$owner.Top  = [Math]::Max( $area.Top, [Math]::Min( $owner.Top, $area.Bottom - $owner.Height ) )
+			Set-UiRestrictionLayout $owner ( [Windows.Forms.Screen]::GetWorkingArea( $owner ) )
 		}
-		$dialog.Add_Load($fit)
-		$dialog.Add_MonitorMetricsChanged($fit)
+		$dialog.Add_Load( $fit )
+		$dialog.Add_MonitorMetricsChanging({ param( $owner, $eventArgs ) $owner.Tag.Fitting = $true })
+		$dialog.Add_MonitorMetricsChanged( $fit )
+		$dialog.Add_ResizeBegin({ param( $owner, $eventArgs ) $owner.Tag.ResizeStart = $owner.Size })
+		$dialog.Add_ResizeEnd({
+			param( $owner, $eventArgs )
+			if ( $owner.Size -ne $owner.Tag.ResizeStart ) { $owner.Tag.Resized = $true }
+		})
+		$git.Add_ClientSizeChanged({
+			param( $sender, $eventArgs )
+			$state = $sender.FindForm().Tag
+			if ( $state -and -not $state.Fitting ) { Set-UiRestrictionStatusSize $state }
+		})
+		$viewport.Add_ClientSizeChanged({
+			param( $sender, $eventArgs )
+			$state = $sender.FindForm().Tag
+			if ( $state -and -not $state.Fitting ) {
+				$state.List.MinimumSize = [Drawing.Size]::new( 0, $sender.ClientSize.Height )
+			}
+		})
 		$dialog.Add_Shown({ Update-UiRestrictionsDialog })
 		Set-UiHomeDialogTheme ((Get-UiThemeMode) -eq 'Dark')
+		$dialog.ResumeLayout( $true )
 		[void]$dialog.ShowDialog($script:form)
 	} finally {
 		$script:restrictionsDialog = $null

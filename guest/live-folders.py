@@ -9,6 +9,7 @@ import ctypes
 import hashlib
 import json
 import os
+import queue
 import re
 import runpy
 import secrets
@@ -48,6 +49,8 @@ PREVIOUS_SCANNER = '19beb1678ba07ffbaa1c69bb6b1474d274ff7b1a9fc25982a9a106cb0899
 ADD_ONLY_SCANNER = '20fa4b975aa8a17710cd4a45673edcf5c1a997db3b226ad95e2c3c88c872cd2c'
 # The 1.0.1 scanner already uses the same scoped locks, without progress output.
 SCOPED_SCANNER = '83863d154d44835308f37bc16b5217cc3720ee2f5813710ea41a04bb9b269ad8'
+# The previous progress scanner uses the same receipts and per-root locks.
+PROGRESS_SCANNER = 'f5f98c40b8ea004d74c7be826003e3f6ce82248e6275254043b3d1791095e918'
 
 
 class RestartRequired(Exception):
@@ -71,10 +74,16 @@ def yield_if_requested():
         raise NewerRequestWaiting()
 
 
-def scan_unpublished(scanner, target, cancelled, index):
+def scan_reader_limit():
+    """Reserve two logical CPUs from the set available to this WSL process."""
+    available = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count()
+    return max(1, min(16, (available or 1) - 2))
+
+
+def scan_unpublished(scanner, target, cancelled, index, readers):
     # Only the private scanner and its children may be interrupted. The caller
     # still owns the staging mounts and the publication lock during cleanup.
-    env = dict(os.environ, AGENTSWSL_SCAN_PROGRESS='1')
+    env = dict(os.environ, AGENTSWSL_SCAN_PROGRESS='1', AGENTSWSL_SCAN_READERS=str(readers))
     with subprocess.Popen([scanner, '--stage', target], start_new_session=True,
                           stdout=subprocess.PIPE, env=env) as process:
         count = reported = 0
@@ -505,7 +514,7 @@ def verify_previous(old_table, old_roots, globs, scanner, verifier, *, changing=
             raise LiveChangeNeedsRestart('The previous mounts are unavailable or have no current boot receipt.') from None
         raise
     installed = SCANNER.read_bytes()
-    compatible = (PREVIOUS_SCANNER, ADD_ONLY_SCANNER, SCOPED_SCANNER)
+    compatible = (PREVIOUS_SCANNER, ADD_ONLY_SCANNER, SCOPED_SCANNER, PROGRESS_SCANNER)
     if ((installed != scanner and hashlib.sha256(installed).hexdigest() not in compatible)
             or VERIFIER.read_bytes() != verifier):
         raise HelperUpdateRequired()
@@ -521,6 +530,15 @@ def report_folder(index, phase, count=None):
 
 def stage_additions(stage, extra, scanner, globs):
     cancelled = threading.Event()
+    # Each folder has its own scanner process. Share one reader budget across
+    # the batch, including when a later folder finishes before the first.
+    budget = scan_reader_limit() if globs else 2
+    concurrent = min(2, budget, len(extra))
+    per_folder, remainder = divmod(budget, concurrent)
+    allocations = queue.SimpleQueue()
+
+    for slot in range(concurrent):
+        allocations.put(per_folder + (slot < remainder))
 
     def prepare(index, name, source, options):
         if cancelled.is_set():
@@ -545,7 +563,13 @@ def stage_additions(stage, extra, scanner, globs):
                 return None
             yield_if_requested()
             report_folder(index, 'Scanning')
-            scan_unpublished(scanner, target, cancelled, index)
+            readers = allocations.get_nowait()
+
+            try:
+                scan_unpublished(scanner, target, cancelled, index, readers)
+            finally:
+                allocations.put(readers)
+
             if cancelled.is_set():
                 return None
         report_folder(index, 'Verifying')
@@ -555,9 +579,8 @@ def stage_additions(stage, extra, scanner, globs):
         return index, name, target, [source, options, device]
 
     staged = []
-    # Each scanner already has four readers. Bound concurrent private scans
-    # and join every worker before the caller can publish or unmount anything.
-    with ThreadPoolExecutor(max_workers=2) as workers:
+    # Join every worker before the caller can publish or unmount anything.
+    with ThreadPoolExecutor(max_workers=concurrent) as workers:
         jobs = [workers.submit(prepare, index, name, *entry) for index, (name, entry) in enumerate(extra.items())]
         try:
             for job in as_completed(jobs):
@@ -866,7 +889,7 @@ def lock_scans(stack, changed, installed, scanner):
     try:
         stack.enter_context(publication_lock('/run/agentswsl-refresh.lock', wait=False))
     except BlockingIOError:
-        if installed != scanner and hashlib.sha256(installed).hexdigest() != SCOPED_SCANNER:
+        if installed != scanner and hashlib.sha256(installed).hexdigest() not in (SCOPED_SCANNER, PROGRESS_SCANNER):
             raise LiveChangeNeedsRestart('An earlier exclusion scanner is active.') from None
         try:
             with publication_lock('/run/agentswsl-scoped-refresh.lock', wait=False):

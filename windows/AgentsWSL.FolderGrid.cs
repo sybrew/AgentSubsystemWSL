@@ -110,6 +110,48 @@ namespace AgentsWSL {
 			base.OnDpiChanged( e );
 		}
 
+		protected override void OnLoad( EventArgs e ) {
+
+			// A dialog first shown on another monitor can start there without
+			// WM_DPICHANGED. Framework may still have laid it out at system DPI.
+			if ( AutoScaleMode == AutoScaleMode.Dpi && baselineFont == null && !managedTransition ) {
+				int initial = (int)Math.Round( CurrentAutoScaleDimensions.Width );
+
+				if ( initial >= 96 && MonitorDpi >= 96 && initial != MonitorDpi )
+					ScaleForMonitor( initial, MonitorDpi, null );
+			}
+			base.OnLoad( e );
+		}
+
+		private void ScaleForMonitor( int previous, int next, Rectangle? bounds ) {
+
+			if ( baselineFont == null ) {
+				baselineFont = (Font)Font.Clone();
+				baselineDpi  = previous;
+			}
+			SuspendLayout();
+
+			try {
+				float factor = (float)next / previous;
+				Scale( new SizeF( factor, factor ) );
+				Font old = scaledFont;
+				scaledFont = new Font(
+					baselineFont.FontFamily,
+					baselineFont.SizeInPoints * next / baselineDpi,
+					baselineFont.Style
+				);
+				Font = scaledFont;
+
+				if ( old != null )
+					old.Dispose();
+
+				if ( bounds.HasValue )
+					Bounds = bounds.Value;
+			} finally {
+				ResumeLayout( true );
+			}
+		}
+
 		protected override void WndProc( ref Message message ) {
 
 			if ( message.Msg != 0x02E0 || message.LParam == IntPtr.Zero ) {
@@ -127,10 +169,6 @@ namespace AgentsWSL {
 			}
 			var rect = (NativeRect)Marshal.PtrToStructure( message.LParam, typeof( NativeRect ) );
 
-			if ( baselineFont == null ) {
-				baselineFont = (Font)Font.Clone();
-				baselineDpi  = previous;
-			}
 			managedTransition = false;
 
 			if ( MonitorMetricsChanging != null )
@@ -138,32 +176,8 @@ namespace AgentsWSL {
 			MonitorDpi = next;
 			base.WndProc( ref message );
 
-			if ( !managedTransition && previous != next ) {
-				SuspendLayout();
-
-				try {
-					float factor = (float)next / previous;
-					Scale( new SizeF( factor, factor ) );
-					Font old = scaledFont;
-					scaledFont = new Font(
-						baselineFont.FontFamily,
-						baselineFont.SizeInPoints * next / baselineDpi,
-						baselineFont.Style
-					);
-					Font       = scaledFont;
-
-					if ( old != null )
-						old.Dispose();
-					Bounds = Rectangle.FromLTRB(
-						rect.Left,
-						rect.Top,
-						rect.Right,
-						rect.Bottom
-					);
-				} finally {
-					ResumeLayout( true );
-				}
-			}
+			if ( !managedTransition && previous != next )
+				ScaleForMonitor( previous, next, Rectangle.FromLTRB( rect.Left, rect.Top, rect.Right, rect.Bottom ) );
 
 			if ( MonitorMetricsChanged != null )
 				MonitorMetricsChanged( this, EventArgs.Empty );
@@ -337,6 +351,7 @@ namespace AgentsWSL {
 		private readonly ToolStripMenuItem copyItem = new ToolStripMenuItem();
 		private bool darkMode;
 		private int hotRow = -1;
+		private int pendingFirstRow = -1;
 		private DataGridViewRow editing;
 		private DataGridViewRow pressedSelector;
 
@@ -691,6 +706,39 @@ namespace AgentsWSL {
 			Columns.Add( column );
 		}
 
+		// A second scale change or a row rebuild can arrive before the folder
+		// tab is shown. Carry the original position through the whole change.
+		public int CaptureScrollPosition() {
+
+			int first = pendingFirstRow >= 0 ? pendingFirstRow : FirstDisplayedScrollingRowIndex;
+			pendingFirstRow = -1;
+
+			return first;
+		}
+
+		public void RestoreScrollPosition( int first ) {
+
+			pendingFirstRow = Math.Min( first, Rows.Count - 1 );
+			ApplyPendingScroll();
+		}
+
+		private void ApplyPendingScroll() {
+
+			// A hidden tab can have rows but no space below its column headers.
+			if ( pendingFirstRow < 0 || !IsHandleCreated || Disposing || IsDisposed || !Visible )
+				return;
+
+			if ( ClientSize.Height <= ColumnHeadersHeight || DisplayedRowCount( false ) == 0 )
+				return;
+
+			// Scrolling can trigger layout again. Consume the request first.
+			int first = pendingFirstRow;
+			pendingFirstRow = -1;
+
+			if ( first != FirstDisplayedScrollingRowIndex )
+				FirstDisplayedScrollingRowIndex = first;
+		}
+
 		public void UpdateMetrics( int dpi ) {
 
 			if ( Columns.Count < 5 ) return;
@@ -957,9 +1005,16 @@ namespace AgentsWSL {
 			SetEditorBounds();
 		}
 
+		protected override void OnVisibleChanged( EventArgs e ) {
+
+			base.OnVisibleChanged( e );
+			ApplyPendingScroll();
+		}
+
 		protected override void OnResize( EventArgs e ) {
 
 			base.OnResize( e );
+			ApplyPendingScroll();
 			SetEditorBounds();
 		}
 

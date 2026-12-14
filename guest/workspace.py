@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: 2026 Sybre Waaijer, CyberWire B.V.
 # SPDX-License-Identifier: MIT
 
-"""Prepare a named workspace from folders already accessible to the Linux agent."""
+"""Apply client preferences and prepare links to verified workspace folders."""
 
+import base64
 import contextlib
 import errno
 import hashlib
@@ -12,14 +13,29 @@ import re
 import stat
 import sys
 import tempfile
+import tomllib
+import zlib
 from pathlib import Path, PurePosixPath
 
 
 MARKER = 'user.agentsubsystem.folders'
+OWNED = 'user.agentsubsystem.permissions'
+CODEX = '.codex/config.toml'
+CLIENT_FILE = {
+    'codex': CODEX,
+    'grok-build': '.cursor/sandbox.json',
+    'grok': '.grok/sandbox.toml',
+    'claude': '.claude/settings.local.json',
+}
+CLIENT_FILES = tuple(CLIENT_FILE.values())
+RESERVED = {filename.split('/')[0] for filename in CLIENT_FILES}
 CONFLICT = 'The generated workspace has changed. Check its files in ~/Workspaces before trying again.'
+PROFILE_START = b'# AgentSubSystem Codex permissions '
+PROFILE_END = b'# End AgentSubSystem Codex permissions\n'
+PROFILE_CONFLICT = 'The workspace has custom Codex permissions. Review its .codex/config.toml before syncing.'
 
 
-def mounted_roots(declared, mountinfo):
+def mounted_roots(declared, mountinfo, writable_only=False):
     # A missing drive can leave a reserved directory. Only accept the actual
     # Windows mount, including a read-only one. Ignore unrelated private scans.
     available = set()
@@ -33,7 +49,8 @@ def mounted_roots(declared, mountinfo):
             continue
         kind, _, options = after.split()[:3]
         windows = kind == 'drvfs' or (kind == '9p' and 'aname=drvfs' in options)
-        if root in seen or fields[3] != '/' or not windows:
+        writable = 'rw' in fields[5].split(',') and 'rw' in options.split(',')
+        if root in seen or fields[3] != '/' or not windows or (writable_only and not writable):
             available.discard(root)
         else:
             available.add(root)
@@ -75,6 +92,8 @@ def workspace(request, available):
             raise ValueError('Invalid workspace folder or name.')
         if '/' in name or name in ('.', '..') or len(name.encode('utf-8')) > 255:
             raise ValueError('Choose a shorter folder name without path separators.')
+        if name.casefold() in RESERVED:
+            raise ValueError('This folder name is reserved for workspace settings.')
         if name.casefold() in names or path in paths:
             raise ValueError('Workspace folders and their names must be unique.')
         location = PurePosixPath(path)
@@ -89,6 +108,285 @@ def workspace(request, available):
         folders.append({'name': name, 'path': path})
 
     return key, folders
+
+
+def workspace_grants(request, writable):
+    """Use only the intersection of requested access and live writable mounts."""
+    clients = request.get('permissions', {})
+    if not isinstance(clients, dict):
+        raise ValueError('Invalid agent permissions.')
+    for app, settings in clients.items():
+        fields = {'network', 'preset', 'reviewer'} if app == 'codex' else {'network'}
+        if (app not in ('codex', 'grok', 'grok-build') or not isinstance(settings, dict)
+                or settings.keys() - fields
+                or ('network' in settings and not isinstance(settings['network'], bool))):
+            raise ValueError('Invalid agent permissions.')
+
+    members = [item['path'] for item in request['folders']
+               if item.get('writable') is True and item['root'] in writable]
+    grants = {}
+    launcher = request.get('launcher', 'sync')
+    if launcher == 'codex-desktop':
+        launcher = 'codex'
+
+    for app in ('codex', 'grok', 'grok-build', 'claude', 'agy'):
+        if launcher not in (app, 'sync'):
+            continue
+        settings = clients.get(app, {})
+        network = settings.get('network')
+        paths = members
+        options = {}
+        if app == 'codex':
+            if 'preset' in settings:
+                preset = settings['preset']
+                if preset not in (':workspace', ':read-only') or network is not None:
+                    raise ValueError('Invalid built-in permission mode.')
+                # The named profile extends :workspace. An explicitly
+                # read-only client can still impose a stricter policy.
+                if preset == ':read-only':
+                    paths = []
+                if not paths:
+                    options['preset'] = preset
+            if 'reviewer' in settings:
+                if settings['reviewer'] not in ('user', 'auto_review'):
+                    raise ValueError('Invalid approval reviewer.')
+                options['reviewer'] = settings['reviewer']
+        elif app == 'grok-build' and network is None:
+            # The editor opens the real member roots in its multi-root file.
+            # Only the sandbox override uses the generated link directory.
+            continue
+        if paths or network is not None or options:
+            grants[app] = {'network': network, 'paths': paths, **options}
+    return grants
+
+
+def codex_settings(network, paths, preset=None, reviewer=None, name='agentsubsystem'):
+    lines = ['default_permissions = ' + json.dumps(preset or name)]
+    if reviewer:
+        lines.extend(['approval_policy = "on-request"', 'approvals_reviewer = ' + json.dumps(reviewer)])
+    if not preset:
+        lines.append(f'permissions.{name}.extends = ":workspace"')
+    if network is not None:
+        lines.append(f'permissions.{name}.network.enabled = ' + json.dumps(network))
+    for path in paths:
+        target = json.dumps(path, ensure_ascii=False)
+        lines.append(f'permissions.{name}.workspace_roots.{target} = true')
+    return lines
+
+
+def codex_profile(network, paths, preset=None, reviewer=None):
+    lines = codex_settings(network, paths, preset, reviewer)
+    body = ('\n'.join(lines) + '\n').encode()
+    return PROFILE_START + hashlib.sha256(body).hexdigest().encode() + b'\n' + body + PROFILE_END
+
+
+def permission_files(grants):
+    """Only materialize client files under the generated Linux workspace."""
+    files = {}
+    if 'codex' in grants:
+        files[CODEX] = codex_profile(**grants['codex'])
+    if 'grok-build' in grants:
+        rules = grants['grok-build']
+        settings = {}
+        if rules['paths']:
+            settings['additionalReadwritePaths'] = rules['paths']
+        if rules['network'] is not None:
+            settings['networkPolicy'] = {'default': 'allow' if rules['network'] else 'deny'}
+        files[CLIENT_FILE['grok-build']] = (json.dumps(settings, indent=2) + '\n').encode()
+    if 'claude' in grants:
+        settings = {'permissions': {'additionalDirectories': grants['claude']['paths']}}
+        files[CLIENT_FILE['claude']] = (json.dumps(settings, indent=2) + '\n').encode()
+    if 'grok' in grants and grants['grok']['network'] is not None:
+        # Grok's workspace base enables networking. For paths alone keep
+        # the user's sandbox selection and pass only --add-dir at launch.
+        paths = json.dumps(grants['grok']['paths'], ensure_ascii=False)
+        restricted = json.dumps(not grants['grok']['network'])
+        files[CLIENT_FILE['grok']] = (
+            '[profiles.agentsubsystem]\nextends = "workspace"\n'
+            f'restrict_network = {restricted}\nread_write = {paths}\n'
+        ).encode()
+    return files
+
+
+def launch_hint(app, grants):
+    """Return one bounded instruction to the launcher. No shell fragments."""
+    if app not in grants:
+        return ''
+    rules = grants[app]
+    if app == 'grok-build':
+        return 'folder'
+    if app == 'grok' and rules['network'] is not None:
+        return 'profile'
+    if app in ('agy', 'grok') and rules['paths']:
+        payload = json.dumps(rules['paths'], ensure_ascii=False).encode()
+        return base64.b64encode(zlib.compress(payload)).decode('ascii')
+    return ''
+
+
+def edit_profile(before, profile):
+    """Own only a checked prefix. Keep unrelated project settings byte for byte."""
+    rest = before or b''
+    if rest.startswith(PROFILE_START):
+        header, _, content = rest.partition(b'\n')
+        body, end, rest = content.partition(PROFILE_END)
+        if not end or header != PROFILE_START + hashlib.sha256(body).hexdigest().encode():
+            raise ValueError(PROFILE_CONFLICT)
+    elif not profile:
+        return before
+    if not profile:
+        return rest or None
+    try:
+        original = tomllib.loads(rest.decode())
+        merged = tomllib.loads((profile + rest).decode())
+    except ValueError:
+        raise ValueError(PROFILE_CONFLICT) from None
+    if (not isinstance(original.get('permissions', {}), dict)
+            or any(key in original for key in ('default_permissions', 'sandbox_mode', 'sandbox_workspace_write'))
+            or 'agentsubsystem' in original.get('permissions', {})):
+        raise ValueError(PROFILE_CONFLICT)
+    block = tomllib.loads(profile.decode())
+    if 'permissions' in block:
+        original.setdefault('permissions', {}).update(block.pop('permissions'))
+    original.update(block)
+    if merged != original:
+        raise ValueError(PROFILE_CONFLICT)
+    return profile + rest
+
+
+def read_profile(path):
+    if not os.path.lexists(path):
+        return None
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as current:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or info.st_size > 4 * 1024 * 1024):
+            raise ValueError(PROFILE_CONFLICT)
+        return current.read()
+
+
+def write_profile(path, before, after, mark=False):
+    if after is None:
+        if read_profile(path) != before:
+            raise ValueError(CONFLICT)
+        path.unlink()
+        return
+    staged = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    temp = Path(staged.name)
+    try:
+        with staged:
+            staged.write(after)
+            if mark:
+                os.setxattr(staged.fileno(), OWNED, hashlib.sha256(after).digest())
+        if before is None:
+            os.link(temp, path)
+        else:
+            if read_profile(path) != before:
+                raise ValueError(CONFLICT)
+            os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def codex_home_settings(home, handles):
+    directory = home / '.codex'
+    if not os.path.lexists(directory):
+        return None, None, {}
+    descriptor = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    handles.callback(os.close, descriptor)
+    info = os.fstat(descriptor)
+    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise ValueError('Check ownership and permissions on ~/.codex.')
+    path = Path('/proc/self/fd') / str(descriptor) / 'config.toml'
+    before = read_profile(path)
+    if not before:
+        return path, before, {}
+    try:
+        return path, before, tomllib.loads(before.decode())
+    except ValueError:
+        raise ValueError('Check the format of ~/.codex/config.toml.') from None
+
+
+def codex_read_only(current):
+    return current.get('default_permissions') == ':read-only' or current.get('sandbox_mode') == 'read-only'
+
+
+def check_codex_profile(home, profile, desktop, undo, handles):
+    """Respect read-only defaults and register only the neutral Desktop selector."""
+    if not profile:
+        return profile
+    path, before, current = codex_home_settings(home, handles)
+    if codex_read_only(current):
+        # Reconcile a previously managed project back to client settings.
+        return b''
+    if b'permissions.agentsubsystem.extends' not in profile:
+        return profile
+    profiles = current.get('permissions', {})
+    if not isinstance(profiles, dict):
+        raise ValueError('Check the profiles in ~/.codex/config.toml.')
+    # A home profile must never supply extra grants to another workspace.
+    neutral = {'extends': ':workspace'}
+    if 'agentsubsystem' in profiles:
+        if profiles['agentsubsystem'] != neutral:
+            raise ValueError('The Codex profile name agentsubsystem is already in use in ~/.codex/config.toml.')
+        return profile
+    if (not desktop or current.get('default_permissions') != ':workspace'
+            or 'sandbox_mode' in current or 'sandbox_workspace_write' in current):
+        return profile
+    after = before + b'\n# AgentSubSystem workspace selector\n[permissions.agentsubsystem]\nextends = ":workspace"\n'
+    current.setdefault('permissions', {})['agentsubsystem'] = neutral
+    try:
+        if tomllib.loads(after.decode()) != current:
+            return profile
+    except ValueError:
+        return profile
+    write_profile(path, before, after)
+    undo.callback(write_profile, path, after, before)
+    return profile
+
+
+def sync_profile(links, filename, profile, undo, handles):
+    # Pin each directory so a redirected client folder cannot write into a share.
+    parent, leaf = filename.split('/')
+    directory = links / parent
+    if not os.path.lexists(directory):
+        if not profile:
+            return
+        directory.mkdir(mode=0o700)
+        undo.callback(directory.rmdir)
+    elif not profile:
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            return
+        existing = directory / leaf
+        if not os.path.lexists(existing) or not stat.S_ISREG(existing.lstat().st_mode):
+            return
+    descriptor = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    handles.callback(os.close, descriptor)
+    info = os.fstat(descriptor)
+    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise ValueError(f'Check ownership and permissions on {parent} in the generated workspace.')
+    path = Path('/proc/self/fd') / str(descriptor) / leaf
+    before = read_profile(path)
+    mark = filename != CODEX
+    if not mark:
+        after = edit_profile(before, profile)
+    else:
+        # Client JSON has no comment syntax. Tag the generated inode instead.
+        if before is not None:
+            try:
+                digest = os.getxattr(path, OWNED, follow_symlinks=False)
+            except OSError as error:
+                if error.errno != errno.ENODATA:
+                    raise
+                digest = None
+            if digest != hashlib.sha256(before).digest():
+                if not profile and digest is None:
+                    return
+                raise ValueError(f'The workspace has custom settings in {filename}. Review them before syncing.')
+        after = profile or None
+    if before != after:
+        write_profile(path, before, after, mark)
+        undo.callback(write_profile, path, after, before, mark)
 
 
 def fingerprint(folders):
@@ -153,7 +451,7 @@ def remove_link(link, target):
     link.unlink()
 
 
-def reconcile(descriptor, key, folders, original, saved, before, document, created):
+def reconcile(descriptor, key, folders, original, saved, before, document, created, profiles):
     links = Path('/proc/self/fd') / str(descriptor)
     prior = saved['folders'] if before is not None else folders
     previous = fingerprint(prior)
@@ -183,7 +481,7 @@ def reconcile(descriptor, key, folders, original, saved, before, document, creat
 
     # Keep the directory and untouched links in place for open terminals.
     # Roll back in reverse order, without overwriting a competing user file.
-    with contextlib.ExitStack() as undo:
+    with contextlib.ExitStack() as handles, contextlib.ExitStack() as undo:
         for name, target in old.items():
             if new.get(name) != target:
                 link = links / name
@@ -195,6 +493,8 @@ def reconcile(descriptor, key, folders, original, saved, before, document, creat
                 link.symlink_to(target, target_is_directory=True)
                 undo.callback(remove_link, link, target)
 
+        for filename, content in profiles.items():
+            sync_profile(links, filename, content, undo, handles)
         updated = f'{key}:{current}'.encode('ascii')
         if marker != updated:
             os.setxattr(descriptor, MARKER, updated)
@@ -208,7 +508,7 @@ def reconcile(descriptor, key, folders, original, saved, before, document, creat
         undo.pop_all()
 
 
-def publish(directory, key, folders, original=None):
+def publish(directory, key, folders, original=None, profiles=None):
     links = directory / key
     document = directory / (key + '.code-workspace')
     saved, before = read_document(document)
@@ -224,7 +524,7 @@ def publish(directory, key, folders, original=None):
     try:
         descriptor = os.open(links, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            reconcile(descriptor, key, folders, original, saved, before, document, created)
+            reconcile(descriptor, key, folders, original, saved, before, document, created, profiles or {})
         finally:
             os.close(descriptor)
     except BaseException:
@@ -234,7 +534,7 @@ def publish(directory, key, folders, original=None):
         raise
 
 
-def prepare(home, key, folders, original=None):
+def prepare(home, key, folders, original=None, profiles=None, launcher='sync'):
     import fcntl
 
     directory = home / 'Workspaces'
@@ -246,9 +546,79 @@ def prepare(home, key, folders, original=None):
             raise ValueError('The Linux Workspaces directory must be writable only by agent.')
         # Concurrent IDE and terminal launches can request the same definition.
         fcntl.flock(descriptor, fcntl.LOCK_EX)
-        publish(Path('/proc/self/fd') / str(descriptor), key, folders, original)
+        # A settings save reconciles every client. Opening one app should
+        # never be blocked by another app's private configuration.
+        client = 'codex' if launcher == 'codex-desktop' else launcher
+        updates = {name: (profiles or {}).get(name, b'') for name in CLIENT_FILES
+                   if launcher == 'sync' or CLIENT_FILE.get(client) == name}
+        with contextlib.ExitStack() as handles, contextlib.ExitStack() as undo:
+            if CODEX in updates:
+                updates[CODEX] = check_codex_profile(home, updates[CODEX], launcher == 'codex-desktop', undo, handles)
+            publish(Path('/proc/self/fd') / str(descriptor), key, folders, original, updates)
+            undo.pop_all()
     finally:
         os.close(descriptor)
+
+
+def prepare_default_editor(home, request):
+    """Apply one client's preferences to the existing SSH landing folder only."""
+    if (not isinstance(request, dict) or set(request) != {'defaultEditor', 'launcher', 'permissions'}
+            or request['defaultEditor'] is not True or request['launcher'] not in ('codex-desktop', 'grok-build')):
+        raise ValueError('Invalid default editor request.')
+    client = 'codex' if request['launcher'] == 'codex-desktop' else 'grok-build'
+    if not isinstance(request['permissions'], dict) or request['permissions'].keys() - {client}:
+        raise ValueError('Invalid default editor permissions.')
+    grants = workspace_grants(request | {'folders': []}, set())
+    filename = CLIENT_FILE[client]
+    profile = permission_files(grants).get(filename, b'')
+
+    import fcntl
+
+    # SSH enrollment owns creation. Pin both directories before checking any
+    # settings, so even a concurrent rename cannot redirect a write to a share.
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW
+    with contextlib.ExitStack() as handles, contextlib.ExitStack() as undo:
+        parent = os.open(home, flags)
+        handles.callback(os.close, parent)
+        if os.fstat(parent).st_uid != os.geteuid():
+            raise ValueError('Check ownership of the Linux home directory.')
+        descriptor = os.open('Workspace', flags, dir_fd=parent)
+        handles.callback(os.close, descriptor)
+        info = os.fstat(descriptor)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError('Check ownership and permissions on ~/Workspace.')
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        directory = Path('/proc/self/fd')
+        if filename == CODEX:
+            profile = check_codex_profile(directory / str(parent), profile, True, undo, handles)
+        sync_profile(directory / str(descriptor), filename, profile, undo, handles)
+        undo.pop_all()
+
+
+def terminal_arguments(home, preferences):
+    """Direct launches never need linked roots or settings files in the project."""
+    if not isinstance(preferences, dict) or len(preferences) != 1:
+        raise ValueError('Expected settings for one terminal.')
+    client = next(iter(preferences))
+    if client not in ('codex', 'grok'):
+        raise ValueError('Invalid terminal client.')
+    grants = workspace_grants({'permissions': preferences, 'folders': [], 'launcher': client}, set())
+    if client not in grants:
+        return [client]
+    rules = grants[client]
+    if client == 'grok':
+        return [client, '--sandbox', 'workspace' if rules['network'] else 'strict']
+
+    with contextlib.ExitStack() as handles:
+        _, _, current = codex_home_settings(home, handles)
+    if codex_read_only(current):
+        return [client]
+    # A unique name avoids merging another profile's roots into this launch.
+    key = 'agentsubsystem_direct_' + os.urandom(8).hex()
+    args = [client]
+    for line in codex_settings(**rules, name=key):
+        args.extend(['-c', line])
+    return args
 
 
 def main():
@@ -260,15 +630,30 @@ def main():
     receipt = Path('/run/agentswsl-mask-ready')
     if not receipt.is_file() or not receipt.stat().st_size:
         raise ValueError('Wait for the folder protection check to finish.')
+    if sys.argv[1:2] == ['--terminal']:
+        if len(sys.argv) != 3 or len(sys.argv[2]) > 1024:
+            raise ValueError('Invalid terminal preferences.')
+        preferences = json.loads(base64.b64decode(sys.argv[2], validate=True))
+        args = terminal_arguments(home, preferences)
+        os.execvp(args[0], args)
+        return
+    request = json.load(sys.stdin.buffer)
+    if isinstance(request, dict) and 'defaultEditor' in request:
+        prepare_default_editor(home, request)
+        return
     declared = set(Path('/etc/agentswsl-hide-roots').read_text(encoding='utf-8').splitlines())
     pending = Path('/run/agentswsl-pending-folders')
     if pending.is_file():
         declared.difference_update(pending.read_text(encoding='utf-8').splitlines())
     with Path('/proc/self/mountinfo').open(encoding='utf-8', errors='replace') as mounts:
-        available = mounted_roots(declared, mounts)
-    request = json.load(sys.stdin.buffer)
-    key, folders = workspace(request, available)
-    prepare(home, key, folders, request.get('original'))
+        table = mounts.readlines()
+    key, folders = workspace(request, mounted_roots(declared, table))
+    grants = workspace_grants(request, mounted_roots(declared, table, writable_only=True))
+    launcher = request.get('launcher', 'sync')
+    prepare(home, key, folders, request.get('original'), permission_files(grants), launcher=launcher)
+    hint = launch_hint(launcher, grants)
+    if hint:
+        print(hint)
 
 
 if __name__ == '__main__':

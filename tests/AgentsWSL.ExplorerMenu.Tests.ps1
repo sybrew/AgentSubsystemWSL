@@ -5,6 +5,7 @@ $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $root 'app/AgentsWSL.ExplorerMenu.ps1')
 . (Join-Path $root 'app/AgentsWSL.Policy.ps1')
 Initialize-AgentsExplorerMenus
+Add-Type -Path (Join-Path $PSScriptRoot 'AgentsWSL.TestMonitor.cs') -ReferencedAssemblies 'System.Windows.Forms.dll','System.Drawing.dll'
 Add-Type -Name FolderCommandLine -Namespace AgentsMenuTests -MemberDefinition @'
 	[System.Runtime.InteropServices.DllImport( "shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode )]
 	private static extern System.IntPtr CommandLineToArgvW( string line, out int count );
@@ -258,6 +259,15 @@ try {
 					if ( $script:menuCase -eq 'Eight choices' ) {
 						$free = $scroll.ClientSize.Height - $model.List.Height
 						Assert-Menu ($free -lt 3 * $dialog.Font.Height) 'DPI rounding must not leave a large blank area below the list'
+						$start = $dialog.MonitorDpi
+
+						foreach ( $dpi in 96, 144, 96, $start ) {
+							[AgentsTestMonitor]::MoveDialog( $dialog, $dialog.MonitorDpi, $dpi )
+							$heading = $model.Headers['IDE over SSH']
+							$ratio   = $heading.Font.SizeInPoints / $dialog.Font.SizeInPoints
+							Assert-Menu ($dialog.MonitorDpi -eq $dpi -and [Math]::Abs($ratio - 1.10) -lt 0.01) "Heading scale at $dpi DPI."
+							Assert-Menu (-not $scroll.HorizontalScroll.Visible -and $dialog.ClientRectangle.Contains($close.Parent.Bounds)) "Folder menu layout at $dpi DPI."
+						}
 					}
 					$last = ($model.Choices.Values | Where-Object { $_.Visible -and $_.Tag.StartsWith('ssh:') } | Sort-Object Bottom)[-1]
 					$gap = $model.Headers['CLI'].Top - $last.Bottom

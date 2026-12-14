@@ -63,17 +63,29 @@ try {
 	}
 	if ( $WorkspaceKey ) {
 		. (Join-Path $PSScriptRoot 'AgentsWSL.Workspaces.ps1')
-		$workspace = Initialize-AgentsNamedWorkspace $config $WorkspaceKey $WorkspaceRevision $PolicyHash -OpenAnyway:$OpenAnyway -SyncOnly:$sync
+		$launch = @{ App = $App; Hint = '' }
+		if ( $App -ceq 'codex' -and -not $Terminal ) { $launch.App = 'codex-desktop' }
+		$workspace = Initialize-AgentsNamedWorkspace $config $WorkspaceKey $WorkspaceRevision $PolicyHash -OpenAnyway:$OpenAnyway -SyncOnly:$sync -Launch $launch
 		if ( $sync ) { return }
 
 		if ( $Terminal ) {
-			Start-AgentsWorkspaceTerminal $config $workspace $App $PolicyHash
+			Start-AgentsWorkspaceTerminal $config $workspace $App $PolicyHash $launch.Hint
 		} else {
-			Invoke-AgentsEditorLaunch $App $config $workspace -NamedWorkspace
+			# Grok reads its sandbox file from a folder root. The sibling
+			# multi-root document opens the original projects instead.
+			$asFolder = $App -ceq 'grok-build' -and $launch.Hint -ceq 'folder'
+			Invoke-AgentsEditorLaunch $App $config $workspace -NamedWorkspace:(-not $asFolder)
 		}
 	} elseif ( $Terminal -or $config['ActiveWorkspace'] ) {
 		throw 'The workspace selection changed. Open the app again from Home.'
 	} else {
+		if ( $App -cin 'codex', 'grok-build' ) {
+			if ( -not $workspace ) { $workspace = Get-AgentsRemoteWorkspace $config $App }
+			if ( $workspace -ceq (Get-AgentsRemoteWorkspace @{} $App) ) {
+				. (Join-Path $PSScriptRoot 'AgentsWSL.Workspaces.ps1')
+				Initialize-AgentsDefaultEditor $config $App $PolicyHash -OpenAnyway:$OpenAnyway
+			}
+		}
 		Invoke-AgentsEditorLaunch $App $config $workspace
 	}
 } catch {

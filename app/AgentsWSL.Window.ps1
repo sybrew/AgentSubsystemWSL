@@ -274,7 +274,6 @@ function Sync-UiFolderRows {
 	param([string] $SelectMount)
 
 	$grid      = $script:folders
-	$first     = $grid.FirstDisplayedScrollingRowIndex
 	$activeCol = 'Windows'
 
 	if ( $grid.CurrentCell ) {
@@ -297,6 +296,7 @@ function Sync-UiFolderRows {
 			if ( $cells['Requested'].Value -cne $wanted[$i].Access ) { $cells['Requested'].Value = $wanted[$i].Access }
 		}
 	} else {
+		$first = $grid.CaptureScrollPosition()
 		$grid.CancelAccessEdit()
 		$grid.Rows.Clear()
 
@@ -308,9 +308,7 @@ function Sync-UiFolderRows {
 			}
 		}
 
-		if ( $first -ge 0 -and $grid.Rows.Count -gt 0 ) {
-			$grid.FirstDisplayedScrollingRowIndex = [Math]::Min($first, $grid.Rows.Count - 1)
-		}
+		$grid.RestoreScrollPosition( $first )
 	}
 	Update-UiFolderProgress -Refresh
 	$script:emptyFolders.Visible = $wanted.Count -eq 0
@@ -623,6 +621,9 @@ function Set-UiFolderAccess {
 
 	$target[0].Access = $Access
 	Save-UiMountChange $next
+	if ( $script:mountBusy -and [object]::ReferenceEquals($script:config, $next) ) {
+		Request-UiPermissionSync $next -ChangedMounts $Mount
+	}
 }
 
 function Remove-UiFolder {
@@ -977,7 +978,7 @@ function Connect-UiDrop {
 }
 
 function Start-UiAgent {
-	param([string] $Command, [switch]$FromQueue, [switch]$OpenAnyway, [string] $QueuedRevision)
+	param([string] $Command, [switch]$FromQueue, [switch]$FromHome, [string] $QueuedRevision)
 
 	if ( $script:pendingSshLaunches.ContainsKey($Command) -or $script:editorLaunchJobs.ContainsKey($Command) ) {
 		return
@@ -1000,10 +1001,11 @@ function Start-UiAgent {
 	if ( Test-UiCanLaunch ) {
 		$script:workspaceAutoStartPaused = $false
 		Update-UiProtectionMonitor
-	} elseif ( $OpenAnyway ) {
+	} elseif ( $FromHome ) {
 		# Never authorize from a cached tile. A newer edit may have revoked access.
 		$tile = $script:homeAppTiles | Where-Object { $_.Launch.Tag.Command -ceq $Command } | Select-Object -First 1
-		if ( $tile -and $tile.Card.OpenAnyway.Visible -and -not [IO.File]::Exists($script:queuedPolicyPath) ) {
+
+		if ( $tile -and $tile.Launch.Visible -and $tile.Launch.Enabled -and -not [IO.File]::Exists($script:queuedPolicyPath) ) {
 			$effective = Get-AgentsAddingLaunchConfig $script:config
 		}
 		if ( -not $effective ) {
@@ -1130,9 +1132,9 @@ function Start-UiAgent {
 
 	$argsText += Get-AgentsGuestAppArguments $Command
 	if ( $effective ) {
-		Start-AgentsWslTerminal $argsText -PreferTerminal -AddingPolicyHash (Get-AgentsPolicyHash $script:config)
+		Start-AgentsWslTerminal $argsText -PreferTerminal -DirectClient $Command -AddingPolicyHash (Get-AgentsPolicyHash $script:config)
 	} else {
-		Start-AgentsWslTerminal $argsText -PreferTerminal
+		Start-AgentsWslTerminal $argsText -PreferTerminal -DirectClient $Command
 	}
 }
 
@@ -1329,14 +1331,11 @@ function New-AgentsMainForm {
 		$script:folders.UpdateMetrics([int]$script:form.MonitorDpi)
 		[void]$script:tabs.Focus()
 	})
-	$form.Add_MonitorMetricsChanging({ $script:scrollBeforeDpi = $script:folders.FirstDisplayedScrollingRowIndex })
+	$form.Add_MonitorMetricsChanging({ $script:scrollBeforeDpi = $script:folders.CaptureScrollPosition() })
 	$form.Add_MonitorMetricsChanged({
 		param($sender, $eventArgs)
 		$script:folders.UpdateMetrics($sender.MonitorDpi)
-
-		if ( $script:scrollBeforeDpi -ge 0 -and $script:scrollBeforeDpi -lt $script:folders.Rows.Count ) {
-			$script:folders.FirstDisplayedScrollingRowIndex = $script:scrollBeforeDpi
-		}
+		$script:folders.RestoreScrollPosition( $script:scrollBeforeDpi )
 	})
 	Set-UiTheme -Mode (Get-UiThemeMode)
 	$form.ResumeLayout($true)

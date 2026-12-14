@@ -330,6 +330,101 @@ namespace AgentsWSL {
 		}
 	}
 
+	// Retain the native checkbox's keyboard, click and accessibility behavior.
+	// The label and switch share one hit target and a stable preferred width.
+	public sealed class ThemeToggle : ThemeCheckBox {
+		private const TextFormatFlags Caption = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+
+		public ThemeToggle() {
+
+			AutoSize    = true;
+			UseMnemonic = false;
+			MouseEnter += delegate { Invalidate(); };
+			MouseLeave += delegate { Invalidate(); };
+		}
+
+		private int TrackHeight {
+			get {
+				var form = FindForm() as MonitorAwareForm;
+				int dpi  = form != null && form.MonitorDpi > 0 ? form.MonitorDpi : DeviceDpi;
+
+				return (int)Math.Round( 20 * dpi / 96.0 );
+			}
+		}
+
+		public override Size GetPreferredSize( Size proposedSize ) {
+
+			int side  = TrackHeight;
+			Size text = TextRenderer.MeasureText( Text, Font, Size.Empty, Caption );
+
+			return new Size(
+				Padding.Horizontal + text.Width + 2 * side + side / 2 + 4,
+				Padding.Vertical + Math.Max( text.Height, side ) + 2 * ( side / 5 )
+			);
+		}
+
+		protected override void OnPaint( PaintEventArgs e ) {
+
+			int side       = TrackHeight;
+			bool rtl       = RightToLeft == RightToLeft.Yes;
+			bool contrast  = SystemInformation.HighContrast;
+			bool hot       = Enabled && ClientRectangle.Contains( PointToClient( MousePosition ) );
+			Color disabled = Dark && !contrast ? AppTheme.DisabledText : SystemColors.GrayText;
+			Color ink      = Enabled ? ForeColor : disabled;
+			Color outline  = Enabled && !hot && !contrast ? ( Dark ? AppTheme.DisabledText : SystemColors.ControlDarkDark ) : ink;
+			Color accent   = contrast ? SystemColors.Highlight : Dark ? AppTheme.Accent : HeaderColors.Light.Accent;
+			Color thumb    = contrast ? SystemColors.HighlightText : Dark ? AppTheme.Surface : Color.White;
+			var bounds     = Rectangle.FromLTRB( Padding.Left + 2, Padding.Top, Width - Padding.Right - 2, Height - Padding.Bottom );
+			int x          = rtl ? bounds.Left : bounds.Right - 2 * side;
+			int y          = bounds.Top + ( bounds.Height - side ) / 2;
+			e.Graphics.Clear( BackColor );
+
+			var flags = Caption | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis;
+			bounds.Width -= 2 * side + side / 2;
+
+			if ( rtl ) {
+				bounds.X = x + 2 * side + side / 2;
+				flags |= TextFormatFlags.RightToLeft | TextFormatFlags.Right;
+			}
+
+			if ( bounds.Width > 0 )
+				TextRenderer.DrawText( e.Graphics, Text, Font, bounds, ink, flags );
+
+			// Scale the complete 40 × 20 track together, including the outline.
+			GraphicsState state = e.Graphics.Save();
+
+			try {
+				e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+				e.Graphics.TranslateTransform( x, y );
+				e.Graphics.ScaleTransform( side / 20f, side / 20f );
+
+				using ( var track = new GraphicsPath() ) {
+					track.AddArc( 0.5f, 0.5f, 19, 19, 90, 180 );
+					track.AddArc( 20.5f, 0.5f, 19, 19, 270, 180 );
+					track.CloseFigure();
+
+					if ( Checked ) {
+						using ( var fill = new SolidBrush( Enabled ? accent : disabled ) )
+							e.Graphics.FillPath( fill, track );
+					} else {
+						using ( var pen = new Pen( outline ) )
+							e.Graphics.DrawPath( pen, track );
+					}
+				}
+				int radius = hot ? 7 : 6;
+				int center = Checked != rtl ? 30 : 10;
+
+				using ( var brush = new SolidBrush( !Checked ? outline : Enabled ? thumb : BackColor ) )
+					e.Graphics.FillEllipse( brush, center - radius, 10 - radius, 2 * radius, 2 * radius );
+			} finally {
+				e.Graphics.Restore( state );
+			}
+
+			if ( Focused && ShowFocusCues )
+				ControlPaint.DrawFocusRectangle( e.Graphics, ClientRectangle, ink, BackColor );
+		}
+	}
+
 	// Framework CheckBoxRenderer measures the glyph at the host's startup DPI.
 	// Keep the WinForms checkbox for input and accessibility, but ask Windows
 	// for the button theme at the destination monitor's DPI.
@@ -453,6 +548,62 @@ namespace AgentsWSL {
 
 	// The native drop-down still handles keyboard, mouse, and accessibility.
 	// WinForms' flat ComboBox always paints a light arrow on .NET Framework.
+	// A bold label has an explicit font, so WinForms stops inheriting the
+	// parent's font when a window moves to another display.
+	public sealed class SectionHeading : Label {
+		private Control source;
+		private Font heading;
+
+		public SectionHeading() {
+
+			AutoSize    = true;
+			Anchor      = AnchorStyles.Left;
+			UseMnemonic = false;
+		}
+
+		protected override void OnParentChanged( EventArgs e ) {
+
+			if ( source != null )
+				source.FontChanged -= UpdateHeading;
+			base.OnParentChanged( e );
+			source = Parent;
+
+			if ( source != null ) {
+				source.FontChanged += UpdateHeading;
+				UpdateHeading( source, EventArgs.Empty );
+			}
+		}
+
+		private void UpdateHeading( object sender, EventArgs e ) {
+
+			Font body = source.Font;
+			Font next = new Font( body.FontFamily, body.SizeInPoints * 1.1f, FontStyle.Bold );
+
+			if ( next.Equals( Font ) ) {
+				next.Dispose();
+
+				return;
+			}
+			Font previous = heading;
+			Font = heading = next;
+
+			if ( previous != null )
+				previous.Dispose();
+		}
+
+		protected override void Dispose( bool disposing ) {
+
+			if ( disposing && source != null )
+				source.FontChanged -= UpdateHeading;
+			base.Dispose( disposing );
+
+			if ( disposing && heading != null ) {
+				heading.Dispose();
+				heading = null;
+			}
+		}
+	}
+
 	public sealed class ThemeChoiceBox : ComboBox {
 		internal bool DarkMode {
 			get { return FlatStyle == FlatStyle.Flat; }
@@ -589,7 +740,7 @@ namespace AgentsWSL {
 	}
 
 	// Available apps use the same native image-before-text layout as About.
-	// Draw disabled tiles separately to retain branding and keep actions legible.
+	// A pending launch keeps keyboard focus but can't be activated twice.
 	public sealed class HomeAppButton : ThemeButton {
 		private string iconSource;
 		private string packageLogo;
@@ -597,6 +748,7 @@ namespace AgentsWSL {
 		private int cachedSize;
 		private bool cachedLightSurface;
 		private Bitmap installedIcon;
+		private Image disabledIcon;
 		private Color imageSurface, imageInk;
 		private Timer animation;
 		private bool isLaunching;
@@ -643,11 +795,20 @@ namespace AgentsWSL {
 
 				isLaunching = value;
 				UpdateAnimation();
-				Invalidate( IndicatorBounds );
+				Invalidate();
 
 				if ( IsHandleCreated )
 					AccessibilityNotifyClients( AccessibleEvents.StateChange, -1 );
 			}
+		}
+
+		private bool CanLaunch {
+			get { return Enabled && !IsLaunching; }
+		}
+
+		protected override void OnClick( EventArgs e ) {
+			if ( CanLaunch )
+				base.OnClick( e );
 		}
 
 		private sealed class LaunchAccessibility : ButtonBaseAccessibleObject {
@@ -658,7 +819,11 @@ namespace AgentsWSL {
 			}
 
 			public override AccessibleStates State {
-				get { return button.IsLaunching ? base.State | AccessibleStates.Busy : base.State; }
+				get {
+					return button.IsLaunching
+						? base.State | AccessibleStates.Busy | AccessibleStates.Unavailable
+						: base.State;
+				}
 			}
 		}
 
@@ -757,20 +922,25 @@ namespace AgentsWSL {
 			return Math.Max( Pixels( 14, dpi ), Font.Height );
 		}
 
+		// Reserve the ring's end inset even while idle. Inline actions can
+		// shorten the title row, but keep their own tighter edge spacing.
+		private Rectangle TitleBounds {
+			get {
+				Rectangle area = InlineTitle.IsEmpty ? Rectangle.FromLTRB(
+					LeadingSpace, 0, ClientSize.Width, ClientSize.Height
+				) : InlineTitle;
+				int side = Math.Min( IndicatorSize( LayoutDpi ), area.Height );
+				int top  = area.Top + ( area.Height - side ) / 2;
+				area.Width = Math.Max( 0, Math.Min( area.Right, ClientSize.Width - top ) - area.Left );
+
+				return area;
+			}
+		}
+
 		private Rectangle IndicatorBounds {
 			get {
-				int dpi        = LayoutDpi;
-				int gap        = IconTextGap( dpi );
-				Rectangle area = InlineTitle.IsEmpty ? Rectangle.FromLTRB(
-					LeadingSpace,
-					1,
-					ClientSize.Width - gap,
-					ClientSize.Height - 1
-				) : InlineTitle;
-				int side       = Math.Min(
-					IndicatorSize( dpi ),
-					Math.Min( area.Width, area.Height )
-				);
+				Rectangle area = TitleBounds;
+				int side = Math.Min( IndicatorSize( LayoutDpi ), Math.Min( area.Width, area.Height ) );
 
 				if ( side < 4 )
 					return Rectangle.Empty;
@@ -798,10 +968,7 @@ namespace AgentsWSL {
 			int size = IconSize( dpi );
 			int gap  = IconTextGap( dpi );
 			// Reserve the trailing slot in both states so a launch never reflows the title.
-			int right = InlineTitle.IsEmpty ? gap : Math.Max(
-				gap,
-				ClientSize.Width - InlineTitle.Right
-			);
+			int right = Math.Max( gap, ClientSize.Width - TitleBounds.Right );
 			// Preserve the native button's focus, hover and pressed states. Offset its
 			// text center to the title row without squeezing the font against the border.
 			int bottom      = InlineTitle.IsEmpty ? 0 : Math.Max(
@@ -972,13 +1139,18 @@ namespace AgentsWSL {
 				installedIcon.Dispose();
 				installedIcon = null;
 			}
+
+			if ( disabledIcon != null ) {
+				disabledIcon.Dispose();
+				disabledIcon = null;
+			}
 		}
 
 		protected override void OnPaint( PaintEventArgs e ) {
 
 			UpdateIconLayout();
 
-			if ( Enabled ) {
+			if ( CanLaunch ) {
 				if ( Image == null || imageSurface != BackColor || imageInk != ForeColor ) {
 					int gap = IconTextGap( LayoutDpi );
 					var display = new Bitmap( cachedSize + gap, cachedSize );
@@ -996,7 +1168,7 @@ namespace AgentsWSL {
 				}
 				base.OnPaint( e );
 			} else {
-				// The unavailable launch surface under the independent action buttons.
+				// Only mute the launch surface. Setup and Info are siblings.
 				e.Graphics.Clear( TileSurface );
 				Color border = Dark ? AppTheme.Border : SystemInformation.HighContrast ? SystemColors.ControlText
 																					   : SystemColors.ControlDark;
@@ -1006,16 +1178,17 @@ namespace AgentsWSL {
 					border,
 					ButtonBorderStyle.Solid
 				);
-				Rectangle title = InlineTitle.IsEmpty ? Rectangle.FromLTRB(
-					LeadingSpace, 0, ClientSize.Width, ClientSize.Height
-				) : InlineTitle;
+				Rectangle title = TitleBounds;
+				// Match the native flat adapter's one-pixel text and image offsets.
+				int offset = FlatStyle == FlatStyle.Flat ? 1 : 0;
+				title.X -= offset;
 				title.Width = Math.Max( 0, title.Width - IndicatorSpace );
 				TextRenderer.DrawText(
 					e.Graphics,
 					Text,
 					Font,
 					title,
-					Dark ? AppTheme.Text : SystemColors.ControlText,
+					DisabledInk,
 					TextFormatFlags.Left
 						| TextFormatFlags.VerticalCenter
 						| TextFormatFlags.EndEllipsis
@@ -1024,21 +1197,35 @@ namespace AgentsWSL {
 				);
 				DrawIcon( e.Graphics, new Rectangle(
 					( LeadingSpace - cachedSize ) / 2,
-					( ClientSize.Height - cachedSize ) / 2,
+					( ClientSize.Height - cachedSize ) / 2 + offset,
 					cachedSize, cachedSize
 				) );
+
+				if ( Focused && ShowFocusCues )
+					ControlPaint.DrawFocusRectangle(
+						e.Graphics, Rectangle.Inflate( ClientRectangle, -3, -3 ), DisabledInk, TileSurface
+					);
 			}
 
 			if ( isLaunching )
 				DrawIndicator( e.Graphics );
 		}
 
+		private Color DisabledInk {
+			get { return Dark && !SystemInformation.HighContrast ? AppTheme.DisabledText : SystemColors.GrayText; }
+		}
+
 		private void DrawIcon( Graphics graphics, Rectangle icon ) {
 
-			if ( HasInstalledIcon ) {
+			if ( !HasInstalledIcon ) {
+				DrawAppIcon( graphics, icon );
+			} else if ( CanLaunch ) {
 				graphics.DrawImage( installedIcon, icon );
 			} else {
-				DrawAppIcon( graphics, icon );
+				if ( disabledIcon == null )
+					disabledIcon = ToolStripRenderer.CreateDisabledImage( installedIcon );
+
+				graphics.DrawImage( disabledIcon, icon );
 			}
 		}
 
@@ -1076,8 +1263,7 @@ namespace AgentsWSL {
 				graphics.TranslateTransform( icon.Left, icon.Top );
 				graphics.ScaleTransform( icon.Width / 24f, icon.Height / 24f );
 				graphics.SmoothingMode = SmoothingMode.AntiAlias;
-				Color ink = Enabled ? ForeColor : Dark ? AppTheme.DisabledText
-																	: SystemColors.GrayText;
+				Color ink = CanLaunch ? ForeColor : DisabledInk;
 
 				using ( Pen pen = new Pen( ink, 1.6f ) ) {
 					pen.LineJoin = LineJoin.Round;
@@ -1119,9 +1305,7 @@ namespace AgentsWSL {
 		private readonly Button primary, info;
 		private readonly string widestAction;
 		public readonly Label Status;
-		public readonly Button OpenAnyway;
 		private bool hasActions;
-		private bool canOpenAnyway;
 		private ToolTip detailTip;
 		private string detail = "";
 
@@ -1157,10 +1341,7 @@ namespace AgentsWSL {
 			Status.Visible = false;
 			AutoSize     = true;
 			AutoSizeMode = AutoSizeMode.GrowAndShrink;
-			OpenAnyway = new ThemeButton {
-				Text = "Open anyway", Visible = false, AutoSize = false, TabIndex = 3
-			};
-			Controls.AddRange( new Control[] { Status, launch, OpenAnyway } );
+			Controls.AddRange( new Control[] { Status, launch } );
 
 			if ( primary != null ) {
 				primary.AutoSize = info.AutoSize = false;
@@ -1171,14 +1352,6 @@ namespace AgentsWSL {
 				Controls.AddRange( new Control[] { primary, info } );
 			}
 			launch.SendToBack();
-		}
-
-		public void SetOpenAnyway( bool visible ) {
-
-			if ( canOpenAnyway == visible ) return;
-			canOpenAnyway = visible;
-			OpenAnyway.Visible = visible;
-			PerformLayout();
 		}
 
 		public void SetContent( string status, bool actions ) {
@@ -1242,14 +1415,12 @@ namespace AgentsWSL {
 					+ gap
 					+ Margin.Horizontal;
 
-				int actions = ActionSize( OpenAnyway.Text, OpenAnyway.Font, gap ).Width + gap;
-
 				if ( primary != null )
-					actions = Math.Max( actions, ActionSize( widestAction, primary.Font, gap ).Width
+					width += ActionSize( widestAction, primary.Font, gap ).Width
 						+ ActionSize( info.Text, info.Font, gap ).Width
-						+ 2 * gap );
+						+ 2 * gap;
 
-				return width + actions;
+				return width;
 			}
 		}
 
@@ -1309,12 +1480,6 @@ namespace AgentsWSL {
 
 				if ( hasActions )
 					right = Math.Max( left, firstLeft - gap );
-			}
-			if ( canOpenAnyway ) {
-				Size action = ActionSize( OpenAnyway.Text, OpenAnyway.Font, gap );
-				int start   = Math.Max( left, right - action.Width );
-				OpenAnyway.SetBounds( start, ( height - action.Height ) / 2, right - start, action.Height );
-				right = Math.Max( left, start - gap );
 			}
 			int textWidth   = right - left;
 			int line        = launch.Font.Height;
@@ -1426,30 +1591,56 @@ namespace AgentsWSL {
 	}
 
 	public sealed class HomeToolbar : TableLayoutPanel {
+		private const int ColumnTotal = 4;
+
+		// Keep the three named commands together. At narrow widths the icons
+		// and switch share a second line, leaving the full first line for labels.
+		protected override void OnLayout( LayoutEventArgs e ) {
+
+			if ( Controls.Count == ColumnTotal ) {
+				int row = ClientSize.Width < GetPreferredSize( Size.Empty ).Width ? 1 : 0;
+
+				if ( GetRow( Controls[1] ) != row ) {
+					SuspendLayout();
+
+					try {
+						SetColumnSpan( Controls[0], row == 1 ? ColumnTotal : 1 );
+
+						for ( int i = 1; i < ColumnTotal; ++i )
+							SetRow( Controls[i], row );
+					} finally {
+						ResumeLayout( false );
+					}
+				}
+			}
+			base.OnLayout( e );
+		}
+
 		public override Size GetPreferredSize( Size proposedSize ) {
 
-			// A TableLayoutPanel measures a percent column at its minimum width.
-			// Give the wrapping actions the width left beside the two fixed action buttons.
-			if ( Controls.Count < 3 )
+			if ( Controls.Count != ColumnTotal )
 				return base.GetPreferredSize( proposedSize );
 
-			Control actions = GetControlFromPosition( 0, 0 );
-			Control refresh = GetControlFromPosition( 1, 0 );
-			Control power   = GetControlFromPosition( 2, 0 );
+			Control actions = Controls[0];
+			Size commands   = actions.GetPreferredSize( Size.Empty ) + actions.Margin.Size;
+			Size fixedGroup = Size.Empty;
 
-			if ( actions == null || refresh == null || power == null )
-				return base.GetPreferredSize( proposedSize );
+			for ( int i = 1; i < ColumnTotal; ++i ) {
+				Control child = Controls[i];
+				Size size     = child.GetPreferredSize( Size.Empty ) + child.Margin.Size;
+				fixedGroup.Width += size.Width;
+				fixedGroup.Height = Math.Max( fixedGroup.Height, size.Height );
+			}
 
-			Size refreshSize = refresh.GetPreferredSize( Size.Empty ) + refresh.Margin.Size;
-			Size powerSize   = power.GetPreferredSize( Size.Empty ) + power.Margin.Size;
-			int outsideWidth = refreshSize.Width + powerSize.Width + Padding.Horizontal + actions.Margin.Horizontal;
-			int actionsWidth = proposedSize.Width > 1 ? Math.Max( 1, proposedSize.Width - outsideWidth ) : 0;
-			Size actionsSize = actions.GetPreferredSize( new Size( actionsWidth, 0 ) );
+			int width = proposedSize.Width - Padding.Horizontal;
 
-			return new Size(
-				actionsSize.Width + outsideWidth,
-				Math.Max( actionsSize.Height + actions.Margin.Vertical, Math.Max( refreshSize.Height, powerSize.Height ) ) + Padding.Vertical
-				);
+			if ( width > 1 && width < commands.Width + fixedGroup.Width ) {
+				commands = actions.GetPreferredSize( new Size( width, 0 ) ) + actions.Margin.Size;
+
+				return new Size( Math.Max( commands.Width, fixedGroup.Width ), commands.Height + fixedGroup.Height ) + Padding.Size;
+			}
+
+			return new Size( commands.Width + fixedGroup.Width, Math.Max( commands.Height, fixedGroup.Height ) ) + Padding.Size;
 		}
 	}
 

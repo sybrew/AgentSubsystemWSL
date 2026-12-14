@@ -81,11 +81,16 @@ foreach ( $mode in 'off', 'on', 'preserve' ) {
 	$script:guestUpgradeCalls = 0
 	function Repair-AgentsGitGate ($Target, [switch]$LegacyObserved) {
 		Assert-Policy ($Target.Token -ceq $owner.Token -and $Target.Id -eq $owner.Id) 'Upgrade used the wrong registration.'
+		$script:observedLegacy = $LegacyObserved.IsPresent
 		++$script:guestUpgradeCalls
 	}
 	function Invoke-AgentsSshTool ($Program, $Arguments, $InputText) {
 		Assert-Policy (-not $InputText.Contains($owner.Token)) 'An ownership check disclosed the token.'
-		Assert-Policy ($InputText.Contains('legacy-gate')) 'The handshake omitted the upgrade check.'
+		Assert-Policy ($InputText.Contains('legacy-gate') -and $InputText.Contains('$(<"$gate.revision") != 3')) 'The handshake omitted the current gate revision.'
+
+		foreach ( $entry in '/usr/bin/git', '/usr/lib/git-core/git', '"$gate"' ) {
+			Assert-Policy ($InputText.Contains("-u $entry") -and $InputText.Contains("-g $entry")) 'The handshake missed a privileged wrapper.'
+		}
 		return $response
 	}
 	$sha = [Security.Cryptography.SHA256]::Create()
@@ -97,6 +102,7 @@ foreach ( $mode in 'off', 'on', 'preserve' ) {
 	Assert-Policy ($script:guestUpgradeCalls -eq 0) 'SSH scheduled an unnecessary upgrade.'
 	$response += "`nlegacy-gate"
 	Assert-Policy (Test-AgentsSshGuestOwner 'unused' $owner.Id $owner.Token -UpgradeGitGate) 'SSH skipped an owned legacy guest.'
+	Assert-Policy $script:observedLegacy 'SSH skipped the locked recheck of the legacy gate.'
 	$response = 'foreign  -' + "`nlegacy-gate"
 	Assert-Policy (-not (Test-AgentsSshGuestOwner 'unused' $owner.Id $owner.Token -UpgradeGitGate)) 'SSH trusted another guest.'
 	Assert-Policy ($script:guestUpgradeCalls -eq 1) 'SSH migrated outside the authenticated connection.'

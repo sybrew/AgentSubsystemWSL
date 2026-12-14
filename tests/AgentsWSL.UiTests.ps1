@@ -229,14 +229,26 @@ function Invoke-AgentsUiTests {
 			$memory     = $script:memory.Bounds
 			$apply      = $script:shutdown.Bounds
 			$charts     = $script:resourceCharts.Bounds
-			Assert-Ui ($charts.Left -eq $limits.Left -and $charts.Right -eq $limits.Right -and $charts.Bottom -lt $limits.Top) "$Context charts and limits share the page edges"
+			Assert-Ui ($charts.Left -eq $limits.Left -and $charts.Bottom -lt $limits.Top) "$Context limits start below the charts on the same left edge"
 			Assert-Ui ($processors.Bottom -lt $memory.Top -and $processors.Left -eq $memory.Left -and $processors.Width -eq $memory.Width) "$Context resource inputs follow one vertical reading path (Processors $processors, Memory $memory)"
 			Assert-Ui ($memory.Left -eq $apply.Left -and $apply.Top -gt $memory.Bottom -and $limits.ClientRectangle.Contains($apply)) "$Context Apply follows Memory on the same left edge"
-			Assert-Ui ($limits.Controls['ResourceLimitsTitle'].Font.SizeInPoints -eq $limits.Font.SizeInPoints) "$Context heading follows the page text size"
+			$preferences = $limits.Parent.Controls['WorkspacePreferences']
+			$heading     = $limits.Controls['ResourceLimitsTitle'].Font
+			Assert-Ui ( $heading.Bold -and $heading.SizeInPoints -ge $limits.Font.SizeInPoints -and
+				$heading.Equals( $preferences.Controls['WorkspacePreferencesTitle'].Font ) ) "$Context headings follow the page text size"
+			if ( $script:resourceCharts.Memory.Top -eq $script:resourceCharts.Throughput.Top ) {
+				Assert-Ui ( $preferences.Top -eq $limits.Top -and $preferences.Bottom -eq $limits.Bottom -and
+					[Math]::Abs($script:resourceCharts.Memory.Width - $limits.Width) -le 1 -and
+					$preferences.Left -gt $limits.Right -and $preferences.Right -eq $charts.Right ) "$Context app preferences and limits align with the two charts"
+			} else {
+				Assert-Ui ( $preferences.Left -eq $limits.Left -and $preferences.Right -eq $charts.Right -and
+					$preferences.Top -gt $limits.Bottom ) "$Context app preferences stack below limits"
+			}
+			Assert-Ui ( $processors.Height -eq $memory.Height ) "$Context resource selections have equal heights"
 			Assert-Ui (-not $tab.HorizontalScroll.Visible) "$Context resource page must not scroll horizontally"
 
 			$scale = $script:form.MonitorDpi / 96.0
-			$rows  = $limits.Parent.Controls
+			$rows  = $preferences.Controls
 
 			foreach ( $name in 'StartAtSignIn', 'KeepWarm', 'StopAgentsOnExit', 'Headless' ) {
 				$box   = $rows[$name]
@@ -254,6 +266,12 @@ function Invoke-AgentsUiTests {
 			}
 
 			foreach ( $inputBox in $script:processors, $script:memory ) {
+				$row   = $limits.GetRow( $inputBox )
+				$label = $limits.GetControlFromPosition( 0, $row - 1 )
+				$hint  = $limits.GetControlFromPosition( 0, $row + 1 )
+				Assert-Ui ( [Math]::Abs( $inputBox.Top - $label.Bottom - 4 * $scale ) -le 1 -and
+					[Math]::Abs( $hint.Top - $inputBox.Bottom - 4 * $scale ) -le 1 ) "$Context $($inputBox.Name) spacing follows the monitor"
+				Assert-Ui ( $inputBox.Height -ge $inputBox.Font.Height ) "$Context $($inputBox.Name) shows the whole caption"
 				$captionWidth   = [Windows.Forms.TextRenderer]::MeasureText([string]$inputBox.Items[0], $inputBox.Font).Width
 				$availableWidth = $inputBox.ClientSize.Width - [Windows.Forms.SystemInformation]::VerticalScrollBarWidth - 4
 				Assert-Ui ($captionWidth -le $availableWidth) "$Context $($inputBox.Name) must fit its default caption beside the dropdown arrow ($captionWidth px in $availableWidth px)"
@@ -330,6 +348,66 @@ function Invoke-AgentsUiTests {
 			$hit = $grid.HitTest($bounds.Left + [int]($bounds.Width / 2), $bounds.Top + [int]($bounds.Height / 2))
 			Assert-Ui ($hit.RowIndex -eq $Row -and $hit.ColumnIndex -eq $col) "$Context $name hit test"
 		}
+	}
+
+	function Assert-FolderScrollRecovery ( $Grid, $Entries ) {
+
+		$form   = $script:form
+		$tabs   = $script:tabs
+		$dpi    = $form.MonitorDpi
+		$limit  = $Grid.MaximumSize
+		$writes = $script:testWrites
+		$syncs  = $script:testSyncs
+
+		# Collapse the viewport after the app captures the scroll position,
+		# as can happen while Windows rescales a hidden window.
+		$collapse = [EventHandler] {
+			$script:folders.MaximumSize = [Drawing.Size]::new( 0, 1 )
+		}
+		$Grid.CurrentCell = $Grid.Rows[10].Cells['Requested']
+		$Grid.FirstDisplayedScrollingRowIndex = 9
+		$tabs.SelectTab( 'Home' )
+		$form.Hide()
+		$form.Add_MonitorMetricsChanging( $collapse )
+
+		try {
+			foreach ( $next in 144, 96, $dpi ) {
+				[AgentsTestMonitor]::Change( $form.Handle, $next, $form.Left, $form.Top, $form.Width, $form.Height )
+				Assert-Ui ( $Grid.DisplayedRowCount( $true ) -eq 0 ) "Hidden folder list has no row space at $next DPI"
+			}
+
+			$script:config.Folders = $Entries[0..36]
+			Sync-UiFolderRows
+			Show-UiMainWindow
+			[Windows.Forms.Application]::DoEvents()
+			Assert-Ui ( $tabs.SelectedTab.Name -ceq 'Home' -and -not $Grid.Visible ) 'Reopening stays on Home while a folder scroll is pending'
+			$tabs.SelectTab( 'Folder access' )
+			$Grid.MaximumSize = $limit
+			$Grid.Parent.PerformLayout()
+			[Windows.Forms.Application]::DoEvents()
+			Assert-Ui ( $Grid.FirstDisplayedScrollingRowIndex -eq 9 -and $Grid.CurrentRow.Index -eq 10 ) 'A hidden refresh preserves the folder position until rows fit again'
+
+			$tabs.SelectTab( 'Home' )
+			$script:config.Folders = $Entries[0..1]
+			Sync-UiFolderRows
+			$tabs.SelectTab( 'Folder access' )
+			[Windows.Forms.Application]::DoEvents()
+			Assert-Ui ( $Grid.FirstDisplayedScrollingRowIndex -eq 0 ) 'A shorter list restores within its new range'
+
+			$tabs.SelectTab( 'Home' )
+			$script:config.Folders = @()
+			Sync-UiFolderRows
+			Assert-Ui ( $Grid.Rows.Count -eq 0 ) 'Clearing a hidden list discards its pending position'
+		} finally {
+			$form.Remove_MonitorMetricsChanging( $collapse )
+			$Grid.MaximumSize = $limit
+			$script:config.Folders = $Entries
+			Sync-UiFolderRows
+			$tabs.SelectTab( 'Folder access' )
+			[Windows.Forms.Application]::DoEvents()
+		}
+		Assert-Ui ( $Grid.FirstDisplayedScrollingRowIndex -eq 0 -and $script:testWrites -eq $writes -and
+			$script:testSyncs -eq $syncs ) 'Reopening and restoring position never save or sync folder access'
 	}
 
 	function Assert-FolderProgress ($Grid, $Entries, [int] $Row) {
@@ -439,233 +517,7 @@ function Invoke-AgentsUiTests {
 		[AgentsTestMonitor]::RightClick($grid.Handle, $bounds.Left+4, $bounds.Top+4)
 		Assert-Ui (-not $menu.Visible -and $script:testWrites -eq 0 -and $script:testSyncs -eq 0) 'non-path cells have no copy menu and path commands never change folder settings'
 	}
-	Add-Type -TypeDefinition @'
-using System;
-using System.Drawing;
-using System.Runtime.InteropServices;
-using System.Windows.Forms;
-
-public static class AgentsTestMonitor {
-	[StructLayout( LayoutKind.Sequential )]
-	private struct Rect {
-		public int Left, Top, Right, Bottom;
-	}
-
-	[StructLayout( LayoutKind.Sequential )]
-	private struct ComboInfo {
-		public int Size;
-		public Rect Text, Button;
-		public int State;
-		public IntPtr Combo, Edit, List;
-	}
-
-	[DllImport( "user32.dll" )]
-	private static extern IntPtr SendMessage(
-		IntPtr hwnd,
-		int message,
-		IntPtr dpi,
-		ref Rect suggested
-	);
-
-	[DllImport( "user32.dll" )]
-	private static extern IntPtr SendMessage(
-		IntPtr hwnd,
-		int message,
-		IntPtr wp,
-		IntPtr lp
-	);
-
-	[DllImport( "user32.dll" )]
-	private static extern bool GetComboBoxInfo( IntPtr combo, ref ComboInfo info );
-
-	[DllImport( "user32.dll" )]
-	private static extern int GetWindowLong( IntPtr window, int index );
-
-	[StructLayout( LayoutKind.Sequential )]
-	private struct ScrollInfo {
-		public int Size, Mask, Min, Max, Page, Pos, Track;
-	}
-
-	[DllImport( "user32.dll" )]
-	private static extern bool GetScrollInfo( IntPtr window, int bar, ref ScrollInfo info );
-
-	public static string DescribeScroll( IntPtr window ) {
-		var info = new ScrollInfo();
-		info.Size = Marshal.SizeOf( info );
-		info.Mask = 7;
-		GetScrollInfo( window, 0, ref info );
-		return string.Format( "page {0}, max {1}, pos {2}", info.Page, info.Max, info.Pos );
-	}
-
-	public static bool HasScrollBar( IntPtr window, bool vertical ) {
-		return ( GetWindowLong( window, -16 ) & ( vertical ? 0x200000 : 0x100000 ) ) != 0;
-	}
-
-	[DllImport( "user32.dll" )]
-	public static extern bool PrintWindow( IntPtr window, IntPtr dc, uint flags );
-
-	// Send window messages only to our fixture. The desktop pointer stays where the user left it.
-	public static void Click( IntPtr handle, int x, int y ) {
-
-		IntPtr point = (IntPtr)( x | y << 16 );
-		SendMessage( handle, 0x0201, (IntPtr)1, point );
-		SendMessage( handle, 0x0202, IntPtr.Zero, point );
-	}
-
-	public static void RightClick( IntPtr handle, int x, int y ) {
-
-		IntPtr point = (IntPtr)( x | y << 16 );
-		SendMessage( handle, 0x0204, (IntPtr)2, point );
-		SendMessage( handle, 0x0205, IntPtr.Zero, point );
-	}
-
-	public static void PressKey( IntPtr handle, int key ) {
-
-		SendMessage( handle, 0x0100, (IntPtr)key, (IntPtr)1 );
-		SendMessage( handle, 0x0101, (IntPtr)key, (IntPtr)0xc0000001L );
-	}
-
-	// Activate a button on the fixture independent of the desktop pointer and overlapping windows.
-	public static void ClickButton( IntPtr handle ) {
-		SendMessage( handle, 0x00F5, IntPtr.Zero, IntPtr.Zero );
-	}
-
-	public static void ClickChoice( IntPtr combo, int index ) {
-
-		var info = new ComboInfo();
-		info.Size = Marshal.SizeOf( info );
-		var item = new Rect();
-
-		if ( !GetComboBoxInfo( combo, ref info ) || SendMessage(
-			info.List,
-			0x0198,
-			(IntPtr)index,
-			ref item
-		).ToInt32() < 0 ) {
-			throw new InvalidOperationException( "The access choice has no list rectangle." );
-		}
-
-		Click( info.List, ( item.Left + item.Right ) / 2, ( item.Top + item.Bottom ) / 2 );
-	}
-
-	public static void Change(
-		IntPtr window,
-		int dpi,
-		int left,
-		int top,
-		int width,
-		int height
-	) {
-
-		Rect suggested = new Rect { Left = left, Top = top, Right = left + width, Bottom = top + height };
-		SendMessage( window, 0x02E0, (IntPtr)( ( dpi << 16 ) | dpi ), ref suggested );
-	}
-
-	// A control can have the correct bounds while Windows still paints a
-	// startup-sized glyph. Measure just the ink before the caption.
-	public static Rectangle MeasureCheckBox( CheckBox box, int inset ) {
-
-		using ( var image = new Bitmap( box.Width, box.Height ) ) {
-			box.DrawToBitmap( image, box.ClientRectangle );
-			int face = image.GetPixel( 0, 0 ).ToArgb();
-			int left = inset, top = box.Height, right = 0, bottom = 0;
-
-			for ( int y = 0; y < box.Height; y++ )
-				for ( int x = 0; x < inset; x++ )
-					if ( image.GetPixel( x, y ).ToArgb() != face ) {
-						left   = Math.Min( left, x );
-						top    = Math.Min( top, y );
-						right  = Math.Max( right, x + 1 );
-						bottom = Math.Max( bottom, y + 1 );
-					}
-
-			return Rectangle.FromLTRB( left, top, right, bottom );
-		}
-	}
-
-	// Keep native layout fixed. The two comparison renders identify glyph
-	// and label pixels independently of colors, anti-aliasing and font size.
-	public static int MeasureIconTextGap( Button button ) {
-
-		var image  = button.Image;
-		var color  = button.ForeColor;
-		var bounds = button.ClientRectangle;
-
-		using ( var original = new Bitmap( bounds.Width, bounds.Height ) ) using ( var label = new Bitmap( bounds.Width, bounds.Height ) ) using ( var tinted = new Bitmap( bounds.Width, bounds.Height ) ) using ( var blank = new Bitmap( image.Width, image.Height ) ) {
-			try {
-				button.DrawToBitmap( original, bounds );
-				button.Image = blank;
-				button.DrawToBitmap( label, bounds );
-				button.ForeColor = Color.Magenta;
-				button.DrawToBitmap( tinted, bounds );
-			} finally {
-				button.ForeColor = color;
-				button.Image     = image;
-			}
-			int iconEnd = -1, textStart = bounds.Width;
-
-			for ( int x = 0; x < bounds.Width; x++ )
-				for ( int y = 0; y < bounds.Height; y++ ) {
-					int fromLeading = button.RightToLeft == RightToLeft.Yes ? bounds.Width - 1 - x : x;
-					int normal      = label.GetPixel( x, y ).ToArgb();
-
-					if ( original.GetPixel( x, y ).ToArgb() != normal )
-						iconEnd = Math.Max( iconEnd, fromLeading );
-
-					if ( tinted.GetPixel( x, y ).ToArgb() != normal )
-						textStart = Math.Min( textStart, fromLeading );
-				}
-
-			if ( iconEnd < 0 || textStart == bounds.Width )
-				throw new Exception( "About glyph or label missing." );
-
-			return textStart - iconEnd - 1;
-		}
-	}
-
-	// Keep an otherwise empty title nonempty so Windows retains its image-before-text layout.
-	public static int[] MeasureHomeInk( Button button ) {
-
-		var bounds = button.ClientRectangle;
-
-		using ( var original = new Bitmap( bounds.Width, bounds.Height ) ) using ( var iconOnly = new Bitmap( bounds.Width, bounds.Height ) ) {
-			button.DrawToBitmap( original, bounds );
-			string text = button.Text;
-
-			try {
-				button.Text = "\u00A0";
-				button.DrawToBitmap( iconOnly, bounds );
-			} finally {
-				button.Text = text;
-			}
-			int textStart = bounds.Width, iconEnd = -1;
-
-			for ( int y = 4; y < bounds.Height - 4; y++ )
-				for ( int x = 4; x < textStart; x++ )
-					if ( original.GetPixel( x, y ) != iconOnly.GetPixel( x, y ) ) {
-						textStart = x;
-						break;
-					}
-
-			for ( int y = 4; y < bounds.Height - 4; y++ ) {
-				Color face = iconOnly.GetPixel( bounds.Width - 10, y );
-
-				for ( int x = 4; x < textStart; x++ ) {
-					Color ink = iconOnly.GetPixel( x, y );
-
-					if ( Math.Abs( ink.R - face.R ) + Math.Abs( ink.G - face.G ) + Math.Abs( ink.B - face.B ) > 90 )
-						iconEnd = Math.Max( iconEnd, x );
-				}
-			}
-
-			if ( iconEnd < 0 || textStart == bounds.Width )
-				throw new Exception( "Home glyph or label missing." );
-
-			return new[] { iconEnd, textStart };
-		}
-	}
-}
-'@ -ReferencedAssemblies 'System.Windows.Forms.dll','System.Drawing.dll'
+	Add-Type -Path (Join-Path $PSScriptRoot 'AgentsWSL.TestMonitor.cs') -ReferencedAssemblies 'System.Windows.Forms.dll','System.Drawing.dll'
 
 	try {
 		Assert-Ui (-not (& $script:testWorkerProbe)) 'idle worker probe uses a test-owned name'
@@ -708,6 +560,7 @@ public static class AgentsTestMonitor {
 		}
 		Invoke-UiHomeChecks
 		Invoke-UiHomeVisibilityChecks
+		Assert-UiHomeMonitorChanges
 		Invoke-UiProtectionGateChecks
 		$script:tabs.SelectTab('Folder access')
 		[Windows.Forms.Application]::DoEvents()
@@ -751,6 +604,7 @@ public static class AgentsTestMonitor {
 		$accessible = $script:folders.Rows[0].Cells['Requested'].AccessibilityObject
 		Assert-Ui ($accessible.Role -eq 'ComboBox' -and $accessible.Name -ceq ('Requested access for ' + $fixtureRows[0].Windows)) 'accessible selector identifies its folder'
 		$grid = $script:folders
+		Assert-FolderScrollRecovery $grid $fixtureRows
 		Assert-FolderPathCommands $grid $fixtureRows
 		$selectorColumn = $grid.Columns['Requested'].Index
 		# Keep the current cell visible on either side of a DPI transition.
@@ -1215,6 +1069,69 @@ function Send-InboxEvent($Target, [string]$Event, $Argument) {
 	[void]$method.Invoke($Target, [object[]]@($Argument))
 }
 
+# Exercise the rendered layout, including future labels and footer buttons.
+function Assert-UiDialogLayout {
+	param( $Dialog, $Viewport, [int] $Dpi, $Headings = @() )
+
+	$name   = "$($Dialog.Name) at $Dpi DPI"
+	$area   = [Windows.Forms.Screen]::GetWorkingArea( $Dialog )
+	$client = $Dialog.RectangleToScreen( $Dialog.ClientRectangle )
+	$footer = $Dialog.CancelButton.Parent
+	$body   = $Viewport.RectangleToScreen( $Viewport.ClientRectangle )
+
+	Assert-Ui ( $Dialog.MonitorDpi -eq $Dpi -and $area.Contains( $Dialog.Bounds ) ) "$name fits the working area"
+	Assert-Ui ( $body.Height -gt 0 -and -not $Viewport.HorizontalScroll.Visible ) "$name wraps the body without horizontal scrolling"
+
+	$previous = $null
+
+	foreach ( $button in $footer.Controls | Where-Object { $_.Visible -and $_ -is [Windows.Forms.Button] } | Sort-Object Left ) {
+		$bounds = $footer.RectangleToScreen( $button.Bounds )
+		Assert-Ui ( $client.Contains( $bounds ) -and $footer.ClientRectangle.Contains( $button.Bounds ) -and
+			$bounds.Top -ge $body.Bottom ) "$name keeps $($button.Name) visible below the scrolling body"
+
+		if ( $previous ) {
+			Assert-Ui ( $button.Left -gt $previous.Right -and $button.Top -eq $previous.Top ) "$name aligns and separates footer actions"
+		}
+		$previous = $button
+	}
+
+	# For a single-column section, compare the rendered gaps on either side
+	# of the heading. Font metrics can differ between displays and themes.
+	foreach ( $heading in $Headings ) {
+		$table = $heading.Parent
+		$row   = $table.GetRow( $heading )
+		$ratio = $heading.Font.SizeInPoints / $Dialog.Font.SizeInPoints
+		Assert-Ui ( $heading.Font.Bold -and [Math]::Abs( $ratio - 1.10 ) -lt 0.01 ) "$name preserves the relative size of $($heading.Text)"
+
+		if ( $row -eq 0 ) { continue }
+		Assert-Ui ( [Math]::Abs( $heading.Margin.Top - 24 * $Dpi / 96.0 ) -le 1 ) "$name scales the space above $($heading.Text)"
+		$before = $table.GetControlFromPosition( 0, $row - 1 )
+		$after  = $table.GetControlFromPosition( 0, $row + 1 )
+		$gap    = $heading.Top - $before.Bottom
+		Assert-Ui ( $before -and $after -and $gap -ge $Dialog.Font.Height -and $gap -gt ( $after.Top - $heading.Bottom ) ) "$name groups $($heading.Text) with its own fields"
+	}
+
+	$pending = [Collections.Generic.Stack[Windows.Forms.Control]]::new()
+	$pending.Push( $Viewport )
+
+	while ( $pending.Count ) {
+		$parent = $pending.Pop()
+
+		foreach ( $child in $parent.Controls ) {
+			if ( -not $child.Visible ) { continue }
+			if ( $child.HasChildren ) { $pending.Push( $child ) }
+			if ( $child -isnot [Windows.Forms.Label] -or -not $child.Text ) { continue }
+
+			$space = [Drawing.Size]::new( $child.ClientSize.Width - $child.Padding.Horizontal, 0 )
+			$flags = [Windows.Forms.TextFormatFlags]::WordBreak
+
+			if ( -not $child.UseMnemonic ) { $flags = $flags -bor [Windows.Forms.TextFormatFlags]::NoPrefix }
+			$text = [Windows.Forms.TextRenderer]::MeasureText( $child.Text, $child.Font, $space, $flags )
+			Assert-Ui ( $space.Width -gt 0 -and $text.Height + $child.Padding.Vertical -le $child.ClientSize.Height ) "$name shows the complete label in $($parent.Name) row $($child.Top)"
+		}
+	}
+}
+
 function Assert-UiDarkColors([Drawing.Color]$Background, [Drawing.Color]$Foreground, [string]$Name) {
 
 	function Get-Luminance([Drawing.Color]$Color) {
@@ -1249,6 +1166,7 @@ function Test-HomeIconSpacing {
 		$reference.TextImageRelation = 'ImageBeforeText'
 		$launch                      = [AgentsWSL.HomeAppButton]::new()
 		$launch.Text                 = $reference.Text
+		$indicator                   = $launch.GetType().GetProperty('IndicatorBounds', [Reflection.BindingFlags]'Instance,NonPublic')
 		$tile                        = [AgentsWSL.HomeActionTile]::new($launch, $null, $null, '')
 		$tile.AutoSize               = $false
 		$tile.Bounds                 = [Drawing.Rectangle]::new(4, 50, 270, 40)
@@ -1262,6 +1180,13 @@ function Test-HomeIconSpacing {
 				[AgentsTestMonitor]::Change($window.Handle, $dpi, $window.Left, $window.Top, 380, 180)
 				Set-UiAboutIcon $reference 'GitHub.png' $dpi $reference.ForeColor
 				$aboutGap = [AgentsTestMonitor]::MeasureIconTextGap($reference)
+
+				# Check the full circle. A rotating arc need not touch every edge in a given frame.
+				$launch.IsLaunching = $true
+				$ring = $indicator.GetValue($launch, $null)
+				Assert-Ui ($ring.Width -gt 0 -and $ring.Top -gt 0 -and $ring.Top -eq $launch.ClientSize.Width - $ring.Right -and
+					[Math]::Abs($ring.Top - ($launch.ClientSize.Height - $ring.Bottom)) -le 1) "Home spinner has equal top and end padding at $dpi DPI, dark=$dark"
+				$launch.IsLaunching = $false
 
 				# The fallback glyph fills its slot. Installed icons can include transparent margins.
 				$labelStart = $null
@@ -1645,15 +1570,13 @@ function Invoke-UiSoftwareChecks {
 						Assert-Ui ($files.ReadOnly -and $files.TabStop -and $files.Text.Contains('https://storage.googleapis.com/') -and $files.Text.Contains('ETag "fixture-v2"') -and $files.Text.Contains('bytes')) 'the operator can inspect and copy the exact publisher file identity'
 						Assert-Ui ($dialog.AccessibleDescription.Contains('without a SHA-256 or SHA-512 checksum')) 'limited publisher integrity metadata needs clear disclosure'
 
-						foreach ( $dpi in @( 144, 192, 96, $dialog.MonitorDpi ) ) {
+						$viewport = $dialog.Controls['UpdateLayout'].Controls['UpdateViewport']
+
+						foreach ( $dpi in @( 96, 120, 144, 192, 96, $dialog.MonitorDpi ) ) {
 							[AgentsTestMonitor]::Change( $dialog.Handle, $dpi, $dialog.Left, $dialog.Top, $dialog.Width, $dialog.Height )
 							[Windows.Forms.Application]::DoEvents()
-							$client = $dialog.RectangleToScreen( $dialog.ClientRectangle )
-							Assert-Ui ($dialog.MonitorDpi -eq $dpi -and $files.ClientSize.Height -ge 4 * $files.Font.Height) "publisher details reflow at $dpi DPI"
-
-							foreach ( $button in $anyway, $cancel ) {
-								Assert-Ui ($client.Contains( $button.Parent.RectangleToScreen( $button.Bounds ) )) "publisher actions fit at $dpi DPI"
-							}
+							Assert-UiDialogLayout $dialog $viewport $dpi
+							Assert-Ui ( $files.ClientSize.Height -ge 4 * $files.Font.Height ) "publisher details reflow at $dpi DPI"
 						}
 					}
 
@@ -1930,15 +1853,39 @@ function Invoke-UiSoftwareChecks {
 		function Read-UiConfig { return $script:config }
 		function Get-AgentsInstructionText { return "Operator fixture`nSecond line" }
 		$script:testLegacyValue = $true
+		$script:config.Remove('ActiveWorkspace')
+		$script:config.Remove('AgentPermissionMode')
+		$script:config.Remove('AgentNetwork')
+		$script:testPermissionChanges  = 0
+		$script:testPermissionConflict = $false
+		function Set-UiAgentPermissions ($Config, $Mode, $Network) {
+			Assert-Ui ($Config -eq $script:config) 'Each change uses the latest settings snapshot'
+			if ( $script:testPermissionConflict ) { throw 'Fixture permissions changed elsewhere.' }
+			++$script:testPermissionChanges
+			$next = $Config.Clone()
+			$next.AgentPermissionMode = $Mode
+			if ( $Mode -eq 'Custom' ) { $next.AgentNetwork = $Network } else { $next.Remove('AgentNetwork') }
+			$script:config = $next
+			return $next
+		}
 
 		try {
-			foreach ( $scenario in 'Saved', 'Snapshot', 'ReadAndClose', 'Reopen', 'Queue', 'AfterWrite', 'DirectOn', 'DirectOff', 'Stopped', 'FailedRead', 'Instructions' ) {
+			foreach ( $scenario in 'Saved', 'Snapshot', 'ReadAndClose', 'Reopen', 'Queue', 'AfterWrite', 'DirectOn', 'DirectOff',
+				'Stopped', 'FailedRead', 'Instructions', 'Permissions', 'PermissionsReopen', 'OldCustom', 'Scaling' ) {
 				$script:testRestrictionScenario = $scenario
 				$script:testRestrictionError = $null
 
 				switch ($scenario) {
 					Saved        { $script:config.RestrictGitCommands = $false }
 					Instructions { $script:config.RestrictGitCommands = $false }
+					PermissionsReopen {
+						$script:config.ActiveWorkspace = 'Sample'
+						$script:config.NamedWorkspaces = @(@{ Name = 'Sample'; PermissionMode = 'Application' })
+					}
+					OldCustom {
+						$script:config.AgentPermissionMode = 'Custom'
+						$script:config.AgentNetwork = $false
+					}
 					Snapshot     { $script:config.Remove('RestrictGitCommands') }
 					ReadAndClose { $script:testLegacyValue = $null }
 					Queue        { Start-UiSoftwareWorker Inventory }
@@ -1969,16 +1916,26 @@ function Invoke-UiSoftwareChecks {
 								{ $_ -in 'Saved', 'Snapshot', 'Reopen', 'AfterWrite' } {
 									$expected = $_ -in 'Snapshot', 'Reopen'
 									Assert-Ui (-not $script:softwareJob -and $box.Enabled -and $box.Checked -eq $expected) 'Opening a known preference must not start a check or change its value'
-								Assert-Ui ($state.Feedback.Text -ceq 'Also adds a rule asking agents to leave these commands to you.') 'The switch explains its effect on agent instructions'
+									Assert-Ui ($state.Feedback.Text -like '*agent instructions*Read-only checks still work.*') 'The switch explains its effect on agent instructions and read-only checks'
 								}
 								Saved {
 									Assert-Ui ($state.Editor.Text -ceq "Operator fixture`r`nSecond line" -and -not $state.Save.Enabled) 'Saved instructions open as editable Windows text without a pending write'
+									Assert-Ui ($state.Permissions.Choices.Inherit.Checked -and $state.Permissions.Choices.Custom.Enabled -and
+										-not $script:config['ActiveWorkspace']) 'Permissions are available without a named workspace'
 									$list = $state.List
 									$viewport = $list.Parent
 									Assert-Ui ( $dialog.FormBorderStyle -eq 'Sizable' -and $box.Parent.Controls.Count -eq 3 -and
 										$state.Commands.Top -eq $box.Bottom + $state.Commands.Margin.Top -and
-										-not $list.Contains($dialog.CancelButton) -and -not $viewport.VerticalScroll.Visible ) 'The complete setting fits directly below its checkbox without an extra button'
-									$dialog.ClientSize = [Drawing.Size]::new(340, 226)
+										-not $list.Contains($dialog.CancelButton) -and ( -not $viewport.VerticalScroll.Visible -or
+											$dialog.Height -ge [Windows.Forms.Screen]::GetWorkingArea($dialog).Height ) ) 'The complete setting fits directly below its checkbox without an extra button'
+									$dialog.Size = $dialog.MinimumSize
+									[Windows.Forms.Application]::DoEvents()
+									Assert-UiDialogLayout $dialog $viewport $dialog.MonitorDpi $state.Headings
+									$top = $state.Permissions.Heading.Top
+									$state.Feedback.Text = 'Checking Git restriction...'
+									[Windows.Forms.Application]::DoEvents()
+									Assert-Ui ($top -eq $state.Permissions.Heading.Top) 'Short progress text leaves the next section in place at minimum width'
+									Update-UiRestrictionsDialog
 									$added = @()
 
 									try {
@@ -2010,6 +1967,77 @@ function Invoke-UiSoftwareChecks {
 										$dialog.Bounds = $bounds
 										[Windows.Forms.Application]::DoEvents()
 									}
+								}
+								Permissions {
+									$permissions = $state.Permissions
+									$choices = $permissions.Choices
+									$position = $state.Editor.Bounds
+									Assert-Ui ($permissions.Scope.Text -like '*all workspaces*Linked projects follow Folder access.*' -and
+										$dialog.Controls.Find('AgentWrite', $true).Length -eq 0 -and
+										$dialog.Controls.Find('AgentNetwork', $true).Length -eq 0 -and
+										$choices.Custom.AccessibleDescription -like '*uploads*local previews*') 'One permission choice, without redundant checkboxes'
+									Assert-Ui ($permissions.Group.AccessibleName -ceq 'Agent permissions' -and $choices.Count -eq 3) 'Three choices share one native radio group'
+									foreach ( $choice in $choices.Values ) {
+										Assert-Ui ($choice -is [Windows.Forms.RadioButton] -and $choice.Enabled -and $choice.Visible -and
+											$choice.Parent -eq $permissions.Group -and $choice.AccessibleName -ceq $choice.Text -and
+											$choice.AccessibleDescription -ceq $permissions.Group.Controls[$choice.Name + 'Help'].Text) 'Each option has its own visible and accessible explanation'
+									}
+									Assert-Ui ($choices.Inherit.Checked -and $choices.Inherit.TabStop -and
+										$script:testPermissionChanges -eq 0) 'Inheriting settings does not write or claim specific grants'
+									$state.Editor.Text = 'Unsaved instruction'
+									$choices.Custom.PerformClick()
+									Assert-Ui ($script:config.AgentPermissionMode -eq 'Custom' -and $choices.Custom.Checked -and
+										$script:config.AgentNetwork -and $script:testPermissionChanges -eq 1) 'Network access takes one action and one save'
+									$choices.Custom.PerformClick()
+									Assert-Ui ($script:testPermissionChanges -eq 1) 'Reselecting the current policy does not save again'
+									$script:testPermissionError = ''
+									function Show-UiError ($Message) { $script:testPermissionError = $Message }
+									$script:testPermissionConflict = $true
+									$choices.Application.PerformClick()
+									$script:testPermissionConflict = $false
+									Assert-Ui ($choices.Custom.Checked -and -not $choices.Application.Checked -and
+										$script:testPermissionError -eq 'Fixture permissions changed elsewhere.' -and
+										$script:testPermissionChanges -eq 1) 'A conflict restores the saved radio choice without another write'
+									Assert-Ui (-not $box.Checked -and $state.Editor.Text -ceq 'Unsaved instruction' -and $state.Save.Enabled -and
+										$state.Editor.Bounds -eq $position) 'Permission changes leave Git and unsaved instructions in place'
+								}
+								PermissionsReopen {
+									$choices = $state.Permissions.Choices
+									Assert-Ui ($choices.Custom.Checked -and $script:testPermissionChanges -eq 1) 'Selecting a workspace does not override the global setting'
+									$choices.Application.PerformClick()
+									Assert-Ui ($script:config.AgentPermissionMode -eq 'Application' -and $choices.Application.Checked -and
+										-not $script:config.Contains('AgentNetwork') -and $script:testPermissionChanges -eq 2) 'Linux app settings remove the network override'
+									[void] $choices.Application.Focus()
+									$method = $choices.Application.GetType().GetMethod('ProcessDialogKey', [Reflection.BindingFlags]'Instance,NonPublic')
+									[void] $method.Invoke($choices.Application, @([Windows.Forms.Keys]::Up))
+									Assert-Ui ($script:config.AgentPermissionMode -eq 'Inherit' -and $choices.Inherit.Checked -and
+										$script:testPermissionChanges -eq 3) 'Arrow keys can return to Windows inheritance'
+								}
+								OldCustom {
+									Assert-Ui ($state.Permissions.Choices.Application.Checked -and $script:testPermissionChanges -eq 3 -and
+										$script:config.AgentPermissionMode -ceq 'Custom' -and -not $script:config.AgentNetwork) 'Older unchecked network overrides display as app settings without writing'
+								}
+								Scaling {
+									$viewport = $state.List.Parent
+									$initialDpi = $dialog.MonitorDpi
+									$state.Editor.Text = 'Preserve this draft'
+
+									# Refit at an unchanged DPI before moving between displays.
+									foreach ( $dpi in @( $initialDpi, 96, 120, 144, 192, 96, $initialDpi ) ) {
+										[AgentsTestMonitor]::Change($dialog.Handle, $dpi, $dialog.Left, $dialog.Top, $dialog.Width, $dialog.Height)
+										[Windows.Forms.Application]::DoEvents()
+										Assert-UiDialogLayout $dialog $viewport $dpi $state.Headings
+										$area = [Windows.Forms.Screen]::GetWorkingArea($dialog)
+										Assert-Ui ( -not $viewport.VerticalScroll.Visible -or $dialog.Height -ge $area.Height ) "Restrictions uses available height before scrolling at $dpi DPI"
+										Assert-Ui ($state.Editor.Height -ge 5 * $dialog.Font.Height -and $state.Editor.Height -le 9 * $dialog.Font.Height -and
+											$state.Editor.Text -ceq 'Preserve this draft') "The instruction editor keeps a useful size at $dpi DPI"
+									}
+									$editorHeight = $state.Editor.Height
+									$dialog.Height += 60
+									[Windows.Forms.Application]::DoEvents()
+									Assert-Ui ($state.Editor.Height -gt $editorHeight -or $viewport.VerticalScroll.Visible) 'Extra height goes to the instruction editor'
+									$bounds = $dialog.Bounds
+									$commandBounds = $state.Commands.Bounds
 								}
 								ReadAndClose {
 									Assert-Ui ($script:softwareJob.Action -ceq 'GitStatus' -and -not $box.Enabled -and $box.CheckState -eq 'Indeterminate') 'No saved setting or observation starts one read'

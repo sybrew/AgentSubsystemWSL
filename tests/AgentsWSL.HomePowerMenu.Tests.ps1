@@ -129,8 +129,10 @@ try {
 			$actions = $bar.Controls['HomeToolbarActions']
 			Assert-PowerMenu ($refresh.Height -eq $peer.Height -and $power.Height -eq $peer.Height -and $refresh.Height -eq $refresh.Width) "Both trailing actions must match a standard toolbar button's height at scale $scale."
 			Assert-PowerMenu ($refresh.Top -eq $power.Top -and $refresh.Right + $refresh.Margin.Right + $power.Margin.Left -eq $power.Left -and
-				$actions.Right -le $refresh.Left) "Refresh and power must stay adjacent at scale $scale."
-			Assert-PowerMenu ($bar.ClientRectangle.Contains($power.Bounds) -and $power.Right -ge $bar.ClientSize.Width - $power.Margin.Right - 1 -and $actions.Right -le $power.Left) "Power must stay top-right at scale $scale."
+				($actions.Right -le $refresh.Left -or $actions.Bottom -le $refresh.Top)) "Refresh and power must stay adjacent at scale $scale."
+			$toggle = $bar.Controls['ShowMissingApps']
+			Assert-PowerMenu ($bar.ClientRectangle.Contains($toggle.Bounds) -and $toggle.Left -gt $power.Right -and
+				$toggle.Width -ge $toggle.PreferredSize.Width -and $toggle.Right -eq $bar.ClientSize.Width) "Show missing apps must fit to the right of Power at scale $scale."
 			foreach ( $action in $actions.Controls ) {
 				Assert-PowerMenu ($actions.ClientRectangle.Contains($action.Bounds) -and $action.Width -ge $action.PreferredSize.Width) "A toolbar label was clipped at scale $scale."
 			}

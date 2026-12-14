@@ -100,8 +100,8 @@ public static class ReadmeDisplay {
 	}
 }
 '@ -ReferencedAssemblies 'System.Windows.Forms.dll','System.Drawing.dll'
-# Lay out the fixture at 96 DPI, even on a scaled monitor.
-$previousDpi = [ReadmeDisplay]::SetThreadDpiAwarenessContext( [IntPtr]::new( -1 ) )
+# Use native pixels. Printing a DPI-virtualized window blurs the controls.
+$previousDpi = [ReadmeDisplay]::SetThreadDpiAwarenessContext( [IntPtr]::new( -4 ) )
 [Windows.Forms.Application]::EnableVisualStyles()
 [Windows.Forms.Application]::SetUnhandledExceptionMode( 'ThrowException' )
 [Windows.Forms.Application]::SetCompatibleTextRenderingDefault( $false )
@@ -202,11 +202,14 @@ try {
 	New-AgentsMainForm
 	$script:form.ShowInTaskbar = $false
 	$script:form.Opacity       = 0
-	$script:form.ClientSize    = [Drawing.Size]::new( 840, 555 )
+	$scale = $script:form.CurrentAutoScaleDimensions.Width / 96.0
+	$script:form.ClientSize    = [Drawing.Size]::new( [int]( 840 * $scale ), [int]( 555 * $scale ) )
 	$script:form.StartPosition = 'Manual'
 	$script:form.Location      = [Drawing.Point]::new( -16000, -16000 )
 	[ReadmeDisplay]::ShowFixture( $script:form )
 	$script:folders.UpdateMetrics( [int]$script:form.MonitorDpi )
+	# The nonactivating fixture bypasses the normal Load handlers.
+	Set-UiResourceLayout $script:resourceCharts.Parent $script:form.MonitorDpi
 	Set-UiVmIndicator 'Online'
 
 	if ( $script:folders.Rows.Count -ne $script:config.Folders.Count -or
@@ -232,8 +235,7 @@ try {
 		}
 
 		if ( $entry.Key -eq 'WSL resources' ) {
-			# Leave the full limits panel visible above the status row.
-			$script:form.ClientSize = [Drawing.Size]::new( 840, 600 )
+			$script:form.ClientSize = [Drawing.Size]::new( [int]( 840 * $scale ), [int]( 630 * $scale ) )
 			$samples = @( Get-ReadmeResourceSamples )
 			Update-UiResourceCharts @{ Now = 60; State = 'Running'; Samples = $samples }
 			[Windows.Forms.Application]::DoEvents()

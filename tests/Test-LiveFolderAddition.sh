@@ -43,8 +43,13 @@ print('\n'.join(sorted(mounts, key=len, reverse=True)), end='\n' if mounts else 
 PY
 )
 
+# Production reserves directories under /work on the distro filesystem.
+# A separate mount at /work would make every new target overlap that mount.
+if [[ -L /work ]] || mountpoint -q /work; then
+	echo 'Use a disposable distro with an unmounted /work directory.' >&2
+	exit 2
+fi
 install -d -m 755 /work
-mount -t tmpfs -o mode=0755 tmpfs /work
 install -d -m 755 "$old"
 owner=$(tr -d '-' </proc/sys/kernel/random/uuid)
 guest() { /bin/bash "$source_dir/provision-guest.sh" "$@"; }

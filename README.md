@@ -53,7 +53,7 @@ Open **WSL resources** to monitor CPU usage, memory pressure, and disk and netwo
 
 - **WSL resources** lets you enable Linux GUI apps for this workspace, which runs headless by default. CPU and memory limits apply to all WSL 2 distributions. Applying those limits shuts down all distros for your Windows account.
 - **Software** lists installed packages, versions and sources. AgentSubSystem checks supported tools for updates at launch and every 24 hours while running. Choose **Check for updates** to refresh sooner, or select packages and choose **Install selected updates**.
-- **Home → Restrictions** lets you write instructions for new agent chats and block selected Git commands to help prevent accidental commits and pushes. Other tools can still change a writable project and its history. [Where to find the default prompts](docs/Guide.md#where-to-find-the-default-prompts)
+- **Home → Restrictions** lets you [set agent permissions for all workspaces](docs/Guide.md#choose-agent-permissions), write [agent instructions](docs/Guide.md#where-to-find-the-default-prompts) and block selected Git commands to help prevent accidental commits and pushes. Linked projects follow **Folder access**. Other tools can still change a writable project and its history.
 
 ## License and support
 

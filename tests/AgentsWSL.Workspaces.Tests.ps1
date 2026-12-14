@@ -4,6 +4,7 @@ Set-StrictMode -Version 2
 $app = Join-Path $PSScriptRoot '..\app'
 . (Join-Path $app 'AgentsWSL.Portable.ps1')
 . (Join-Path $app 'AgentsWSL.Workspaces.ps1')
+. (Join-Path $app 'AgentsWSL.HomeWindow.ps1')
 
 function Assert-Group ($Pass, $Message) {
 	if ( -not $Pass ) { throw "Workspace regression. $Message" }
@@ -46,6 +47,21 @@ try {
 	$saved = Import-PowerShellDataFile -LiteralPath $path
 	$loaded = Get-AgentsActiveWorkspace $saved
 	$plan = Get-AgentsWorkspacePlan $saved $loaded -CheckLocation
+	Assert-Group ((Get-AgentsPermissionMode $saved) -ceq 'Inherit' -and -not $loaded.Contains('PermissionMode') -and
+		-not $plan.permissions.Count) 'A new workspace stored a policy override or implied an extra grant.'
+	$old = $loaded.Clone()
+	$special = @{ Folders = @(@{ Windows = 'D:\Apps\.cursor' }, @{ Windows = 'D:\Apps\.cursor-2' }) }
+	$aliases = @(Get-AgentsWorkspaceMembers $special)
+	Assert-Group (($aliases.Name -join '|') -ceq '.cursor-2|.cursor-2-2') 'A link could be mistaken for an app settings directory.'
+	Assert-Group ((Get-AgentsWorkspaceMembers $special -OriginalNames)[0].Name -ceq '.cursor') 'Legacy identity recovery lost an original name.'
+	$old.CodexNetwork = $true
+	$old.CodexWrite = $true
+	$old.PermissionMode = 'Custom'
+	$old.AgentNetwork = $true
+	$prior = New-AgentsNamedWorkspace $cfg $old.Name $old.Folders -Original $old
+	Assert-Group ((Get-AgentsWorkspaceRevision $prior) -ceq (Get-AgentsWorkspaceRevision $loaded) -and
+		-not (Get-AgentsWorkspacePlan $cfg $old).permissions.Count) 'A legacy setting persisted or granted access to other workspaces.'
+	Assert-Group (-not $plan.folders[0].writable -and $plan.folders[1].writable -and -not $plan.folders[2].writable) 'The plan lost individual share permissions.'
 	Assert-Group ($plan.key -cmatch '^Web-Docs-[a-f0-9]{16}$' -and $plan.key -ceq (Get-AgentsWorkspaceKey $group)) 'Workspace key changed on reload.'
 	Assert-Group ($plan.folders.Count -eq 3 -and $plan.folders[0].name -ceq $leaf -and
 		$plan.folders[1].name -ceq "$leaf-2" -and $plan.folders[1].path -ceq "/work/other/$leaf") 'Duplicate leaf names or Unicode paths did not survive.'
@@ -88,6 +104,75 @@ try {
 	$saved.ActiveWorkspace = 'Missing'
 	Assert-GroupError { Get-AgentsActiveWorkspace $saved } 'existing workspace'
 
+	# Save through the Home handler using a real settings file and an inert queue.
+	$script:configPath = $path
+	$script:settingsRevision = Get-AgentsConfigRevision $path
+	$script:syncRequests = @()
+	function Read-UiConfig {
+		$current = Import-PowerShellDataFile -LiteralPath $script:configPath
+		Add-Member -InputObject $current -NotePropertyName AgentsUiRevision -NotePropertyValue (Get-AgentsConfigRevision $script:configPath)
+		return $current
+	}
+	function Request-UiWorkspaceSync ($Updates) { $script:syncRequests += $Updates }
+	$script:config = Read-UiConfig
+	$parallel = Read-UiConfig
+	$parallel.ShowMissingApps = $true
+	$parallel.NamedWorkspaces[0] = $old
+	$parallel.NamedWorkspaces += New-AgentsNamedWorkspace $cfg 'Second' @($folders[1])
+	$parallel.ActiveWorkspace = 'Second'
+	Save-SandboxConfig $parallel $path
+	$before = $script:config
+	$network = Set-UiAgentPermissions $before Custom $true
+	$stored = Read-UiConfig
+	Assert-Group ($network.AgentNetwork -and $network.AgentPermissionMode -ceq 'Custom' -and
+		$stored.ShowMissingApps -and $stored.NamedWorkspaces.Count -eq 2 -and $stored.ActiveWorkspace -ceq 'Second' -and
+		$script:syncRequests.Count -eq 2) 'The app-wide preference lost concurrent edits or skipped a group.'
+	foreach ( $entry in $stored.NamedWorkspaces ) {
+		Assert-Group (-not $entry.Contains('AgentNetwork') -and -not $entry.Contains('PermissionMode') -and
+			-not $entry.Contains('CodexNetwork') -and -not $entry.Contains('CodexWrite')) 'A retired override survived a settings change.'
+		$view = Get-AgentsWorkspacePlan $stored $entry
+		$grants = $view.permissions
+		Assert-Group ($grants.Count -eq 3 -and $grants.codex.network -and $grants.grok.network -and $grants['grok-build'].network -and
+			-not $grants.codex.Contains('paths')) 'A network preference changed folder access or missed a workspace.'
+	}
+	Assert-Group ((Get-AgentsWorkspaceRevision (Get-AgentsRequestedWorkspace $stored $loaded.Key -SyncOnly)) -ceq
+		(Get-AgentsWorkspaceRevision $loaded)) 'Network preferences changed the workspace identity.'
+	Assert-GroupError { Set-UiAgentPermissions $before Custom $false } 'Permissions changed'
+	Assert-Group ($script:syncRequests.Count -eq 2) 'A stale update reached the workspace queue.'
+
+	$script:syncRequests = @()
+	Request-UiPermissionSync $stored -ChangedMounts '/work/web'
+	Assert-Group ($script:syncRequests.Count -eq 1 -and $script:syncRequests[0].Key -ceq $loaded.Key) 'A folder change queued unrelated groups.'
+	$stored.Folders[1].Access = 'read-only'
+	Assert-Group (-not (Get-AgentsWorkspacePlan $stored $stored.NamedWorkspaces[1]).folders[0].writable) 'A downgrade left stale write access.'
+	$stored.AgentNetwork = 'true'
+	Assert-Group (-not (Get-AgentsClientPreferences $stored).Count) 'Malformed network settings granted access.'
+
+	$off = Set-UiAgentPermissions $network Application $true
+	Assert-Group (-not $off.AgentNetwork -and -not (Get-AgentsClientPreferences $off -ReadPreferences).Count -and
+		(Get-AgentsPolicyHash $off) -ceq $policy) 'Application mode retained network preferences or changed the mount policy.'
+	foreach ( $client in 'codex', 'grok' ) {
+		foreach ( $prefix in 'agentswsl-launch ', 'agentswsl-launch /usr/bin/env --chdir "/work/Project & Tools" ' ) {
+			$start = @{ Arguments = $prefix + $client }
+			Set-AgentsDirectTerminalPreferences $off $start $client
+			Assert-Group ($start.Arguments -ceq ($prefix + $client)) 'Application mode rewrote a direct launch.'
+			Set-AgentsDirectTerminalPreferences $network $start $client
+			Assert-Group ($start.Arguments.StartsWith($prefix + '/usr/bin/python3 -I -B -c ') -and
+				$start.Arguments.Length -lt 20000 -and $start.Arguments -cmatch ' --terminal ([a-zA-Z0-9+/=]+)$') 'Direct terminal lost its directory or interactive arguments.'
+			$profile = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1]))
+			Assert-Group ($profile -ceq ('{"' + $client + '":{"network":true}}')) 'Direct launch carried unrelated client settings or paths.'
+		}
+	}
+	Assert-GroupError { Set-AgentsDirectTerminalPreferences $network @{ Arguments = 'launch grok' } codex } 'Unexpected terminal'
+	$parallel = Read-UiConfig
+	$parallel.ActiveWorkspace = ''
+	$parallel.NamedWorkspaces = @()
+	Save-SandboxConfig $parallel $path
+	$count = $script:syncRequests.Count
+	$empty = Set-UiAgentPermissions $off Inherit $false
+	Assert-Group ((Get-AgentsPermissionMode $empty) -ceq 'Inherit' -and -not $empty.NamedWorkspaces.Count -and
+		$script:syncRequests.Count -eq $count) 'Changing preferences without any workspace started a sync or lost the mode.'
+
 	$registration = [guid]::NewGuid()
 	function Get-AgentsOwner { return @{ Id = $registration } }
 	function Start-AgentsWslTerminal ($Arguments, [switch]$PreferTerminal, $AddingPolicyHash) {
@@ -103,6 +188,12 @@ try {
 	}
 	Assert-GroupError { Start-AgentsWorkspaceTerminal $cfg ($target + '"') 'shell' $policy } 'Invalid workspace'
 	Assert-GroupError { Start-AgentsWorkspaceTerminal $cfg $target 'other' $policy } 'Unknown sandbox app'
+	foreach ( $client in 'agy', 'grok' ) {
+		$line = Start-AgentsWorkspaceTerminal $cfg $target $client $policy 'dGVzdA=='
+		Assert-Group ($line.Contains('os.execvp') -and $line.EndsWith(" $client dGVzdA==")) 'Directory arguments were lost or parsed by a shell.'
+		Assert-GroupError { Start-AgentsWorkspaceTerminal $cfg $target $client $policy 'text" -x' } 'linked folders'
+	}
+	Assert-Group ((Start-AgentsWorkspaceTerminal $cfg $target 'grok' $policy 'profile').EndsWith(' grok --sandbox agentsubsystem')) 'Missing Grok profile.'
 	'PASS  Workspace persistence, member identity, duplicate names, isolated settings and guarded terminal arguments.'
 } finally {
 	[IO.File]::Delete($path)

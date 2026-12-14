@@ -59,11 +59,11 @@ namespace AgentsWSL {
 			Controls.AddRange( new Control[] { Memory, Throughput } );
 		}
 
-		private int Gap {
+		public int Gap {
 			get { return Math.Max( 6, Font.Height * 3 / 4 ); }
 		}
 
-		private bool SideBySide( int width ) {
+		public bool SideBySide( int width ) {
 			return width >= 2 * Memory.TwoColumnWidth + Gap;
 		}
 

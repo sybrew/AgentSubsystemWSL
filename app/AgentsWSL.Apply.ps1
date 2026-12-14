@@ -1001,6 +1001,7 @@ function Write-AgentIdentity {
 	)
 	Invoke-WslRoot ($tools -join [char]10)
 	$description = @(
+		'For temporary downloads, builds and previews, use a private directory from `mktemp -d /tmp/agent.XXXXXXXX`. Keep requested deliverables in the agreed location.'
 		'The Windows inbox is read-only. Files appear under the year and zero-padded day of year.'
 		('Inbox: ' + $Config.InboxMount)
 		('When asked for a recently deposited file, look for the newest item across the last {0} daily folders, starting with today. The preceding day on January 1 is in the previous year.' -f $Config.DumpRecentDays)

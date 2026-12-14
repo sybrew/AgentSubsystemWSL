@@ -19,6 +19,7 @@ $suites                = @(
 	@{ Name = 'Error diagnostics'; File = 'AgentsWSL.Diagnostics.Tests.ps1'; Args = @() }
 	@{ Name = 'Home app shortcuts'; File = 'AgentsWSL.Apps.Tests.ps1'; Args = @() }
 	@{ Name = 'Named workspace settings'; File = 'AgentsWSL.Workspaces.Tests.ps1'; Args = @() }
+	@{ Name = 'Windows permission inheritance'; File = 'AgentsWSL.AgentPermissions.Tests.ps1'; Args = @() }
 	@{ Name = 'Workspace manager'; File = 'AgentsWSL.WorkspaceDialog.Tests.ps1'; Args = @() }
 	@{ Name = 'Workspace launches'; File = 'AgentsWSL.WorkspaceLaunch.Tests.ps1'; Args = @() }
 	@{ Name = 'Home power menu'; File = 'AgentsWSL.HomePowerMenu.Tests.ps1'; Args = @() }

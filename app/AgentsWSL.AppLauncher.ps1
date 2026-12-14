@@ -15,7 +15,7 @@ $script:editorLaunchJobs      = @{}
 $script:workspaceSyncPending  = [ordered]@{}
 $script:workspaceSyncJob      = $null
 $script:workspaceSyncError    = ''
-$script:workspaceSyncBusyText = 'Updating workspace folders...'
+$script:workspaceSyncBusyText = 'Updating workspace...'
 $script:workspaceSyncWaitText = 'Saved. Waiting for folder access...'
 $script:claudeDesktopState    = $null
 $script:claudeEnrollment      = $null
@@ -187,7 +187,7 @@ function Update-UiWorkspaceSync {
 				} elseif ( $job.Output.GetAwaiter().GetResult().Trim() -ceq 'Deferred' ) {
 					$pending.Clear()
 					if ( -not $script:workspaceSyncError ) {
-						Set-UiStatus 'Saved. Workspace folders will update on the next launch.' 'Info'
+						Set-UiStatus 'Saved. Workspace will update on the next launch.' 'Info'
 						return
 					}
 				} else {
@@ -204,7 +204,7 @@ function Update-UiWorkspaceSync {
 
 	if ( $pending.Count -and ($script:workspacePowerJob -or $script:wslShutdownJob) ) {
 		$pending.Clear()
-		Set-UiStatus 'Saved. Workspace folders will update on the next launch.' 'Info'
+		Set-UiStatus 'Saved. Workspace will update on the next launch.' 'Info'
 		return
 	}
 	if ( $pending.Count -and $script:mountBusy ) { return }
@@ -233,7 +233,7 @@ function Update-UiWorkspaceSync {
 	if ( $script:workspaceSyncError ) {
 		Set-UiStatus $script:workspaceSyncError 'Error'
 	} elseif ( $updated -and $script:actionText -eq $script:workspaceSyncBusyText ) {
-		Set-UiStatus 'Workspace folders updated in WSL.' 'Ready'
+		Set-UiStatus 'Workspace updated in WSL.' 'Ready'
 	} elseif ( $script:actionText -in $script:workspaceSyncWaitText, $script:workspaceSyncBusyText ) {
 		Set-UiStatus ''
 	}

@@ -27,7 +27,7 @@ function Update-UiHomeAvailability {
 	$canOpen   = $checking -and $script:addingLaunchConfig -and -not $script:mountChangeQueued
 	$waitingForGroup = $false
 	if ( $canOpen -and $script:config['ActiveWorkspace'] ) {
-		# Never offer to open a different or incomplete group during an addition.
+		# An active workspace must be available in full before opening.
 		try {
 			$group = Get-AgentsActiveWorkspace $script:config
 			$plan  = Get-AgentsWorkspacePlan $script:addingLaunchConfig $group
@@ -44,12 +44,14 @@ function Update-UiHomeAvailability {
 		$pending                 = $script:pendingSshLaunches.ContainsKey([string]$app.Command) -or $script:editorLaunchJobs.ContainsKey([string]$app.Command)
 		$hadLaunchFocus          = $tile.Launch.Focused
 		$tile.Launch.IsLaunching = $pending
-		$tile.Launch.Enabled     = $Ready -and ($pending -or (($protected -or $waitable) -and $available -and -not $profileIssue))
+		# IsLaunching prevents repeat activation while the button keeps keyboard focus.
+		$enabled                 = ($pending -and ($Ready -or $canOpen)) -or
+			($Ready -and ($protected -or $waitable) -and $available -and -not $profileIssue)
 		$caption                 = [string]$app.Description
 		$waiting                 = $checking -and -not $pending
 
 		if ( $app.Section -ceq 'IDE' -and (Test-AgentsHeadless $script:config) ) {
-			$tile.Launch.Enabled = $false
+			$enabled = $false
 			$caption = 'Linux GUI apps are off in WSL resources.'
 			$profileIssue = $null
 			$waiting = $false
@@ -99,15 +101,13 @@ function Update-UiHomeAvailability {
 			$caption = ''
 		}
 
-		$waiting = $waiting -and $false -ne $app.Available -and -not ($tile.Setup -and ($primary -or $status))
-		$offer = $waiting -and $canOpen -and ($available -or -not $app.Command)
+		$waiting             = $waiting -and $false -ne $app.Available -and -not ($tile.Setup -and ($primary -or $status))
+		$useVerified         = $waiting -and $canOpen -and ($available -or -not $app.Command)
+		$tile.Launch.Enabled = $enabled -or $useVerified
+
 		if ( $waiting ) {
-			$caption = if ( $offer ) { 'New folders pending' } else { 'Checking folders' }
+			$caption = if ( $useVerified ) { '' } else { 'Checking folders' }
 		}
-		$hadOverrideFocus = $tile.Card.OpenAnyway.Focused
-		$tile.Card.SetOpenAnyway($offer)
-		if ( $hadOverrideFocus -and $tile.Launch.Enabled ) { [void]$tile.Launch.Focus() }
-		if ( $hadLaunchFocus -and $offer ) { [void]$tile.Card.OpenAnyway.Focus() }
 
 		if ( $tile.Setup ) {
 			if ( $tile.Launch.Enabled -and -not $status ) {
@@ -132,6 +132,8 @@ function Update-UiHomeAvailability {
 			'Opening ' + $app.Name
 		} elseif ( $profileIssue ) {
 			$profileIssue
+		} elseif ( $useVerified ) {
+			'Opens with verified folders while new folders are checked.'
 		} elseif ( $waiting ) {
 			$caption
 		} elseif ( $tile.Setup ) {
@@ -147,7 +149,7 @@ function Update-UiHomeAvailability {
 		$message = if ( $waitingForGroup ) {
 			'This workspace needs a pending folder. Wait or choose another workspace.'
 		} elseif ( $canOpen ) {
-			'Open anyway uses verified folders. New folders appear when ready.'
+			'Verifying folders. New folders appear when ready.'
 		} elseif ( $checking ) {
 			'Launch paused. See progress in Folder access.'
 		} elseif ( $script:wslShutdownJob -or $script:workspacePowerJob ) {
@@ -235,7 +237,7 @@ function New-UiHomeTile {
 	$button.AutoSize       = $false
 	$button.AutoEllipsis   = $true
 	$button.Dock           = 'Fill'
-	$button.Add_Click({ param($sender, $eventArgs) Start-UiAgent ([string]$sender.Tag.Command) })
+	$button.Add_Click({ param($sender, $eventArgs) Start-UiAgent ([string]$sender.Tag.Command) -FromHome })
 	$setup        = $info = $null
 	$widestAction = ''
 
@@ -252,11 +254,6 @@ function New-UiHomeTile {
 	$card.AccessibleRole = 'Grouping'
 	$card.AccessibleName = $App.Name
 	$card.Dock           = 'Fill'
-	$card.OpenAnyway.Name = 'OpenAnyway_' + $App.Command
-	$card.OpenAnyway.Tag = [string]$App.Command
-	$card.OpenAnyway.AccessibleName = $App.Name + ' - Open anyway'
-	Set-UiSettingHelp $card.OpenAnyway 'Use verified folders while new folders are checked. If your SSH workspace is pending, the editor opens its default Linux folder.'
-	$card.OpenAnyway.Add_Click({ param($sender, $eventArgs) Start-UiAgent ([string]$sender.Tag) -OpenAnyway })
 
 	return @{ Container = $card; Launch = $button; Caption = $card.Status; Setup = $setup; Info = $info; Card = $card }
 }
@@ -371,6 +368,13 @@ function Set-UiHomeDialogTheme ([bool]$Dark) {
 		if ( $dialog -and -not $dialog.IsDisposed ) {
 			$dialog.DarkTitleBar = $Dark
 			[AgentsWSL.AppTheme]::Apply($dialog, $Dark)
+
+			if ( $dialog -eq $script:restrictionsDialog -and -not [Windows.Forms.SystemInformation]::HighContrast ) {
+				$tone = if ( $Dark ) { 199 } else { 77 }
+				foreach ( $label in $dialog.Tag.Descriptions ) {
+					$label.ForeColor = [Drawing.Color]::FromArgb( $tone, $tone, $tone )
+				}
+			}
 		}
 	}
 }
@@ -382,6 +386,7 @@ function Show-UiWorkspaceDialog {
 	$script:workspaceDialog = $dialog
 
 	try {
+		$dialog.SuspendLayout()
 		Initialize-UiHomeDialog $dialog 'Editor defaults'
 		$dialog.ClientSize = [Drawing.Size]::new(464, 440)
 		$layout            = New-UiHomeDialogLayout
@@ -415,6 +420,7 @@ function Show-UiWorkspaceDialog {
 			$label.Margin = [Windows.Forms.Padding]::new(0, 0, 0, 4)
 			Add-UiLine $fields $label
 			$box                = [Windows.Forms.ComboBox]::new()
+			$box.AutoSize       = $true
 			$box.Name           = 'Workspace_' + $client.Key
 			$box.AccessibleName = $client.Value + ' Linux folder'
 			$box.Dock           = 'Fill'
@@ -434,7 +440,6 @@ function Show-UiWorkspaceDialog {
 		}
 		# Reserve space for validation. A long error can scroll without moving Save.
 		$errorArea               = [Windows.Forms.Panel]::new()
-		$errorArea.Height        = 2 * $dialog.Font.Height + 4
 		$errorArea.Anchor        = 'Left,Right'
 		$errorArea.Margin        = [Windows.Forms.Padding]::new(0, 4, 0, 0)
 		$feedback                = [Windows.Forms.RichTextBox]::new()
@@ -527,6 +532,7 @@ function Show-UiWorkspaceDialog {
 			}
 			$fieldsHeight = $fields.GetPreferredSize($space).Height
 			$errorArea    = $owner.Tag.Feedback.Parent
+			$errorArea.Height = 2 * $owner.Font.Height + [int]( 4 * $owner.MonitorDpi / 96.0 )
 			$actions      = $owner.AcceptButton.Parent
 			$footer       = $errorArea.Height + $errorArea.Margin.Vertical + $actions.GetPreferredSize($space).Height + $actions.Margin.Vertical
 			$chrome       = $owner.Size - $owner.ClientSize
@@ -555,6 +561,7 @@ function Show-UiWorkspaceDialog {
 		$dialog.CancelButton  = $cancel
 		$dialog.ActiveControl = $choices['grok-build']
 		Set-UiHomeDialogTheme ((Get-UiThemeMode) -eq 'Dark')
+		$dialog.ResumeLayout( $true )
 		[void]$dialog.ShowDialog($OwnerWindow)
 	} finally {
 		$script:workspaceDialog = $null
@@ -655,7 +662,6 @@ function Update-UiWorkspaceSelector {
 	$box.SelectedIndex = if ( $active ) { $box.Items.IndexOf($active) } else { 0 }
 	$selection = $box.SelectedIndex
 	$hint = $box.Parent.Controls['WorkspaceSummary']
-	$hint.MinimumSize = [Drawing.Size]::new([Windows.Forms.TextRenderer]::MeasureText('999 folders', $box.Font).Width, 0)
 	if ( $selection -gt 0 ) {
 		$count = $groups[$selection - 1].Folders.Count
 		$hint.Text = if ( $count -eq 1 ) { '1 folder' } else { "$count folders" }
@@ -691,6 +697,63 @@ function Set-UiActiveWorkspace ($Box) {
 	}
 }
 
+function Request-UiPermissionSync ($Config, [string[]] $ChangedMounts) {
+
+	# Reuse the background queue. A stopped guest or unavailable group
+	# picks up the latest settings when it next opens.
+	$groups = @(foreach ( $entry in $Config['NamedWorkspaces'] ) {
+		if ( -not $entry ) { continue }
+		try {
+			$group = New-AgentsNamedWorkspace $Config $entry.Name $entry.Folders -Original $entry
+			$plan  = Get-AgentsWorkspacePlan $Config $group
+			if ( $ChangedMounts -and -not @($plan.folders | Where-Object { $_.root -cin $ChangedMounts }).Count ) {
+				continue
+			}
+			$group
+		} catch {
+			# Invalidated groups are reviewed on launch or in Workspaces.
+			continue
+		}
+	})
+	if ( $groups.Count ) { Request-UiWorkspaceSync $groups }
+}
+
+function Set-UiAgentPermissions {
+	param($Config, [ValidateSet('Application', 'Inherit', 'Custom')] [string] $Mode, [bool] $Network)
+
+	# Merge concurrent folder edits, but never overwrite an intervening
+	# change to the same settings from another window.
+	$guard = Enter-AgentsSettingsLock $script:configPath
+	try {
+		$next = Read-UiConfig
+		if ( (Get-AgentsPermissionRevision $next) -cne (Get-AgentsPermissionRevision $Config) ) {
+			throw 'Permissions changed. Reopen Restrictions to review the current settings.'
+		}
+
+		$next.AgentPermissionMode = $Mode
+		$next.AgentNetwork = $Mode -ceq 'Custom' -and $Network
+		foreach ( $entry in $next['NamedWorkspaces'] ) {
+			if ( $entry -isnot [Collections.IDictionary] ) { continue }
+			foreach ( $field in 'PermissionMode', 'CodexNetwork', 'CodexWrite', 'AgentNetwork', 'AgentWrite' ) {
+				$entry.Remove($field)
+			}
+		}
+
+		$revision = Save-SandboxConfig $next $script:configPath -ExpectedHash $next.AgentsUiRevision -PassThru
+		if ( $script:settingsRevision -ceq $next.AgentsUiRevision ) {
+			$script:settingsRevision = $revision
+		}
+		$next.AgentsUiRevision = $revision
+		$script:config = $next
+	} finally {
+		$guard.ReleaseMutex()
+		$guard.Dispose()
+	}
+
+	Request-UiPermissionSync $next
+	return $next
+}
+
 function New-UiWorkspaceSelector {
 
 	$row = [Windows.Forms.TableLayoutPanel]::new()
@@ -698,23 +761,36 @@ function New-UiWorkspaceSelector {
 	$row.Dock        = 'Fill'
 	$row.AutoSize    = $true
 	$row.ColumnCount = 3
-	$row.Margin      = [Windows.Forms.Padding]::new(6, 0, 6, 2)
+	$row.Margin      = [Windows.Forms.Padding]::new(4, 6, 4, 0)
 	[void]$row.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('AutoSize'))
 	[void]$row.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent', 100))
 	[void]$row.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('AutoSize'))
-	$row.Controls.Add((New-UiLabel 'Workspace'), 0, 0)
+	$label = New-UiLabel 'Workspace'
+	$label.Margin = [Windows.Forms.Padding]::Empty
+	$row.Controls.Add($label, 0, 0)
 	$box = [AgentsWSL.ThemeChoiceBox]::new()
 	$box.Name           = 'ActiveWorkspace'
 	$box.AccessibleName = 'Workspace for Home and tray apps'
 	$box.DropDownStyle  = 'DropDownList'
-	$box.Dock           = 'Fill'
-	$box.Margin         = [Windows.Forms.Padding]::new(8, 3, 8, 3)
+	# Let the native combo choose its height, including its non-client border.
+	$box.AutoSize       = $true
+	$box.Anchor         = 'Left, Right'
+	$box.Margin         = [Windows.Forms.Padding]::new(12, 4, 12, 4)
 	$box.Add_SelectionChangeCommitted({ param($sender, $eventArgs) Set-UiActiveWorkspace $sender })
 	Set-UiSettingHelp $box 'Applies to new launches from Home and the tray. App defaults restores your usual starting folders.'
 	$row.Controls.Add($box, 1, 0)
 	$summary = New-UiLabel ''
 	$summary.Name = 'WorkspaceSummary'
 	$summary.TextAlign = 'MiddleRight'
+	$summary.Margin = [Windows.Forms.Padding]::Empty
+	$summary.Anchor = 'Right'
+	$fitCount = {
+		param($sender, $eventArgs)
+		$width = [Windows.Forms.TextRenderer]::MeasureText('999 folders', $sender.Font).Width
+		$sender.MinimumSize = [Drawing.Size]::new($width, 0)
+	}
+	$summary.Add_HandleCreated($fitCount)
+	$summary.Add_FontChanged($fitCount)
 	$row.Controls.Add($summary, 2, 0)
 	$script:workspaceSelector = $box
 	$row.Visible = $false
@@ -725,13 +801,17 @@ function New-UiHomeToolbar {
 
 	$bar             = New-Object AgentsWSL.HomeToolbar
 	$bar.Name        = 'HomeToolbar'
-	$bar.ColumnCount = 3
+	$bar.ColumnCount = 4
+	$bar.RowCount    = 2
+	[void]$bar.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'))
+	[void]$bar.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'))
 	$bar.AutoSize    = $true
 	$bar.Dock        = 'Fill'
 	[void]$bar.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent', 100))
 	[void]$bar.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('AutoSize'))
 	[void]$bar.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('AutoSize'))
-	# Keep Refresh and power together on the right while the named actions wrap.
+	[void]$bar.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('AutoSize'))
+	# Keep Refresh, power and the display preference together when the actions wrap.
 	$actions              = New-Object Windows.Forms.FlowLayoutPanel
 	$actions.Name         = 'HomeToolbarActions'
 	$actions.AutoSize     = $true
@@ -739,12 +819,13 @@ function New-UiHomeToolbar {
 	$actions.Dock         = 'Fill'
 	$actions.Margin       = [Windows.Forms.Padding]::Empty
 	$bar.Controls.Add($actions, 0, 0)
-	$script:showMissingApps                       = [Windows.Forms.CheckBox]::new()
+	$script:showMissingApps                       = [AgentsWSL.ThemeToggle]::new()
 	$script:showMissingApps.Name                  = 'ShowMissingApps'
 	$script:showMissingApps.Text                  = 'Show missing apps'
 	$script:showMissingApps.AccessibleDescription = 'Include apps that still need installation.'
 	$script:showMissingApps.AutoSize              = $true
-	$script:showMissingApps.Anchor                = 'Left'
+	$script:showMissingApps.Anchor                = 'Right'
+	$script:showMissingApps.Margin                = [Windows.Forms.Padding]::new(14, 3, 0, 3)
 	$script:showMissingApps.Add_Click({
 		param($sender, $eventArgs)
 		try {
@@ -767,7 +848,6 @@ function New-UiHomeToolbar {
 		}
 		Refresh-UiHomeApps
 	})
-	$actions.Controls.Add($script:showMissingApps)
 	$contextMenu = New-UiButton 'Folder menu...' 'EditExplorerMenu'
 	$contextMenu.AccessibleDescription = 'Choose apps for the File Explorer folder context menu.'
 	$contextMenu.Add_Click({
@@ -779,7 +859,7 @@ function New-UiHomeToolbar {
 	})
 	$actions.Controls.Add($contextMenu)
 	$restrictions = New-UiButton 'Restrictions...' 'EditRestrictions'
-	$restrictions.AccessibleDescription = 'Choose whether to block a predefined set of Git commands.'
+	$restrictions.AccessibleDescription = 'Set Git restrictions, agent permissions and instructions for all workspaces.'
 	$restrictions.Add_Click({
 		try {
 			Show-UiRestrictionsDialog
@@ -826,6 +906,7 @@ function New-UiHomeToolbar {
 	})
 	$bar.Controls.Add($refresh, 1, 0)
 	$bar.Controls.Add((New-UiWorkspacePowerButton $workspace), 2, 0)
+	$bar.Controls.Add($script:showMissingApps, 3, 0)
 
 	return $bar
 }
@@ -863,10 +944,9 @@ function New-UiHomePage {
 		foreach ( $column in 0, 1 ) {
 			[void]$section.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent', 50))
 		}
-		$heading      = New-UiLabel $kind
-		$heading.Font = [Drawing.Font]::new($script:uiFont, [Drawing.FontStyle]::Bold)
-		$heading.Add_Disposed({ param($sender, $eventArgs) $sender.Font.Dispose() })
-		$heading.Margin = [Windows.Forms.Padding]::new(6, 10, 6, 2)
+		$heading        = [AgentsWSL.SectionHeading]::new()
+		$heading.Text   = $kind
+		$heading.Margin = [Windows.Forms.Padding]::new(4, 14, 4, 3)
 		$section.Controls.Add($heading, 0, 0)
 		$section.SetColumnSpan($heading, 2)
 		Add-UiLine $grid $section

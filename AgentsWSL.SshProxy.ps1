@@ -18,9 +18,15 @@ test ! -L "$state/owner" && test -f "$state/owner" && test "$(stat -c '%u:%a' "$
 printf '%s' "$(cat "$state/owner")" | sha256sum
 '@
 	if ( $UpgradeGitGate ) {
-		# Include the mode check in the existing SSH handshake.
-		$probe += "`n" + 'gate=/usr/local/sbin/agentswsl-git-gate; if [ -u /usr/bin/git ] || [ -u /usr/lib/git-core/git ] || [ -u "$gate" ] ||
-			{ [ -g "$gate" ] && [ "$(cat "$gate.revision" 2>/dev/null)" != 2 ]; }; then echo legacy-gate; fi'
+		# Recheck this hint against the managed installation under the worker lock.
+		$probe += "`n" + @'
+gate=/usr/local/sbin/agentswsl-git-gate
+if [[ -u /usr/bin/git || -g /usr/bin/git || -u /usr/lib/git-core/git || -g /usr/lib/git-core/git ||
+      -u "$gate" || -g "$gate" || ( -f "$gate" && ( -L "$gate.revision" || ! -f "$gate.revision" ||
+      $(<"$gate.revision") != 3 ) ) ]]; then
+    echo legacy-gate
+fi
+'@
 	}
 	$result = Invoke-AgentsSshTool $WslExe ('--distribution-id ' + $RegistrationId.ToString('B') + ' -u root --cd / --exec /bin/bash -s') ($probe + "`n") 60
 	$sha    = [Security.Cryptography.SHA256]::Create()

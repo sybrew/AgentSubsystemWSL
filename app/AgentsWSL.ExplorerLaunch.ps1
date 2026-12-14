@@ -436,7 +436,7 @@ function Invoke-AgentsExplorerApp( [string] $App, [string] $Folder, [string] $Fo
 	}
 	$arguments += if ( $App -ceq 'bash' ) { ' /bin/bash -l' } else { Get-AgentsGuestAppArguments $App }
 
-	Start-AgentsWslTerminal $arguments
+	Start-AgentsWslTerminal $arguments -DirectClient $App
 }
 
 if ( $MyInvocation.InvocationName -ne '.' ) {

@@ -1,4 +1,80 @@
 # Invoked by the WinForms self-test after showing its isolated settings form.
+function Assert-UiDialogStartupDpi {
+
+	# A dialog opened on the other display can be born at that DPI without
+	# receiving a move message. Substitute only the handle's first DPI reading.
+	$dialog = [AgentsWSL.MonitorAwareForm]::new()
+
+	try {
+		$dialog.SuspendLayout()
+		Initialize-UiHomeDialog $dialog 'Display fixture'
+		$dialog.StartPosition = 'Manual'
+		$dialog.Opacity = 0
+		$layout = New-UiHomeDialogLayout
+		$dialog.Controls.Add($layout)
+		$dialog.ResumeLayout($true)
+		$systemDpi = [int]$dialog.CurrentAutoScaleDimensions.Width
+		$otherDpi  = if ( $systemDpi -eq 96 ) { 144 } else { 96 }
+		$original  = $dialog.Font.SizeInPoints
+		[void]$dialog.Handle
+		$dialog.GetType().GetProperty('MonitorDpi').SetValue($dialog, $otherDpi, $null)
+		$dialog.Show($script:form)
+		$expected = $original * $otherDpi / $systemDpi
+		Assert-Ui ([Math]::Abs($dialog.Font.SizeInPoints - $expected) -lt 0.01 -and
+			[Math]::Abs($layout.Padding.Left - 24 * $otherDpi / 96.0) -le 1) 'A popup starts with the font and padding of its own display'
+		[AgentsTestMonitor]::MoveDialog($dialog, $otherDpi, $systemDpi)
+		Assert-Ui ([Math]::Abs($dialog.Font.SizeInPoints - $original) -lt 0.01) 'A popup returns to the original font without compounding scale'
+	} finally {
+		$dialog.Dispose()
+	}
+}
+
+function Assert-UiHomeMonitorChanges {
+
+	$form    = $script:form
+	$bounds  = $form.Bounds
+	$start   = $form.MonitorDpi
+	$config  = $script:config
+	$box     = $script:workspaceSelector
+	$toolbar = $script:showMissingApps.Parent
+	$active  = 'Example workspace'
+
+	try {
+		$script:config = @{} + $config
+		$script:config['NamedWorkspaces'] = @(@{ Name = $active; Folders = @('first', 'second') })
+		$script:config['ActiveWorkspace'] = $active
+		Update-UiWorkspaceSelector
+		$script:tabs.SelectTab('Home')
+		Assert-UiDialogStartupDpi
+
+		foreach ( $dpi in 96, 144, 96, 144 ) {
+			$scale = $dpi / 96.0
+			[AgentsTestMonitor]::Change($form.Handle, $dpi, $bounds.X, $bounds.Y, [int](820 * $scale), [int](570 * $scale))
+			[Windows.Forms.Application]::DoEvents()
+			$row = $box.Parent
+			Assert-Ui ($box.Visible -and $box.Text -ceq $active -and $row.ClientRectangle.Contains($box.Bounds) -and
+				$box.Height -eq $box.PreferredHeight -and $row.Height -eq $box.Height + $box.Margin.Vertical) "Workspace fits its current native height at $dpi DPI"
+			Assert-Ui ($toolbar.Bottom -le $row.Top -and $row.Bottom -le $script:homeAppGrid.Parent.Top) "Home groups do not overlap at $dpi DPI"
+			$toggle = $script:showMissingApps
+			$power  = $toolbar.Controls['HomePower']
+			Assert-Ui ($toggle.Left -gt $power.Right -and $toolbar.ClientRectangle.Contains($toggle.Bounds) -and
+				[Math]::Abs(($toggle.Top + $toggle.Bottom) - ($power.Top + $power.Bottom)) -le 2) "Home switch aligns with Power at $dpi DPI"
+
+			foreach ( $kind in 'IDE over SSH', 'CLI' ) {
+				$heading = $script:homeSections[$kind].GetControlFromPosition(0, 0)
+				$ratio   = $heading.Font.SizeInPoints / $form.Font.SizeInPoints
+				Assert-Ui ($heading.Font.Bold -and [Math]::Abs($ratio - 1.10) -lt 0.01 -and
+					$heading.Height -ge $heading.PreferredHeight) "$kind heading follows the body font at $dpi DPI"
+			}
+		}
+	} finally {
+		$script:config = $config
+		Update-UiWorkspaceSelector
+		[AgentsTestMonitor]::Change($form.Handle, $start, $bounds.X, $bounds.Y, $bounds.Width, $bounds.Height)
+		[Windows.Forms.Application]::DoEvents()
+	}
+}
+
 function Invoke-UiHomeChecks {
 
 	$previousApps = @(Get-UiHomeApps)
@@ -182,19 +258,48 @@ function Invoke-UiHomeChecks {
 				}
 				$iconButton.Configure('CLI', '', $logo)
 
-				foreach ( $enabled in $true, $false ) {
-					$iconButton.Enabled = $enabled
+				foreach ( $dark in $false, $true, $false ) {
+					[AgentsWSL.AppTheme]::Apply($iconButton, $dark)
+					$lightSurface = [Drawing.SystemColors]::Control.GetBrightness() -gt 0.5 -and
+						(-not $dark -or [Windows.Forms.SystemInformation]::HighContrast)
+					$expected = if ( $lightSurface ) { [Drawing.Color]::Navy } else { [Drawing.Color]::Yellow }
 
-					foreach ( $dark in $false, $true, $false ) {
-						[AgentsWSL.AppTheme]::Apply($iconButton, $dark)
+					foreach ( $state in 'Ready', 'Opening', 'Disabled', 'Restored' ) {
+						$iconButton.Enabled     = $state -ne 'Disabled'
+						$iconButton.IsLaunching = $state -eq 'Opening'
 						$iconButton.DrawToBitmap($sample, $iconButton.ClientRectangle)
-						$lightSurface = [Drawing.SystemColors]::Control.GetBrightness() -gt 0.5 -and
-							(-not $dark -or [Windows.Forms.SystemInformation]::HighContrast)
-						$expected = if ( $lightSurface ) { [Drawing.Color]::Navy } else { [Drawing.Color]::Yellow }
-						$matches  = @(foreach ( $x in 1..60 ) {
+						$matches = @(foreach ( $x in 1..60 ) {
 							if ( $sample.GetPixel($x, 24).ToArgb() -eq $expected.ToArgb() ) { $x }
 						})
-						Assert-Home ($matches.Count -gt 8) "wrong package frame after theme change (dark=$dark, enabled=$enabled)"
+
+						# Compare the strongest text stroke with the button face. Avoid
+						# the logo, progress ring and antialiased edge of the button.
+						$contrast = 0
+
+						if ( -not [Windows.Forms.SystemInformation]::HighContrast ) {
+							foreach ( $y in 8..39 ) {
+								$face = $sample.GetPixel(4, $y).G
+
+								foreach ( $x in 84..148 ) {
+									$contrast = [Math]::Max($contrast, [Math]::Abs($sample.GetPixel($x, $y).G - $face))
+								}
+							}
+						}
+
+						if ( $state -in 'Ready', 'Restored' ) {
+							Assert-Home ($matches.Count -gt 8) "wrong package frame after theme or launch change (dark=$dark, state=$state)"
+							if ( $state -eq 'Ready' ) { $readyContrast = $contrast }
+							Assert-Home ($contrast -eq $readyContrast) 'the enabled caption should return to full contrast after launch'
+							$center = $matches[[int]($matches.Count / 2)]
+							continue
+						}
+
+						if ( -not [Windows.Forms.SystemInformation]::HighContrast ) {
+							Assert-Home ($contrast -gt 0 -and $contrast -lt $readyContrast) "unavailable caption should be muted and visible (dark=$dark, state=$state)"
+						}
+						$pixel = $sample.GetPixel($center, 24)
+						Assert-Home ($matches.Count -eq 0 -and $pixel.R -eq $pixel.G -and $pixel.G -eq $pixel.B -and
+							$pixel.ToArgb() -ne $sample.GetPixel(2, 24).ToArgb()) "unavailable logo should remain visible in gray (dark=$dark, state=$state)"
 					}
 				}
 			} finally {
@@ -701,18 +806,18 @@ function Invoke-UiProtectionGateChecks {
 			$verified     = $script:testState
 			$before       = $native.Launch.RectangleToScreen($native.Launch.ClientRectangle)
 			$approval     = (Get-AgentsPolicyHash $script:config)
-			$script:testOverrideLaunches = @()
+			$script:testVerifiedLaunches = @()
 			$script:testCanOpen = $true
 			function Get-AgentsAddingLaunchConfig ($Requested) {
 				if ( $script:testCanOpen ) { return $Requested }
 			}
 			function Start-AgentsWslTerminal ($Arguments, [switch]$PreferTerminal, $AddingPolicyHash) {
 				Assert-Ui ($PreferTerminal -and $Arguments -like '*agentswsl-launch' -and $AddingPolicyHash -ceq $approval) 'the terminal receives the guarded launcher and pending policy'
-				$script:testOverrideLaunches += 'shell'
+				$script:testVerifiedLaunches += 'shell'
 			}
 			function Start-UiEditorWorker ($App, $PolicyHash, [switch]$OpenAnyway) {
 				Assert-Ui ($OpenAnyway -and $PolicyHash -ceq $approval) 'the SSH worker must revalidate this exact pending policy'
-				$script:testOverrideLaunches += $App
+				$script:testVerifiedLaunches += $App
 				return @{ Process = [pscustomobject]@{ HasExited = $false } }
 			}
 			function Get-AgentsStatePath { return $script:configPath }
@@ -726,24 +831,30 @@ function Invoke-UiProtectionGateChecks {
 			try {
 				Update-UiAvailability
 				Update-UiWorkerPhase
-				Assert-Ui (-not $native.Launch.Enabled -and -not $native.Card.OpenAnyway.Visible -and
+				Assert-Ui (-not $native.Launch.Enabled -and -not $shell.Enabled -and
 					$native.Caption.Text -eq 'Checking folders' -and $script:homeStatusText -match 'Folder access') 'the initial check explains paused launches'
 				$script:testState.Phase = 'NewExclusions'
 				$script:phaseStamp = 0L
 				Update-UiWorkerPhase
-				$override = $native.Card.OpenAnyway
-				Assert-Ui ($override.Visible -and $override.CanFocus -and $override.AccessibleName -match 'Antigravity.*Open anyway' -and
-					$override.Left -ge $native.Caption.Right -and $override.Right -le $native.Card.ClientSize.Width -and
-					$native.Launch.RectangleToScreen($native.Launch.ClientRectangle) -eq $before) 'Open anyway fits inside the original tile and has an app-specific name'
-				Assert-Ui (-not $shell.Enabled -and -not $trayShell.Enabled -and $shell.Parent.OpenAnyway.Visible -and
-					-not $claude.Card.OpenAnyway.Visible -and $claude.Setup.Visible) 'Home offers explicit overrides only on available apps and preserves Install'
-				$shell.Parent.OpenAnyway.PerformClick()
-				$override.PerformClick()
-				Assert-Ui (($script:testOverrideLaunches -join ',') -ceq 'shell,antigravity' -and -not $override.Visible -and
-					-not $script:pendingSshLaunches.Count -and -not $script:homeReady) 'only explicit clicks dispatch during a private scan'
+				Assert-Ui ($script:homeStatusText -ceq 'Verifying folders. New folders appear when ready.' -and
+					$native.Launch.Enabled -and $native.Launch.CanFocus -and -not $native.Caption.Visible -and
+					$native.Launch.AccessibleDescription -match 'verified folders' -and
+					@($native.Card.Controls | Where-Object { $_ -is [Windows.Forms.Button] }).Count -eq 1 -and
+					$native.Launch.RectangleToScreen($native.Launch.ClientRectangle) -eq $before) 'the normal editor button stays in place and the footer explains the pending verification'
+				Assert-Ui ($shell.Enabled -and -not $trayShell.Enabled -and -not $claude.Launch.Enabled -and
+					$claude.Setup.Visible) 'only available Home apps open with verified folders and Install stays visible'
+				[void]$shell.Focus()
+				Update-UiHomeAvailability $false
+				Assert-Ui ($shell.Focused) 'a verification status update preserves launch button focus'
+				$shell.PerformClick()
+				[void]$native.Launch.Focus()
+				$native.Launch.PerformClick()
+				$native.Launch.PerformClick()
+				Assert-Ui (($script:testVerifiedLaunches -join ',') -ceq 'shell,antigravity' -and $native.Launch.IsLaunching -and $native.Launch.Focused -and
+					-not $script:pendingSshLaunches.Count -and -not $script:homeReady) 'the normal Shell and SSH buttons each dispatch once during a private scan'
 				$script:testCanOpen = $false
-				$shell.Parent.OpenAnyway.PerformClick()
-				Assert-Ui ($script:testOverrideLaunches.Count -eq 2 -and -not $shell.Parent.OpenAnyway.Visible) 'a stale override click rechecks access and stops'
+				$shell.PerformClick()
+				Assert-Ui ($script:testVerifiedLaunches.Count -eq 2 -and -not $shell.Enabled) 'a stale launch rechecks access and stops'
 			} finally {
 				$script:editorLaunchJobs.Remove('antigravity')
 				$script:mountBusy = $false
@@ -754,7 +865,7 @@ function Invoke-UiProtectionGateChecks {
 				Set-UiStatus ''
 				Update-UiAvailability
 			}
-			Assert-Ui ($native.Launch.Enabled -and -not $native.Card.OpenAnyway.Visible -and -not $native.Caption.Visible) 'ordinary launch returns after verification'
+			Assert-Ui ($native.Launch.Enabled -and -not $native.Launch.IsLaunching -and -not $native.Caption.Visible) 'ordinary launch returns after verification'
 		}
 		Assert-Ui ($ssh.Visible -and $ssh.AccessibleName -ceq 'IDE over SSH' -and $ssh.GetControlFromPosition(0, 0).Text -ceq 'IDE over SSH' -and $native.Container.Parent -eq $ssh) 'the native launcher must be under the accessible IDE over SSH heading'
 		$firstEditor = @($script:homeAppTiles | Where-Object { $_.Launch.Tag.Command -ceq 'grok-build' })[0]
@@ -802,11 +913,13 @@ function Invoke-UiProtectionGateChecks {
 			$title    = $button.AccessibilityObject.Name
 			$button.PerformClick()
 			$button.PerformClick()
+			$blocked = [Windows.Forms.AccessibleStates]::Busy -bor [Windows.Forms.AccessibleStates]::Unavailable
 			Assert-Ui ($button.IsLaunching -and $button.Focused -and $button.AccessibilityObject.Name -ceq $title -and
-				($button.AccessibilityObject.State -band [Windows.Forms.AccessibleStates]::Busy)) "$id signals a busy handoff on the focused, named button"
+				($button.AccessibilityObject.State -band $blocked) -eq $blocked) "$id signals a busy, unavailable handoff on the focused, named button"
+			Assert-Ui ($shell.Enabled -and -not $shell.IsLaunching) "opening $id should leave a ready Shell available"
 			Assert-Ui ((Get-TestHomeGeometry) -ceq $geometry) "$id warm launch shifts a tile, caption or scroll viewport"
 			Complete-TestEditorWorkers
-			Assert-Ui (-not $button.IsLaunching -and -not ($button.AccessibilityObject.State -band [Windows.Forms.AccessibleStates]::Busy)) "$id clears its busy state after handoff"
+			Assert-Ui (-not $button.IsLaunching -and -not ($button.AccessibilityObject.State -band $blocked)) "$id clears its busy and unavailable states after handoff"
 			$menuItem.PerformClick()
 			Assert-Ui $button.IsLaunching "$id tray launch updates its Home button"
 			Complete-TestEditorWorkers

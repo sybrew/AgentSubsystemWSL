@@ -17,6 +17,8 @@ function Test-WorkspaceWorker {
 		[switch] $OpenAnyway,
 		[string] $ErrorPrefix,
 		[switch] $BeforePreparation,
+		[switch] $DefaultEditor,
+		[switch] $AsFolder,
 		[switch] $Deferred
 	)
 
@@ -54,10 +56,23 @@ function Test-WorkspaceWorker {
 			if ( $Deferred ) { return }
 		}
 
+		if ( $DefaultEditor ) {
+			$result = [IO.File]::ReadAllText($handoff) | ConvertFrom-Json
+			Assert-Launch ($result.App -ceq $App -and -not $result.NamedWorkspace -and $result.Folder -ceq $Paths[0]) 'Direct editor target changed.'
+			if ( $BeforePreparation ) { return }
+			$plan = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
+			Assert-Launch ($plan.defaultEditor -and $plan.launcher -ceq 'grok-build' -and
+				$plan.permissions.'grok-build'.network -eq $false -and -not $plan.PSObject.Properties['folders']) 'Default editor received incorrect settings or project paths.'
+			return
+		}
 		$plan = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
 		Assert-Launch ($plan.key -ceq $Key -and $plan.original -ceq $originalDigest) 'The guest manifest lost the original workspace identity.'
 		Assert-Launch (@($plan.folders).Count -eq $Paths.Count -and ($plan.folders.path -join '|') -ceq ($Paths -join '|') -and
 			-not @($plan.folders | Where-Object { $_.root -cne '/work/shared' }).Count) 'The manifest lost the Linux roots, paths or order.'
+		$hasCodex = $null -ne $plan.permissions.PSObject.Properties['codex']
+		Assert-Launch ($plan.launcher -ceq $App -and $hasCodex -eq ($App -cin 'codex', 'sync') -and
+			(-not $hasCodex -or $plan.permissions.codex.network) -and
+			-not ([IO.File]::ReadAllText($manifest).Contains('never-export'))) 'Windows settings were missing or exported unfiltered.'
 		if ( $App -ceq 'sync' ) { return }
 		$target = "/home/agent/Workspaces/$Key"
 		$result = [IO.File]::ReadAllText($handoff) | ConvertFrom-Json
@@ -67,8 +82,8 @@ function Test-WorkspaceWorker {
 			$expected = '--distribution-id {0:B} -u agent --cd / --exec /usr/local/bin/agentswsl-launch /usr/bin/env --chdir "{1}" {2}' -f $id, $target, $tail
 			Assert-Launch ($result.Arguments -ceq $expected -and $result.PreferTerminal -and $result.PolicyHash -ceq $Hash) 'Incorrect terminal working directory, identity or policy.'
 		} else {
-			Assert-Launch ($result.App -ceq $App -and $result.NamedWorkspace -and $result.Folder -ceq $target -and
-				$result.Config -ceq (Join-Path $ssh 'config')) 'The editor opened the wrong project or SSH profile.'
+			Assert-Launch ($result.App -ceq $App -and $result.NamedWorkspace -eq (-not $AsFolder) -and $result.Folder -ceq $target -and
+				$result.Config -ceq (Join-Path $state "ssh-$App\config")) 'The editor opened the wrong project or SSH profile.'
 		}
 	} finally {
 		Close-UiEditorLaunchJob $job
@@ -84,6 +99,7 @@ try {
 	$appDir = [IO.Directory]::CreateDirectory((Join-Path $runtime 'app')).FullName
 	$state = [IO.Directory]::CreateDirectory((Join-Path $root 'settings')).FullName
 	$ssh = [IO.Directory]::CreateDirectory((Join-Path $state 'ssh-vscode')).FullName
+	$grok = [IO.Directory]::CreateDirectory((Join-Path $state 'ssh-grok-build')).FullName
 	$settings = Join-Path $state 'sandbox.psd1'
 	$manifest = Join-Path $state 'manifest.json'
 	$handoff = Join-Path $state 'handoff.json'
@@ -99,14 +115,29 @@ try {
 		[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($copy))
 		[IO.File]::Copy((Join-Path $source $file), $copy)
 	}
-	foreach ( $module in 'Portable', 'Policy', 'Volume', 'Apps', 'Workspaces', 'WorkspacePower', 'EditorWorker', 'AppLauncher', 'Apply',
+	foreach ( $module in 'Portable', 'Policy', 'Volume', 'Apps', 'Workspaces', 'AgentPermissions', 'WorkspacePower', 'EditorWorker', 'AppLauncher', 'Apply',
 		'Wsl', 'Software', 'Updates', 'GitPolicy', 'SshKeys', 'SshEditors', 'NativeIDE', 'SshCodex' ) {
 		$name = "AgentsWSL.$module.ps1"
 		[IO.File]::Copy((Join-Path $source "app\$name"), (Join-Path $appDir $name))
 	}
 	foreach ( $name in 'config', 'known_hosts', 'id_ed25519', '.ready' ) {
 		[IO.File]::WriteAllText((Join-Path $ssh $name), 'fixture')
+		[IO.File]::WriteAllText((Join-Path $grok $name), 'fixture')
 	}
+	$testUser = [IO.Directory]::CreateDirectory((Join-Path $state '.codex'))
+	$grokrules = [IO.Directory]::CreateDirectory((Join-Path $state '.cursor'))
+	[IO.File]::WriteAllText((Join-Path $grokrules.FullName 'sandbox.json'), '{"networkPolicy":{"default":"deny"}}')
+	[IO.File]::WriteAllText((Join-Path $testUser.FullName 'config.toml'), @'
+unrelated = "never-export"
+sandbox_mode = "workspace-write"
+[sandbox_workspace_write]
+network_access = true
+'@)
+	$reader = Join-Path $appDir 'AgentsWSL.AgentPermissions.ps1'
+	$sourceText = [IO.File]::ReadAllText($reader)
+	$isolated = $sourceText -replace "\[Environment\]::GetFolderPath\(\s*'UserProfile'\s*\)", '(Split-Path (Get-AgentsConfigPath))'
+	Assert-Launch ($isolated -cne $sourceText) 'The Windows settings fixture is not isolated.'
+	[IO.File]::WriteAllText($reader, $isolated)
 
 	# Use private registration and worker records. Keep ownership, SSH enrollment,
 	# path validation, policy receipts and the launch routing under test.
@@ -141,6 +172,8 @@ function Invoke-AgentsSshTool ($Executable, $Arguments, $InputText, $TimeoutSeco
 	$file = Get-AgentsConfigPath
 	$state = Split-Path $file
 	Write-AgentsAtomicText (Join-Path $state 'manifest.json') $InputText
+	$plan = $InputText | ConvertFrom-Json
+	if ( $plan.launcher -ceq 'grok-build' -and $plan.permissions.'grok-build'.network -eq $false ) { 'folder' }
 	$replacement = Join-Path $state 'change.psd1'
 	if ( [IO.File]::Exists($replacement) ) { [IO.File]::Replace($replacement, $file, [NullString]::Value) }
 }
@@ -198,10 +231,16 @@ function Start-AgentsSshEditor ($App, $SshConfigPath, $RemoteFolder, [switch] $N
 		if ( $_.Exception.Message -cne 'The workspace revision is missing.' ) { throw }
 	}
 	Test-WorkspaceWorker
+	Test-WorkspaceWorker -App grok-build -AsFolder
 	Test-WorkspaceWorker -App shell -Terminal
 	Test-WorkspaceWorker -App codex -Terminal
 	Test-WorkspaceWorker -Hash ('0' * 64) -ErrorPrefix 'Folder access changed' -BeforePreparation
 	Test-WorkspaceWorker -Key ('Changed-' + ('a' * 16)) -ErrorPrefix 'The workspace or folder access changed' -BeforePreparation
+	$permissionChange = $config.Clone()
+	$permissionChange.AgentPermissionMode = 'Application'
+	Save-SandboxConfig $permissionChange $swap
+	Test-WorkspaceWorker -App codex -Terminal -ErrorPrefix 'The workspace or folder access changed'
+	Save-SandboxConfig $config $settings
 
 	# An edit keeps the destination but invalidates a request made before the edit.
 	# Have the guest fixture publish the new settings while handling the old request.
@@ -258,6 +297,15 @@ function Start-AgentsSshEditor ($App, $SshConfigPath, $RemoteFolder, [switch] $N
 	$changed.ActiveWorkspace = ''
 	Save-SandboxConfig $changed $swap
 	Test-WorkspaceWorker -ErrorPrefix 'The workspace or folder access changed'
+
+	# Home applies preferences to the managed landing directory only. A
+	# project chosen as the editor's starting folder must remain untouched.
+	$direct = @{ Key = ''; App = 'grok-build'; DefaultEditor = $true }
+	Test-WorkspaceWorker @direct -Paths '/home/agent/Workspace'
+	$changed.EditorWorkspaces = @{ 'grok-build' = '/work/shared' }
+	Save-SandboxConfig $changed $swap
+	Test-WorkspaceWorker @direct -ErrorPrefix 'The workspace or folder access changed'
+	Test-WorkspaceWorker @direct -Paths '/work/shared' -BeforePreparation
 	Save-SandboxConfig $config $settings
 	$changed = $config.Clone()
 	$changed.Folders = @($config.Folders[0].Clone())

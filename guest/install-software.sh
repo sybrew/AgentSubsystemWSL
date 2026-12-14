@@ -69,10 +69,11 @@ EOF
 		-o APT::Get::List-Cleanup=false -o Acquire::AllowInsecureRepositories=false
 		-o APT::Get::AllowUnauthenticated=false)
 	apt=("${common[@]}" -o "Dir::Etc::sourcelist=$temp/ubuntu.sources")
-	# With no sources or binary indexes, only installed packages and the
-	# explicitly supplied, checksum-verified local file can satisfy a request.
+	# APT needs its acquisition step even for a local .deb. --no-download
+	# skips that step and can leave dpkg with a relative archive name.
+	# Keep the solver offline by giving it no sources, lists or index caches.
 	local_apt=("${common[@]}" -o "Dir::Etc::sourcelist=$temp/empty.list"
-		-o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= --no-download --no-remove)
+		-o "Dir::State::lists=$temp/empty" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= --no-remove)
 	local packages=(gcc libc6-dev coreutils systemd util-linux xz-utils "$@")
 
 	if packages_installed "${packages[@]}" && resolves_locally "${packages[@]}"; then

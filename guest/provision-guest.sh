@@ -111,34 +111,43 @@ git-gate-version)
 	validate_owner "$@"
 	[[ $# == 2 ]]
 	gate=/usr/local/sbin/agentswsl-git-gate
-	if [[ -u "$gate" || -u /usr/bin/git || -u /usr/lib/git-core/git ]]; then
-		# A 1.0.0 upgrade can stop between replacing the public entries and the marker.
-		if [[ ! -e "$gate" && ! -L "$gate" ]]; then
-			store=/usr/lib/agentswsl
-			[[ -d "$store" && ! -L "$store" && $(stat -c '%u:%a' "$store") =~ ^0:(700|710)$ ]] ||
-				fail 'The original Git helper directory could not be verified.'
+	verify_diversion() {
+		local entry=$1 store=/usr/lib/agentswsl original
+		[[ -d "$store" && ! -L "$store" && $(stat -c '%u:%a' "$store") =~ ^0:(700|710)$ ]] ||
+			fail 'The original Git helper directory could not be verified.'
+		original=$store/git-real
+		if [[ "$entry" == /usr/lib/git-core/git ]]; then original=$store/core-original; fi
+		[[ $(dpkg-divert --listpackage "$entry") == LOCAL &&
+		   $(dpkg-divert --truename "$entry") == "$original" && ( -e "$original" || -L "$original" ) ]] ||
+			fail 'The Git command is outside the managed package diversion.'
+	}
 
-			for entry in /usr/bin/git /usr/lib/git-core/git; do
-				[[ -u "$entry" ]] || continue
-				original=$store/git-real
-				if [[ "$entry" == /usr/lib/git-core/git ]]; then original=$store/core-original; fi
-				[[ $(dpkg-divert --listpackage "$entry") == LOCAL &&
-				   $(dpkg-divert --truename "$entry") == "$original" && ( -e "$original" || -L "$original" ) ]] ||
-					fail 'The privileged Git command is outside the managed package diversion.'
-			done
-			exit 76
+	if [[ ! -e "$gate" && ! -L "$gate" ]]; then
+		# An orphaned revision is not evidence that restrictions are enabled.
+		# Older installs could stop after publishing a privileged entry.
+		status=0
+		for entry in /usr/bin/git /usr/lib/git-core/git; do
+			[[ -u "$entry" || -g "$entry" ]] || continue
+			verify_diversion "$entry"
+			status=76
+		done
+		exit "$status"
+	fi
+	[[ -f "$gate" && ! -L "$gate" && $(stat -c %u "$gate") == 0 ]] ||
+		fail 'The Git restriction marker has unexpected ownership or type.'
+	status=0
+	if [[ -u "$gate" || -g "$gate" || -L "$gate.revision" || ! -f "$gate.revision" || $(<"$gate.revision") != 3 ]]; then
+		status=76
+	fi
+	for entry in /usr/bin/git /usr/lib/git-core/git; do
+		# An upgrade can stop after replacing one or both entries but before the marker.
+		if [[ -L "$entry" || ! -f "$entry" ]] || ! cmp -s "$entry" "$gate"; then
+			verify_diversion "$entry"
+			status=76
 		fi
-		[[ -f "$gate" && ! -L "$gate" && $(stat -c %u "$gate") == 0 ]] ||
-			fail 'The Git restriction marker has unexpected ownership or type.'
-		if cmp -s /usr/bin/git "$gate" || cmp -s /usr/lib/git-core/git "$gate"; then exit 76; fi
-		if [[ -g /usr/bin/git && -g /usr/lib/git-core/git ]] && cmp -s /usr/bin/git /usr/lib/git-core/git; then exit 76; fi
-		fail 'The Git restriction does not match the installed commands. Run Setup.cmd to repair it.'
-	fi
-	if [[ -g "$gate" && ( ! -f "$gate.revision" || $(<"$gate.revision") != 2 ) ]]; then
-		[[ -f "$gate" && ! -L "$gate" && $(stat -c %u "$gate") == 0 ]] && cmp -s /usr/bin/git "$gate" ||
-			fail 'The Git restriction does not match the installed commands. Run Setup.cmd to repair it.'
-		exit 76
-	fi
+		if [[ -u "$entry" || -g "$entry" ]]; then status=76; fi
+	done
+	exit "$status"
 	;;
 git-policy)
 	validate_owner "$@"

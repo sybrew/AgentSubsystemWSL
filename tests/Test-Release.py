@@ -155,6 +155,9 @@ class ReleaseTests(unittest.TestCase):
                 self.assertNotIn('build/install.py', files)
                 self.assertIn('.github/FUNDING.yml', sources)
                 self.assertNotIn('.github/FUNDING.yml', files)
+                contributor_docs = {'CONTRIBUTING.md', 'docs/Coding-style.md', 'docs/Verification.md'}
+                self.assertTrue(contributor_docs <= sources)
+                self.assertTrue(contributor_docs.isdisjoint(files))
                 self.assertNotIn('auth.json', files | sources)
 
     def test_project_source_notices(self):

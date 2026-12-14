@@ -51,6 +51,12 @@ On Home, launch the editor under **IDE over SSH**. Use **Refresh** (the circular
 
 Each SSH client has its own Windows key and pins the guest host key. It reaches the registered distro through WSL, independently of the guest IP. The remote connection waits for verified folder access. The Windows application and its local extensions have your usual Windows permissions.
 
+**Preview links open on a different port?** An SSH client can open a Windows loopback port and forward requests to the preview in Linux. The browser sends the Windows address in its `Host` header. The tunnel can stay open after the preview stops.
+
+1. Check that the server is still listening on the original port in `agents`. Restart the preview if it stopped.
+2. Compare the same page through [WSL’s direct localhost connection](https://learn.microsoft.com/en-us/windows/wsl/networking#accessing-linux-networking-apps-from-windows-localhost) and through the forwarded address. A 404 only on the forwarded address can mean the server rejected the host. A 3xx response with a `Location` header identifies a server redirect.
+3. If the client requires forwarding, configure the preview to accept the verified loopback address and generate links for that origin. Keep host checks enabled. The forwarded port can change on reconnect.
+
 **Files missing in Grok Build after a restart?** Restarting the distro ends its editor server and terminal sessions. In the affected editor press **Ctrl+Shift+P** and choose **Developer: Reload Window** to start a fresh workspace session. Your enrolled key survives the restart.
 
 ## Group projects in a workspace
@@ -59,25 +65,55 @@ Each SSH client has its own Windows key and pins the guest host key. It reaches 
 2. Choose **+ Add folders**. Select shared Windows folders or subfolders, such as a website and two libraries. Hold **Ctrl** to select several at once. Choose **Save**.
 3. Use the **Workspace** list on Home to switch groups. The selection applies to new Home and tray launches. **App defaults** restores each editor’s starting folder and the usual CLI directory. File Explorer always opens the folder you clicked.
 
-Grok Build, VS Code and Antigravity open a multi-root workspace over SSH. Codex desktop, Claude desktop and CLIs use a Linux directory with a symbolic link to each project. Duplicate folder names get suffixes such as `-2`. The original files stay in place.
+Grok Build, VS Code and Antigravity normally open a multi-root workspace over SSH. Codex desktop, Claude desktop and CLIs use a Linux directory with a symbolic link to each project. Grok Build also opens this directory when it needs a workspace sandbox file. Duplicate folder names get suffixes such as `-2`. The original files stay in place.
 
-**Folder access still controls permissions.** A workspace groups projects without granting or revoking access. If a member is unavailable, reconnect its drive or choose another workspace. During a folder check, **Open anyway** requires every member of the selected workspace to be verified.
+**Folder access still controls permissions.** A workspace groups projects without granting or revoking access. Each folder in the selected workspace must be verified before you can open it. If a folder is unavailable, reconnect its drive or choose another workspace.
 
 **Editing an open workspace?** Choose **Save**. While `agents` is running, AgentSubSystem updates the folder links and the `.code-workspace` file under `~/Workspaces` in the background. The status row reports the result. If `agents` is stopped, the next launch applies the changes.
 
 To retry, select the group in **Workspaces** and save again. If an app still shows an old list after the update, reopen the workspace from Home. Codex desktop sees one project containing links to the folders.
 
-Renaming a group changes its label on Home while keeping the same Linux paths and editor settings. Removing a folder from a group leaves the project itself alone.
+Renaming a group keeps its Linux paths and editor settings. Removing a folder from a group leaves the project itself alone. Deleting a group leaves its generated files on disk for existing sessions. A new group with the same name gets its own files. Workspace selections and folder paths stay on this PC.
 
-Deleting a group leaves its generated files on disk for existing sessions. A new group with the same name gets its own files. Workspace selections and folder paths stay on this PC.
+### Choose agent permissions
+
+Choose one option under **Home → Restrictions → Agent permissions**. Your choice saves immediately for all workspaces. Reopen the app from Home and start a new session to pick up changes.
+
+**Linked projects follow Folder access.** A verified read-write share lets the launcher include its selected projects in the agent’s writable folders. Read-only shares stay read-only. You don’t need to enable editing separately. An app can still enforce a stricter policy.
+
+| Mode | What happens |
+| --- | --- |
+| **Inherit Windows settings** (default) | Each launch reads compatible preferences for that app from your Windows user profile. |
+| **Use Linux app settings** | Each app controls network access and approvals in Linux. |
+| **Allow network access** | Requests DNS, downloads, uploads and local previews in compatible apps. |
+
+Network access is a request to the app. It can still ask for approval. For private scratch space in Linux, run `mktemp -d /tmp/agent.XXXXXXXX`.
+
+#### Which settings transfer?
+
+| App | How it works |
+| --- | --- |
+| Codex desktop and CLI | Reads workspace and read-only presets, simple workspace network settings and the on-request reviewer from Windows `.codex/config.toml`. Honors explicit read-only defaults in Linux. |
+| Grok Build | Reads the network default in Windows `.cursor/sandbox.json`. |
+| Grok CLI | Reads the selected workspace profile’s network setting from Windows `.grok/config.toml` and `.grok/sandbox.toml`. Direct launches use Grok’s [workspace or strict profile](https://docs.grok.com/build/features/sandbox). Strict also limits reads outside the project. |
+| Claude, Antigravity and VS Code | The launcher passes the project folders to the app. Each app or extension manages its own network access and approvals. |
+| Shell | Uses the Linux account and shared folder permissions directly. |
+
+AgentSubSystem applies editor preferences in named workspaces and the default SSH folder. If you open an individual project directly in an editor, the editor controls its settings. CLI launches from Home and Explorer can use the shared preferences without creating files in the project.
+
+Unsupported policies, including domain-specific network rules, stay with the app. AgentSubSystem never imports Windows write paths, credentials, chat history, full-access modes or command allowlists.
+
+**Codex still asking for approval?** In the trusted SSH workspace, choose **agentsubsystem** or **Custom (config.toml)** under the chat input if available. **Approve for me** changes who reviews a request. Network access depends on the active profile. For Desktop discovery, AgentSubSystem can register the profile name in Linux `~/.codex/config.toml` when the default is already `:workspace`. Registration leaves the default unchanged and adds no folder or network grants.
 
 ## Control shared folders
 
 Each folder keeps the WSL path assigned when you add it. For example, two Windows folders named `Project` can have the paths `/work/Project` and `/work/Project-2`. Their order and paths survive a reboot.
 
-Watch **Verified access** for each folder’s progress. When filename exclusions are enabled, the counter shows how many entries have been scanned. Hover for the exact count and elapsed time. AgentSubSystem can check two new folders at a time and shares them together when the batch is ready.
+Watch **Verified access** for each folder’s progress. When filename exclusions are enabled, the counter shows how many entries have been scanned. Hover for the exact count and elapsed time. AgentSubSystem can check up to two new folders at a time and shares them together when the batch is ready.
 
-Once existing access is confirmed, **Home → Open anyway** lets you work in verified folders while new ones are checked. If your selected SSH workspace is still pending, the editor opens its default Linux folder for this launch. Changes to existing permissions still pause launches.
+When Home says **Verifying folders. New folders appear when ready.**, open apps as usual. You can work in verified folders while new ones are checked. Changes to existing permissions still pause launches.
+
+New folders share a pool of up to 16 directory readers. The pool uses two fewer readers than the number of logical CPUs available to WSL, with a minimum of one. A single folder can use the whole pool if it has enough independent subfolders. Periodic background checks use at most four readers.
 
 If a drive is offline when `agents` starts, you can work in the other verified folders. The missing folder's Linux path stays reserved and inaccessible. While the distro is running, AgentSubSystem retries unavailable shares, including the inbox. When a share returns, it checks the source, access and filename exclusions before making it available to existing sessions. A drive returning does not restart WSL.
 
@@ -105,13 +141,13 @@ On **Home**, open the power menu in the upper right to start, shut down or resta
 
 AgentSubSystem omits `WSLENV` when it starts a WSL process. Windows variables listed there stay out of those Linux sessions. Ordinary WSL launches and other distributions keep their own settings. Existing shells keep the environment they started with.
 
-Open **Home → Restrictions** to block direct Git commands such as commit, merge, rebase and push for the Linux agent. The switch is off on new installs. Upgrades keep your choice and update the helper automatically the next time AgentSubSystem connects to the workspace.
+Open **Home → Restrictions** to block direct Git commands such as commit, merge, rebase and push for the Linux agent. Read-only checks such as `git status` and `git rev-parse HEAD` remain allowed. The switch is off on new installs. Upgrades keep your choice and update the helper automatically the next time AgentSubSystem connects to the workspace.
 
 The full list appears below **Restrict Git commands**. You can close the dialog while a change is running. Once confirmed, the change applies to the next command in existing sessions. No WSL restart is required.
 
 Use **Agent instructions** in the same dialog to tell agents how you work. For example, “Run the relevant tests and summarize any failures.” Choose **Save instructions** and start a new chat. Clear the editor and save to remove your custom text.
 
-Enabling **Restrict Git commands** adds a rule asking agents to stop after a refusal and leave the work for your review. Turning the switch off removes that generated rule and keeps your own text. The instructions are guidance for the agent. The command restriction works independently, including in Shell.
+Enabling **Restrict Git commands** adds a rule asking agents to leave history changes and publishing to you. If AgentSubSystem refuses a Git operation, the rule asks the agent to report it, skip that operation and continue other authorized work unless another instruction requires a pause. Turning the switch off removes the generated rule and keeps your own text. The command restriction works independently, including in Shell.
 
 | Launcher | Where a new chat gets the instructions |
 |---|---|
@@ -126,14 +162,14 @@ These files live in the Linux agent's home directory. Saving instructions preser
 
 On older installs, the first change may need to restore files from the original Ubuntu package. AgentSubSystem uses a verified local copy when available and downloads the matching package only if needed.
 
-The switch helps prevent accidental changes through the system Git client. A writable repository can still be changed through other clients or direct file writes. Choose **Read-only** under **Folder access** to prevent writes through a share. To control who can publish to a remote repository, set permissions on its host.
+The switch helps prevent accidental changes through the standard Git commands. The wrapper runs with the agent's own permissions so it works in sandboxed terminals. Calling the underlying executable directly, using a different client or writing files directly can bypass the restriction. Choose **Read-only** under **Folder access** to prevent writes through a share. To control who can publish to a remote repository, set permissions on its host.
 
 ### Where to find the default prompts
 
 | What you want to see | Where to look |
 |---|---|
 | The instructions Codex reads in `agents` | Open `\\wsl.localhost\agents\home\agent\.codex\AGENTS.md` in File Explorer. A nonempty `AGENTS.override.md` beside it takes precedence. |
-| The default Git prompt | [GIT_INSTRUCTION in git-policy.py](../guest/git-policy.py#L31). The switch adds this text to the agent instructions. |
+| The default Git prompt | [GIT_INSTRUCTION in git-policy.py](../guest/git-policy.py#L30). The switch adds this text to the agent instructions. |
 | The default workspace prompt | [The workspace description in AgentsWSL.Apply.ps1](../app/AgentsWSL.Apply.ps1#L883) builds the Inbox and folder guidance from your settings. |
 | Your own prompt | **Home → Restrictions → Agent instructions**. Your first save creates `%LOCALAPPDATA%\AgentsWSL\agent-instructions.md`. |
 

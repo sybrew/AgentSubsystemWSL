@@ -71,7 +71,8 @@ function Invoke-AgentsWslText {
 }
 
 function Start-AgentsWslTerminal {
-	param([string] $Arguments, [switch] $PreferTerminal, [ValidatePattern('^[a-fA-F0-9]{64}$')][string] $AddingPolicyHash)
+	param([string] $Arguments, [switch] $PreferTerminal, [ValidatePattern('^[a-fA-F0-9]{64}$')][string] $AddingPolicyHash,
+		[string] $DirectClient)
 
 	# Terminal can reuse an existing process and its environment. Start the
 	# isolated WSL child inside the tab. Pass folder names as data, never code.
@@ -80,6 +81,7 @@ function Start-AgentsWslTerminal {
 	$payload = [Convert]::ToBase64String( [Text.Encoding]::Unicode.GetBytes( $Arguments ) )
 	$options = '-NoLogo -NoProfile -ExecutionPolicy Bypass -File "{0}" {1}' -f $worker, $payload
 	if ( $AddingPolicyHash ) { $options += ' ' + $AddingPolicyHash }
+	if ( $DirectClient -cin 'codex', 'grok' ) { $options += ' ' + $DirectClient }
 
 	if ( $PreferTerminal -and $worker -notmatch ';' ) {
 		$terminal = Get-Command wt.exe -CommandType Application -ErrorAction SilentlyContinue
@@ -109,7 +111,7 @@ function New-AgentsTerminalStartInfo {
 	return $start
 }
 
-function Initialize-AgentsTerminalWorkspace ($StartInfo, [string] $AddingPolicyHash) {
+function Initialize-AgentsTerminalWorkspace ($StartInfo, [string] $AddingPolicyHash, [string] $DirectClient) {
 
 	$config = Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)
 	if ( $AddingPolicyHash -and (
@@ -127,6 +129,10 @@ function Initialize-AgentsTerminalWorkspace ($StartInfo, [string] $AddingPolicyH
 		throw 'Workspace ownership changed before the terminal could open.'
 	}
 	Repair-AgentsGitGate $owner
+	if ( $DirectClient ) {
+		. (Join-Path $PSScriptRoot 'AgentsWSL.Workspaces.ps1')
+		Set-AgentsDirectTerminalPreferences $config $StartInfo $DirectClient
+	}
 }
 
 if ( $MyInvocation.InvocationName -ne '.' ) {
@@ -136,8 +142,9 @@ if ( $MyInvocation.InvocationName -ne '.' ) {
 	. (Join-Path $PSScriptRoot 'AgentsWSL.Portable.ps1')
 	. (Join-Path $PSScriptRoot 'AgentsWSL.Apply.ps1')
 	$script:DistroName = 'agents'
-	$addingPolicyHash = if ( $args.Count -gt 1 ) { $args[1] }
-	Initialize-AgentsTerminalWorkspace $start $addingPolicyHash
+	$directClient = if ( $args.Count -gt 1 -and $args[-1] -cin 'codex', 'grok' ) { $args[-1] }
+	$addingPolicyHash = if ( $args.Count -gt 2 -or ($args.Count -eq 2 -and -not $directClient) ) { $args[1] }
+	Initialize-AgentsTerminalWorkspace $start $addingPolicyHash $directClient
 	$child = [Diagnostics.Process]::Start( $start )
 
 	try {

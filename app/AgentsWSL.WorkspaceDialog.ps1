@@ -186,8 +186,15 @@ function Set-UiWorkspaceManagerSize ( $Dialog ) {
 	$left  = [Math]::Max( 10 * $line, $model.LeftActions.GetPreferredSize( [Drawing.Size]::Empty ).Width )
 	$right = [Math]::Max( 17 * $line, $model.RightActions.GetPreferredSize( [Drawing.Size]::Empty ).Width )
 	$model.Body.ColumnStyles[0].Width = $left + $model.Groups.Parent.Margin.Horizontal
-	$model.Notice.Height = 2 * $line + 6
-	$width  = $model.Body.ColumnStyles[0].Width + $right + $model.Layout.Padding.Horizontal + $frame.Width
+
+	# Reserve the wrapped hint at the narrowest usable width, even while showing an error.
+	$outer = $model.Layout.Padding.Horizontal + $frame.Width
+	$inner = [Math]::Max( $model.Footer.PreferredSize.Width, [int] $model.Body.ColumnStyles[0].Width + $right )
+	$space = [Drawing.Size]::new( [Math]::Max( 1, [Math]::Min( $inner, $area.Width - $outer ) ), 32767 )
+	$flags = [Windows.Forms.TextFormatFlags]'WordBreak,NoPrefix'
+	$hint  = [Windows.Forms.TextRenderer]::MeasureText( $model.Hint.Text, $model.Hint.Font, $space, $flags )
+	$model.Notice.Height = [Math]::Max( 2 * $line, $hint.Height ) + [int]( 6 * $Dialog.MonitorDpi / 96.0 )
+	$width  = $inner + $outer
 	$height = 17 * $line + $model.Layout.Padding.Vertical + $frame.Height + $model.Notice.Height
 	$Dialog.MinimumSize = [Drawing.Size]::new( [Math]::Min( $area.Width, [int] $width ), [Math]::Min( $area.Height, $height ) )
 	$Dialog.Width  = [Math]::Min( $area.Width, $Dialog.Width )
@@ -203,6 +210,7 @@ function Show-UiNamedWorkspaces {
 	$dialog = [AgentsWSL.MonitorAwareForm]::new()
 	$script:namedWorkspacesDialog = $dialog
 	try {
+		$dialog.SuspendLayout()
 		Initialize-UiHomeDialog $dialog 'Workspaces'
 		$dialog.ClientSize = [Drawing.Size]::new( 690, 390 )
 		$layout = New-UiHomeDialogLayout
@@ -306,7 +314,7 @@ function Show-UiNamedWorkspaces {
 		$dialog.Tag = @{
 			Config = $config; Name = $name; Groups = $groups; Members = $members; Remove = $remove
 			New = $new; Delete = $delete
-			Hint = $hint; Feedback = $feedback; Notice = $notice; Layout = $layout; Body = $body
+			Hint = $hint; Feedback = $feedback; Notice = $notice; Layout = $layout; Body = $body; Footer = $footer
 			LeftActions = $leftActions; RightActions = $rightActions; Current = $null; DeletedLast = $false
 		}
 		$groups.Add_ItemSelectionChanged({
@@ -405,6 +413,8 @@ function Show-UiNamedWorkspaces {
 		$dialog.AcceptButton = $save
 		$dialog.CancelButton = $cancel
 		Set-UiHomeDialogTheme ((Get-UiThemeMode) -eq 'Dark')
+		$dialog.ResumeLayout( $true )
+
 		if ( $dialog.ShowDialog( $script:form ) -eq 'OK' ) {
 			return $dialog.Tag.Updates
 		}

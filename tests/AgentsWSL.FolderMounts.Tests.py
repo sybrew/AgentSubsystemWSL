@@ -23,6 +23,7 @@ ADDITIONS = runpy.run_path(str(ROOT / 'guest' / 'live-folders.py'))['additions']
 RECONCILE = ADDITIONS.__globals__['reconcile']
 LIVE_ADD = ADDITIONS.__globals__['live_add']
 SCAN = ADDITIONS.__globals__['scan_unpublished']
+READER_LIMIT = ADDITIONS.__globals__['scan_reader_limit']
 FSTAB = r"""D:\134Fixture\134Inbox /dump drvfs ro,nosuid,nodev 0 0
 D:\134Fixture\134Project\040Files /work/project drvfs rw,nosuid,nodev 0 0"""
 MOUNTS = r"""18 1 8:32 / / rw - ext4 /dev/example rw
@@ -431,11 +432,85 @@ runuser() {
             with patch.dict(env, AGENTSWSL_SCAN_PROGRESS='1'):
                 self.assertEqual(invoke(), '')
 
+            # A narrow entrance must still fan out. Require all readers to
+            # reach the final traversal together before any of them can exit.
+            tree = project.with_name('nested')
+            trunk = tree / 'one branch' / 'two\nlines'
+            trunk.mkdir(parents=True)
+
+            for index in range(32):
+                folder = trunk / f'branch {index}'
+                folder.mkdir()
+                (folder / 'skip.PRIVATE').mkdir()
+                (folder / 'skip.PRIVATE' / 'invisible').touch()
+                (folder / 'one.private').touch()
+
+                for number in range(32):
+                    (folder / f'{number} résumé').touch()
+
+            find = fixture / 'bin/find'
+            find.write_text(
+                '#!/bin/bash\n'
+                'if [[ $1 == -files0-from && " $* " != *" -maxdepth "* ]]; then\n'
+                '    touch "$BARRIER/$$"\n'
+                '    for ((i=0; i<200; i++)); do\n'
+                '        all=("$BARRIER"/*)\n'
+                '        if (( ${#all[@]} >= AGENTSWSL_SCAN_READERS )); then break; fi\n'
+                '        sleep .01\n'
+                '    done\n'
+                '    (( i < 200 )) || exit 99\n'
+                '    if [[ ${FAIL_READER:-} == 1 && $2 == *.00 ]]; then exit 3; fi\n'
+                'fi\n'
+                'exec /usr/bin/find "$@"\n'
+            )
+
+            for readers in (1, 2, 14, 16):
+                barrier = fixture / f'barrier-{readers}'
+                barrier.mkdir()
+                trace.write_text('')
+
+                with self.subTest(readers=readers), patch.dict(
+                    env, SHARE=str(tree), AGENTSWSL_SCAN_PROGRESS='1',
+                    AGENTSWSL_SCAN_READERS=str(readers), BARRIER=str(barrier),
+                ):
+                    self.assertEqual(invoke('--stage', str(tree)), '.' * (2 + 32 * 35))
+                    self.assertEqual(len(list(barrier.iterdir())), readers)
+                    self.assertEqual(trace.read_text().splitlines().count('cover'), 32 * 4)
+
+            trace.write_text('')
+
+            with patch.dict(env, SHARE=str(tree), AGENTSWSL_SCAN_PROGRESS='1', AGENTSWSL_SCAN_READERS='14',
+                            BARRIER=str(barrier), FAIL_READER='1'):
+                invoke('--stage', str(tree), expect=1)
+                self.assertNotIn('cover', trace.read_text())
+                self.assertFalse(any(path.is_dir() for path in (fixture / 'run').glob('agentswsl-mask.*')))
+
+            # The first scan has no receipt. The next is a background refresh.
+            # A second, smaller root must never pick up the first root's hits.
+            cpu = fixture / 'bin/nproc'
+            cpu.write_text('#!/bin/sh\ntest "$1" = --ignore=2 || exit 1\necho 14\n')
+            cpu.chmod(0o700)
+            roots = fixture / 'etc/agentswsl-hide-roots'
+            roots.write_text(f'{tree}\n{fixture / "share"}\n')
+            (fixture / 'bin/mountpoint').write_text('#!/bin/sh\ntest "$3" = "$SHARE" || test "$3" = "$TREE"\n')
+
+            for phase, readers in (('initial', 14), ('refresh', 4)):
+                barrier = fixture / phase
+                barrier.mkdir()
+                trace.write_text('')
+
+                with patch.dict(env, TREE=str(tree), BARRIER=str(barrier), AGENTSWSL_SCAN_READERS=str(readers)):
+                    self.assertEqual(invoke(), '')
+                    self.assertEqual(len(list(barrier.iterdir())), readers)
+                    self.assertEqual(trace.read_text().splitlines().count('cover'), 32 * 4 + 2)
+
+            roots.write_text(str(fixture / 'share') + '\n')
+            invoke()
+
             # A background refresh of the verified tree must neither block a
             # publication nor overwrite the new receipt when the refresh ends.
             gate = fixture / 'continue'
             waiting = fixture / 'waiting'
-            find = fixture / 'bin/find'
             find.write_text(
                 '#!/bin/sh\n'
                 'touch "$WAITING"\n'
@@ -490,7 +565,7 @@ class LiveAdditionTests(unittest.TestCase):
             verify_previous=lambda *_: b'scanner', prepare_target=Mock(), boot_id=lambda: 'fixture',
             atomic_write=lambda path, contents, mode: path.write_bytes(contents),
             try_mount=lambda source, *_: source != 'missing', run=self.commands, mounts=set,
-            verify_staged_mount=lambda *_: '0:45', scan_unpublished=self.scan,
+            verify_staged_mount=lambda *_: '0:45', scan_unpublished=self.scan, scan_reader_limit=lambda: 13,
             check_private_access=self.check_access, verify_current=self.verified,
         ))
 
@@ -499,7 +574,7 @@ class LiveAdditionTests(unittest.TestCase):
         second_checked = threading.Event()
         self.extra['/work/third'] = ('missing', 'ro,noauto')
 
-        def scan(scanner, target, cancelled, index):
+        def scan(scanner, target, cancelled, index, readers):
             self.assertEqual(self.receipt.read_bytes(), b'old')
             self.assertFalse(json.loads(self.plan.read_text())['publishing'])
             if index == 0:
@@ -515,6 +590,7 @@ class LiveAdditionTests(unittest.TestCase):
         self.scan.side_effect = scan
         self.check_access.side_effect = check
         LIVE_ADD([])
+        self.assertEqual(sorted(call.args[-1] for call in self.scan.call_args_list), [6, 7])
         events = self.output.getvalue().splitlines()
         for index in (0, 1):
             self.assertEqual([line for line in events if line.startswith(f'folder {index} ')], [
@@ -538,11 +614,21 @@ class LiveAdditionTests(unittest.TestCase):
         self.assertNotIn('Scanning', self.output.getvalue())
         self.assertEqual(self.check_access.call_count, 2)
 
+    def test_one_folder_can_use_the_entire_budget(self):
+        self.extra.pop('/work/second')
+        LIVE_ADD([])
+        self.assertEqual(self.scan.call_args.args[-1], 13)
+
+    def test_single_reader_checks_multiple_shares_in_order(self):
+        with patch.dict(LIVE_ADD.__globals__, scan_reader_limit=lambda: 1):
+            LIVE_ADD([])
+        self.assertEqual([call.args[-2:] for call in self.scan.call_args_list], [(0, 1), (1, 1)])
+
     def test_failure_stops_sibling_before_cleanup_and_never_publishes(self):
         started = threading.Event()
         stopped = threading.Event()
 
-        def scan(scanner, target, cancelled, index):
+        def scan(scanner, target, cancelled, index, readers):
             if index == 0:
                 started.set()
                 if cancelled.wait(5) and target.exists():
@@ -577,6 +663,11 @@ class ScannerProgressTests(unittest.TestCase):
         self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.enterContext(patch.dict(SCAN.__globals__, STATE=self.root))
 
+    def test_reader_limit_reserves_two_available_cpus_and_caps_at_sixteen(self):
+        for cpus, expected in ((1, 1), (2, 1), (3, 1), (4, 2), (8, 6), (16, 14), (18, 16), (64, 16)):
+            with self.subTest(cpus=cpus), patch.object(os, 'sched_getaffinity', create=True, return_value=range(cpus)):
+                self.assertEqual(READER_LIMIT(), expected)
+
     def test_scoped_scanner_upgrade_accepts_only_the_expected_binary(self):
         installed = b'previous scoped scanner'
         self.scanner.write_bytes(installed)
@@ -587,6 +678,12 @@ class ScannerProgressTests(unittest.TestCase):
         verify_previous = SCAN.__globals__['verify_previous']
         with patch.dict(SCAN.__globals__, settings), patch.object(subprocess, 'run'):
             self.assertEqual(verify_previous(b'', b'', b'', b'new', b'verifier'), installed)
+            progress = b'previous progress scanner'
+            self.scanner.write_bytes(progress)
+
+            with patch.dict(SCAN.__globals__, PROGRESS_SCANNER=hashlib.sha256(progress).hexdigest()):
+                self.assertEqual(verify_previous(b'', b'', b'', b'new', b'verifier'), progress)
+
             self.scanner.write_bytes(b'unknown')
             with self.assertRaises(SCAN.__globals__['HelperUpdateRequired']):
                 verify_previous(b'', b'', b'', b'new', b'verifier')
@@ -596,6 +693,7 @@ class ScannerProgressTests(unittest.TestCase):
         self.scanner.write_text(
             '#!/bin/sh\n'
             'test "$AGENTSWSL_SCAN_PROGRESS" = 1 || exit 1\n'
+            'test "$AGENTSWSL_SCAN_READERS" = 14 || exit 1\n'
             "head -c 200000 /dev/zero | tr '\\0' '.'\n"
         )
         self.scanner.chmod(0o700)
@@ -604,7 +702,7 @@ class ScannerProgressTests(unittest.TestCase):
         clock = Mock()
         clock.monotonic.side_effect = lambda: next(times, 1)
         with patch.dict(SCAN.__globals__, time=clock):
-            SCAN(self.scanner, self.root, threading.Event(), 3)
+            SCAN(self.scanner, self.root, threading.Event(), 3, 14)
         lines = self.output.getvalue().splitlines()
         self.assertEqual(len(lines), 2)
         self.assertRegex(lines[0], r'^folder 3 Scanning [1-9][0-9]{0,4}$')
@@ -620,7 +718,7 @@ class ScannerProgressTests(unittest.TestCase):
         )
         self.scanner.chmod(0o700)
         with self.assertRaises(SCAN.__globals__['NewerRequestWaiting']):
-            SCAN(self.scanner, self.root, threading.Event(), 0)
+            SCAN(self.scanner, self.root, threading.Event(), 0, 1)
         with self.assertRaises(ProcessLookupError):
             os.kill(int((self.root / 'scanner-pid').read_text()), 0)
 

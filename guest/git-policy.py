@@ -21,7 +21,6 @@ from pathlib import Path
 STORE = Path('/usr/lib/agentswsl')
 GATE = Path('/usr/local/sbin/agentswsl-git-gate')
 APT_ARCHIVES = Path('/var/cache/apt/archives')
-GATE_GROUP = 'agentswsl-git'
 PATHS = {
     Path('/usr/bin/git'): 'git-real',
     Path('/usr/lib/git-core/git'): 'core-original',
@@ -29,9 +28,11 @@ PATHS = {
     Path('/usr/lib/git-core/git-send-pack'): 'send-original',
 }
 GIT_INSTRUCTION = (
-    'The operator has restricted Git history changes and publishing. Leave these operations '
-    'to the operator. If a command is refused, stop and report it. Do not retry it through '
-    'a script, alias, alternate command, or another tool.'
+    'AgentSubSystem permits read-only Git checks such as `git status` and `git rev-parse HEAD`. '
+    'Leave Git history changes and publishing to the operator. If AgentSubSystem explicitly '
+    'refuses a Git operation, stop only that operation and report it. Do not retry it through '
+    'a script, alias, alternate command, or another tool. Continue independent authorized work '
+    'unless other instructions require a pause.'
 )
 BEGIN = '<!-- AgentSubSystem instructions begin -->'
 END = '<!-- AgentSubSystem instructions end -->'
@@ -53,57 +54,32 @@ def active():
     return matches(next(iter(PATHS)), GATE)
 
 
-def publish(source, destination, mode=None, gid=None):
+def publish(source, destination, mode=None):
     """Atomically publish a package file, including its original symlink target."""
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         staged = Path(temp) / 'new'
         shutil.copy2(source, staged, follow_symlinks=False)
 
-        if gid is not None:
-            os.chown(staged, 0, gid)
         if mode is not None:
             staged.chmod(mode)
         os.replace(staged, destination)
 
 
-def gate_group():
-    """Reserve a group exclusively for the wrapper. Keep its GID stable between toggles."""
-    import grp
+def agent_group():
+    """Sandboxed clients cannot acquire a new group when starting the wrapper."""
     import pwd
 
-    marker = STORE / 'git-gate-group'
-
     try:
-        group = grp.getgrnam(GATE_GROUP)
-    except KeyError:
-        group = None
-
-    if not marker.exists():
-        if group is not None:
-            raise RuntimeError(f'The group {GATE_GROUP} already exists outside AgentSubSystem.')
-        # A root-group marker allows a retry if setup stops during group creation.
-        marker.touch(mode=0o600, exist_ok=False)
-    saved_gid = marker.stat().st_gid
-
-    if group is None:
-        if saved_gid != 0:
-            raise RuntimeError(f'The managed group {GATE_GROUP} is missing.')
-        run('groupadd', '--system', GATE_GROUP)
-        group = grp.getgrnam(GATE_GROUP)
-    gid = group.gr_gid
-
-    if (gid == 0 or saved_gid not in (0, gid) or group.gr_mem
-        or any(user.pw_gid == gid for user in pwd.getpwall())
-        or any(other.gr_gid == gid and other.gr_name != GATE_GROUP for other in grp.getgrall())):
-        raise RuntimeError(f'The group {GATE_GROUP} must belong exclusively to the command wrapper.')
-
-    if saved_gid == 0:
-        os.chown(marker, 0, gid)
-    return gid
+        account = pwd.getpwnam('agent')
+    except KeyError as error:
+        raise RuntimeError('The Linux agent account is missing.') from error
+    if account.pw_uid <= 0 or account.pw_gid <= 0:
+        raise RuntimeError('The Linux agent account needs a non-root user and group.')
+    return account.pw_gid
 
 
 def set_store_access(gid=None):
-    """Allow only the wrapper to traverse the originals. Root retains sole write access."""
+    """Let the agent traverse the package directory. Only root can list or modify it."""
     if gid is None:
         STORE.chmod(0o700)
         os.chown(STORE, 0, 0)
@@ -261,7 +237,7 @@ def compiled_gate(temp, source):
         run('gcc', '-O2', '-Wall', '-o', str(gate), '-x', 'c', '-', input=source)
         publish(gate, cached, 0o600)
 
-        # Keep only the build for the current source in the root-only store.
+        # Discard cached builds of older wrapper sources.
         for older in STORE.glob('git-wrapper-' + '[a-f0-9]' * 64):
             if older != cached:
                 older.unlink()
@@ -286,12 +262,13 @@ def configure(enable, snapshot, source=None):
             originals = legacy_originals(temp, snapshot) if legacy else None
 
             if enable:
+                gid = agent_group()
                 gate = compiled_gate(temp, source)
                 refusal = temp / 'refuse'
                 refusal.write_text(
                     '#!/bin/sh\n'
                     'echo "AgentSubSystem: repository writes are refused because the operator enabled Restrict Git commands." >&2\n'
-                    'echo "Leave the work as it is and report what is ready for review. Do not retry through a script or another tool." >&2\n'
+                    'echo "Skip this operation and report what is ready for review. Do not retry through a script or another tool." >&2\n'
                     'exit 1\n'
                 )
 
@@ -305,9 +282,6 @@ def configure(enable, snapshot, source=None):
 
                 if (existing[path] or enable or legacy) and not exists(original):
                     raise RuntimeError(f'Missing original package file for {path}.')
-
-            if enable:
-                gid = gate_group()
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             raise PreparationError(str(error)) from error
 
@@ -329,12 +303,12 @@ def configure(enable, snapshot, source=None):
                     divert(path, True)
 
                 if path.name == 'git':
-                    publish(gate, path, 0o2755, gid)
+                    publish(gate, path, 0o755)
                 else:
                     publish(refusal, path, 0o755)
-            publish(gate, GATE, 0o2755, gid)
+            publish(gate, GATE, 0o755)
             revision = temp / 'revision'
-            revision.write_text('2\n')
+            revision.write_text('3\n')
             publish(revision, GATE.with_suffix('.revision'), 0o644)
         else:
             for path in paths:

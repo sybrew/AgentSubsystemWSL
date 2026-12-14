@@ -28,6 +28,23 @@ On Linux, run `python3 -IB tests/AgentsWSL.Installer.Tests.py` to exercise cache
 
 Run `python3 -IB tests/AgentsWSL.GitPolicy.Tests.py` as an ordinary Linux user, then run `sudo python3 -IB tests/AgentsWSL.GitPolicy.Tests.py GateCredentialTests`. The latter uses a temporary directory on a Linux filesystem with set-ID support. An inert executable reports the credentials it receives when the restriction is enabled and after a simulated package upgrade. Neither test runs Git or changes the system installation.
 
+## Interface checks
+
+For changes to the [Windows interface](Coding-style.md#windows-interface), run the WinForms fixture from the source root.
+
+```powershell
+powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\AgentsWSL.ps1 -SelfTest
+```
+
+In [the UI tests](../tests/AgentsWSL.UiTests.ps1), call `Assert-UiDialogLayout $dialog $viewport $dpi` on a visible dialog. For a single-column settings page, pass the section labels with `-Headings`. See the Restrictions and publisher confirmation fixtures. Exercise real controls with sample data and replace operations that would change the user's environment.
+
+- Check the default and minimum sizes. Move between 100%, 125%, 150% and 200% scaling and back. Verify the last field is reachable, text wraps, and the footer stays visible. Check repeated transitions for accumulated growth.
+- With a workspace selected, check that the Home dropdown shows its entire border and both launcher headings scale with their labels. Open Folder menu, Restrictions and Workspaces before and after each move. On WSL resources, verify that each dropdown has the same gap to its label and hint, and the settings groups stack with the charts at narrow widths.
+- Try light, dark and Windows contrast themes. Use Tab, arrow keys, Space and Escape. Check accessible names and descriptions with Narrator.
+- Exercise loading, long messages, success, failure and retry. Confirm that focus, drafts, scroll position and control alignment survive. Opening the dialog or reselecting a saved option should cause no writes.
+
+Review the changed screen visually as well. If it appears in the README, follow the [screenshot refresh steps](#offline-checks).
+
 ## Live folder changes
 
 On Windows, run `.\tests\Test-DisposableDistro.ps1 -FixtureParent <local-NTFS-folder> -LateDrive` using a folder on the Windows system drive. The test assigns a free drive letter to two temporary directories in turn. It verifies that the replacement cannot inherit either share or the inbox and that the original folders return in the same Linux session. It also checks a normal WSL launch before and after a managed launch using a harmless test variable. A second boot checks saved paths with the other folder offline. The test removes its drive mapping and disposable distro. To reuse a downloaded Ubuntu image, pass `-CachedRootfs <archive>`. Setup checks the image against the release's pinned digest.

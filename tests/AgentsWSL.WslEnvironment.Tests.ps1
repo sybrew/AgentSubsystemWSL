@@ -109,6 +109,10 @@ if ( $TestDistro ) {
 	function Start-Process( $FilePath, $ArgumentList, $WindowStyle ) {
 
 		Assert-Environment ( ( $FilePath -eq 'fixture-terminal.exe' ) -eq $expectTerminal ) 'Unexpected terminal route.'
+		if ( $expectedClient ) {
+			Assert-Environment ($ArgumentList.EndsWith(' ' + $expectedClient)) 'Direct terminal client was lost.'
+			$ArgumentList = $ArgumentList.Substring(0, $ArgumentList.Length - $expectedClient.Length - 1)
+		}
 		if ( $expectedPolicy ) {
 			Assert-Environment ( $ArgumentList.EndsWith(' ' + $expectedPolicy) ) 'The terminal worker lost the pending policy hash.'
 			$ArgumentList = $ArgumentList.Substring(0, $ArgumentList.Length - 65)
@@ -121,17 +125,25 @@ if ( $TestDistro ) {
 	}
 
 	$script:launchCount = 0
+	$expectedClient = ''
 	$expectedPolicy = ''
 	$command = '-d agents -u agent --cd /home/agent -- /usr/local/bin/agentswsl-launch'
 	$expectTerminal = $app -notmatch ';'
 	Start-AgentsWslTerminal $command -PreferTerminal
 	$expectedPolicy = 'a' * 64
 	Start-AgentsWslTerminal $command -PreferTerminal -AddingPolicyHash $expectedPolicy
+	$command += ' codex'
+	$expectedClient = 'codex'
+	Start-AgentsWslTerminal $command -PreferTerminal -DirectClient codex -AddingPolicyHash $expectedPolicy
 	$expectedPolicy = ''
+	$expectedClient = ''
 	$command = '--distribution-id {0:B} -u agent --cd / --exec /usr/local/bin/agentswsl-launch /usr/bin/env --chdir "/work/{1} & ; %path%" /bin/bash -l' -f [guid]::NewGuid(), [char]0x03a9
 	$expectTerminal = $false
 	Start-AgentsWslTerminal $command
-	Assert-Environment ( $script:launchCount -eq 3 ) 'Missing terminal launch.'
+	$command = $command.Replace('/bin/bash -l', 'grok')
+	$expectedClient = 'grok'
+	Start-AgentsWslTerminal $command -DirectClient grok
+	Assert-Environment ( $script:launchCount -eq 5 ) 'Missing terminal launch.'
 }
 
 & {

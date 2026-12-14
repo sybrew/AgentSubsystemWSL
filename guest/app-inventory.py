@@ -62,17 +62,20 @@ def check_editor_profile(command, home, config_root=None):
 def needs_git_gate_upgrade():
     for path in GIT_GATE_PATHS:
         try:
-            if os.stat(path).st_mode & stat.S_ISUID:
+            if os.stat(path).st_mode & (stat.S_ISUID | stat.S_ISGID):
                 return True
         except FileNotFoundError:
             continue
+
+    # A revision file alone can be left behind when restrictions are turned off.
     gate = Path(GIT_GATE_PATHS[-1])
-    if gate.is_file() and gate.stat().st_mode & stat.S_ISGID:
-        try:
-            return gate.with_suffix('.revision').read_text().strip() != '2'
-        except FileNotFoundError:
-            return True
-    return False
+    if not gate.is_file():
+        return False
+    revision = gate.with_suffix('.revision')
+    try:
+        return revision.is_symlink() or not revision.is_file() or revision.read_bytes().rstrip(b'\n') != b'3'
+    except OSError:
+        return True
 
 
 def inventory(commands, home, config_root=None):

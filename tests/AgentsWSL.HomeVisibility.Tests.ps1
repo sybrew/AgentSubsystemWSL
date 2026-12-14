@@ -52,7 +52,7 @@ function Invoke-UiHomeVisibilityChecks {
 		Refresh-UiHomeApps
 		Update-UiHomeAvailability $true
 		$switches = @($script:form.Controls.Find('ShowMissingApps', $true))
-		Assert-Ui ($switches.Count -eq 1 -and $switches[0] -is [Windows.Forms.CheckBox]) 'Home exposes one native missing-apps checkbox'
+		Assert-Ui ($switches.Count -eq 1 -and $switches[0] -is [AgentsWSL.ThemeToggle]) 'Home exposes one accessible missing-apps switch'
 		$toggle = $switches[0]
 		Assert-Ui ($toggle.Checked -and $toggle.Visible -and $toggle.TabStop -and $toggle.AccessibilityObject.Name -ceq 'Show missing apps') 'existing settings default to showing missing apps'
 		$size = $script:form.Size
@@ -60,12 +60,14 @@ function Invoke-UiHomeVisibilityChecks {
 		try {
 			$script:form.Size = $script:form.MinimumSize
 			$bar              = $toggle.Parent
-			$names = @($bar.Controls | ForEach-Object Name)
-			Assert-Ui (($names -join '|') -ceq 'ShowMissingApps|EditExplorerMenu|EditRestrictions|EditWorkspaces') 'Restrictions is beside the folder menu in keyboard order'
+			$actions = $bar.Controls['HomeToolbarActions']
+			$names = @($actions.Controls | ForEach-Object Name)
+			Assert-Ui (($names -join '|') -ceq 'EditExplorerMenu|EditRestrictions|EditWorkspaces') 'Restrictions is beside the folder menu in keyboard order'
+			Assert-Ui ($bar.GetNextControl($bar.Controls['HomePower'], $true) -eq $toggle) 'Show missing apps follows the two icons in keyboard order'
 			$previous = $null
 
-			foreach ( $control in $bar.Controls ) {
-				Assert-Ui ($bar.ClientRectangle.Contains($control.Bounds) -and $control.Width -ge $control.PreferredSize.Width) 'Each Home toolbar action fits at minimum width'
+			foreach ( $control in $actions.Controls ) {
+				Assert-Ui ($actions.ClientRectangle.Contains($control.Bounds) -and $control.Width -ge $control.PreferredSize.Width) 'Each Home toolbar action fits at minimum width'
 
 				if ( $previous ) {
 					Assert-Ui ($control.Top -ge $previous.Bottom -or $control.Left -ge $previous.Right) 'Home toolbar actions wrap in reading order without overlap'

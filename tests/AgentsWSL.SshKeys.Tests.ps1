@@ -62,7 +62,7 @@ try {
 
 		$effective = Get-AgentsSshLaunchConfig $fixtureOwner
 		Assert ($waits.Count -eq 1 -and $effective -and (Get-AgentsPolicyHash $effective) -ceq (Get-AgentsPolicyHash $old)) 'The SSH transport did not wait for the strictly additive update to yield its verified subset.'
-		# Open anyway may reuse the verified subset only while this worker
+		# A Home launch may reuse the verified subset only while this worker
 		# owns an add-only transaction. Existing SSH transports must not wait.
 		$waits.Clear()
 		$last = Join-Path $testRoot 'last-verified.psd1'

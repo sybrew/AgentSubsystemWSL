@@ -14,6 +14,7 @@ AgentsWSL.ps1
 AgentsWSL.SshProxy.ps1
 ExplorerMenu.msix
 app/AgentsWSL.About.ps1
+app/AgentsWSL.AgentPermissions.ps1
 app/AgentsWSL.AppLauncher.ps1
 app/AgentsWSL.Apply.ps1
 app/AgentsWSL.Apps.ps1
@@ -79,6 +80,7 @@ build/SetupLauncher.cs
 config/AgentsWSL.Software.lock.psd1
 config/reusable-settings.json
 config/sandbox.psd1
+CONTRIBUTING.md
 docs/Clean-machine-tests.md
 docs/Coding-style.md
 docs/Guide.md
@@ -110,6 +112,7 @@ Setup.ps1
 setup/Enable-AgentsSSH.ps1
 setup/Enable-AntigravitySSH.ps1
 setup/Install-Task.ps1
+tests/AgentsWSL.AgentPermissions.Tests.ps1
 tests/AgentsWSL.AntigravityServer.Tests.py
 tests/AgentsWSL.Apply.Tests.ps1
 tests/AgentsWSL.Apps.Tests.ps1
@@ -152,6 +155,7 @@ tests/AgentsWSL.StatusRow.Tests.ps1
 tests/AgentsWSL.TabNavigation.Tests.ps1
 tests/AgentsWSL.Telemetry.Tests.ps1
 tests/AgentsWSL.Telemetry.Tests.py
+tests/AgentsWSL.TestMonitor.cs
 tests/AgentsWSL.Tests.ps1
 tests/AgentsWSL.UiTests.ps1
 tests/AgentsWSL.Updates.Tests.ps1

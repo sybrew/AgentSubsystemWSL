@@ -39,8 +39,9 @@ function Resolve-AgentsWorkspaceFolder ($Config, [string] $WindowsPath, [switch]
 	$mount    = Get-AgentsWorkspacePath ($share.Mount + '/' + $relative)
 
 	return @{
-		Root   = $share.Mount
-		Folder = @{ Windows = $selected; Mount = $mount; VolumeRoot = Get-ToolField $share 'VolumeRoot' }
+		Root     = $share.Mount
+		Writable = (Get-ToolField $share 'Access') -ceq 'read-write'
+		Folder   = @{ Windows = $selected; Mount = $mount; VolumeRoot = Get-ToolField $share 'VolumeRoot' }
 	}
 }
 
@@ -83,8 +84,11 @@ function Get-AgentsWorkspaceRevision ($Workspace) {
 	return Get-AgentsWorkspaceDigest (ConvertTo-AgentsDataLiteral $Workspace)
 }
 
-function Get-AgentsWorkspaceMembers ($Workspace) {
+function Get-AgentsWorkspaceMembers ($Workspace, [switch] $OriginalNames) {
 	$names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+	if ( -not $OriginalNames ) {
+		foreach ( $reserved in '.codex', '.cursor', '.grok', '.claude' ) { [void]$names.Add($reserved) }
+	}
 
 	foreach ( $item in $Workspace.Folders ) {
 		$leaf = [IO.Path]::GetFileName($item.Windows)
@@ -125,14 +129,51 @@ function New-AgentsNamedWorkspace ($Config, [string] $Name, $Folders, $Original)
 
 		# The Linux helper can recognize an unmarked, pre-upgrade workspace by
 		# its ordered list of link names and destinations, even after several edits.
-		$rows = foreach ( $member in Get-AgentsWorkspaceMembers $first ) {
+		$rows = foreach ( $member in Get-AgentsWorkspaceMembers $first -OriginalNames:([bool]$Original) ) {
 			$member.Name + [char]9 + $member.Folder.Mount + [char]10
 		}
 		$digest = Get-AgentsWorkspaceDigest ($rows -join '')
 	}
 	$entry.Key            = $key
 	$entry.OriginalDigest = $digest
+
 	return $entry
+}
+
+function Get-AgentsPermissionMode ($Config) {
+
+	if ( -not $Config.Contains('AgentPermissionMode') ) { return 'Inherit' }
+	$mode = $Config['AgentPermissionMode']
+	if ( $mode -is [string] -and $mode -cin 'Custom', 'Inherit' ) { return $mode }
+	return 'Application'
+}
+
+function Get-AgentsPermissionRevision ($Config) {
+
+	$mode = Get-AgentsPermissionMode $Config
+	$allow = $mode -ceq 'Custom' -and $Config['AgentNetwork'] -is [bool] -and $Config['AgentNetwork']
+	return "$mode/$allow"
+}
+
+function Get-AgentsClientPreferences ($Config, [switch] $ReadPreferences, [string] $ForApp = 'sync') {
+
+	# Windows preferences never supply writable paths. The guest derives
+	# them from Folder access and checks the actual mounts on each launch.
+	$mode = Get-AgentsPermissionMode $Config
+	if ( $mode -ceq 'Inherit' -and $ReadPreferences ) {
+		. (Join-Path $PSScriptRoot 'AgentsWSL.AgentPermissions.ps1')
+		return Get-AgentsWindowsPermissions -ForApp $ForApp
+	}
+
+	$preferences = @{}
+	if ( $mode -ceq 'Custom' -and $Config['AgentNetwork'] -is [bool] -and $Config['AgentNetwork'] ) {
+		foreach ( $client in 'codex', 'grok', 'grok-build' ) {
+			if ( $ForApp -ceq 'sync' -or $ForApp -ceq $client ) {
+				$preferences[$client] = @{ network = $true }
+			}
+		}
+	}
+	return $preferences
 }
 
 function Get-AgentsActiveWorkspace ($Config) {
@@ -152,7 +193,7 @@ function Get-AgentsWorkspaceKey ($Workspace) {
 	return $Workspace.Key
 }
 
-function Get-AgentsWorkspacePlan ($Config, $Workspace, [switch] $CheckLocation) {
+function Get-AgentsWorkspacePlan ($Config, $Workspace, [switch] $CheckLocation, [switch] $ReadPreferences, [string] $ForApp = 'sync') {
 
 	$folders = foreach ( $member in Get-AgentsWorkspaceMembers $Workspace ) {
 		$item  = $member.Folder
@@ -161,9 +202,14 @@ function Get-AgentsWorkspacePlan ($Config, $Workspace, [switch] $CheckLocation) 
 			throw "The share for '$($item.Windows)' changed. Remove and add this folder again in Workspaces."
 		}
 
-		[ordered]@{ root = $match.Root; path = $item.Mount; name = $member.Name }
+		[ordered]@{ root = $match.Root; path = $item.Mount; name = $member.Name; writable = $match.Writable }
 	}
-	return [ordered]@{ key = $Workspace.Key; original = $Workspace.OriginalDigest; folders = @($folders) }
+	return [ordered]@{
+		key          = $Workspace.Key
+		original     = $Workspace.OriginalDigest
+		folders      = @($folders)
+		permissions  = Get-AgentsClientPreferences $Config -ReadPreferences:$ReadPreferences -ForApp $ForApp
+	}
 }
 
 function Get-AgentsRequestedWorkspace ($Config, [string] $WorkspaceKey, [switch] $SyncOnly) {
@@ -172,31 +218,111 @@ function Get-AgentsRequestedWorkspace ($Config, [string] $WorkspaceKey, [switch]
 
 	# Save can edit several groups. A client may still have any of them open,
 	# even after Home switches to a different group or back to app defaults.
-	$matchesByKey = @($Config['NamedWorkspaces'] | Where-Object { $_ -and $_['Key'] -ceq $WorkspaceKey })
+	$matchesByKey = @(foreach ( $item in $Config['NamedWorkspaces'] ) {
+		if ( -not $item ) { continue }
+		if ( -not $item.Contains('Key') ) {
+			$item = New-AgentsNamedWorkspace $Config $item.Name $item.Folders -Original $item
+		}
+		if ( $item.Key -ceq $WorkspaceKey ) { $item }
+	})
 	if ( $matchesByKey.Count -ne 1 ) { return }
 	$entry = $matchesByKey[0]
 	return New-AgentsNamedWorkspace $Config $entry.Name $entry.Folders -Original $entry
 }
 
+function Get-AgentsWorkspaceHelper {
+
+	# Keep the WSL command below CreateProcess limits. Project paths and
+	# translated preferences travel separately on standard input.
+	$file   = Join-Path (Split-Path -Parent $PSScriptRoot) 'guest\workspace.py'
+	$source = [IO.File]::ReadAllBytes($file)
+	$buffer = [IO.MemoryStream]::new()
+	try {
+		$gzip = [IO.Compression.GZipStream]::new($buffer, [IO.Compression.CompressionMode]::Compress, $true)
+		try {
+			$gzip.Write($source, 0, $source.Length)
+		} finally {
+			$gzip.Dispose()
+		}
+		$code = [Convert]::ToBase64String($buffer.ToArray())
+		return '/usr/bin/python3 -I -B -c "import base64,gzip;exec(gzip.decompress(base64.b64decode(''' + $code + ''')))"'
+	} finally {
+		$buffer.Dispose()
+	}
+}
+
+function Invoke-AgentsWorkspaceHelper ($Owner, $Plan) {
+
+	$wsl   = Join-Path ([Environment]::SystemDirectory) 'wsl.exe'
+	$argsText = '--distribution-id {0:B} -u agent --cd /home/agent --exec /usr/local/bin/agentswsl-launch ' -f ([guid]$Owner.Id)
+	$argsText += Get-AgentsWorkspaceHelper
+	return Invoke-AgentsSshTool $wsl $argsText ($Plan | ConvertTo-Json -Compress -Depth 6) 120
+}
+
+function Set-AgentsDirectTerminalPreferences ($Config, $StartInfo, [string] $Client) {
+
+	# Direct terminals have no generated project. Pass a single client's
+	# preferences as data and leave stdin connected to the interactive shell.
+	if ( $Client -cnotin 'codex', 'grok' -or
+		-not $StartInfo.Arguments.EndsWith(" $Client", [StringComparison]::Ordinal) ) {
+		throw 'Unexpected terminal client.'
+	}
+	$preferences = Get-AgentsClientPreferences $Config -ReadPreferences -ForApp $Client
+	if ( -not $preferences.Count ) { return }
+	$json = $preferences | ConvertTo-Json -Compress -Depth 4
+	$data = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
+	$prefix = $StartInfo.Arguments.Substring(0, $StartInfo.Arguments.Length - $Client.Length)
+	$StartInfo.Arguments = $prefix + (Get-AgentsWorkspaceHelper) + ' --terminal ' + $data
+}
+
+function Initialize-AgentsDefaultEditor ($Config, [string] $App, [string] $PolicyHash, [switch] $OpenAnyway) {
+
+	# Only the fixed SSH landing directory is managed. Never write settings
+	# into a user-selected project, even when it is on a writable share.
+	$owner = Get-AgentsOwner $Config
+	$plan = @{
+		defaultEditor = $true
+		launcher      = if ( $App -ceq 'codex' ) { 'codex-desktop' } else { $App }
+		permissions   = Get-AgentsClientPreferences $Config -ReadPreferences -ForApp $App
+	}
+	[void](Invoke-AgentsWorkspaceHelper $owner $plan)
+
+	$latest = Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)
+	$changed = 'The workspace or folder access changed. Check the selection on Home and try again.'
+	if ( $latest['ActiveWorkspace'] -or (Get-AgentsPolicyHash $latest) -cne $PolicyHash -or
+		(Get-AgentsPermissionRevision $latest) -cne (Get-AgentsPermissionRevision $Config) -or
+		(Get-AgentsOwner $latest).Id -ne $owner.Id ) { throw $changed }
+
+	$folder = Get-AgentsRemoteWorkspace $latest $App
+	if ( -not (Test-AgentsLaunchPolicy $latest) ) {
+		if ( -not $OpenAnyway ) { throw $changed }
+		$effective = Get-AgentsAddingLaunchConfig $latest
+		if ( -not $effective ) { throw $changed }
+		$folder = Get-AgentsAddingWorkspace $latest $effective $App
+	}
+	if ( $folder -cne (Get-AgentsRemoteWorkspace @{} $App) ) { throw $changed }
+}
+
 function Initialize-AgentsNamedWorkspace {
-	param($Config, [string] $WorkspaceKey, [string] $WorkspaceRevision, [string] $PolicyHash, [switch] $OpenAnyway, [switch] $SyncOnly)
+	param($Config, [string] $WorkspaceKey, [string] $WorkspaceRevision, [string] $PolicyHash,
+		[switch] $OpenAnyway, [switch] $SyncOnly, [hashtable] $Launch)
 
 	$workspace = Get-AgentsRequestedWorkspace $Config $WorkspaceKey -SyncOnly:$SyncOnly
 	$changed   = 'The workspace or folder access changed. Check the selection on Home and try again.'
 	if ( -not $workspace -or $workspace.Key -cne $WorkspaceKey -or
 		(Get-AgentsWorkspaceRevision $workspace) -cne $WorkspaceRevision ) { throw $changed }
-	$plan  = Get-AgentsWorkspacePlan $Config $workspace -CheckLocation
+	$app = if ( $Launch ) { $Launch.App } else { 'sync' }
+	if ( $app -ceq 'codex-desktop' ) { $app = 'codex' }
+	$plan  = Get-AgentsWorkspacePlan $Config $workspace -CheckLocation -ReadPreferences -ForApp $app
+	if ( $Launch ) { $plan.launcher = $Launch.App }
 	$owner = Get-AgentsOwner $Config
-	$wsl   = Join-Path ([Environment]::SystemDirectory) 'wsl.exe'
-	$file  = Join-Path (Split-Path -Parent $PSScriptRoot) 'guest\workspace.py'
-	$code  = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file))
-	$argsText = '--distribution-id {0:B} -u agent --cd /home/agent --exec /usr/local/bin/agentswsl-launch ' -f ([guid]$owner.Id)
-	$argsText += '/usr/bin/python3 -I -B -c "import base64;exec(base64.b64decode(''' + $code + '''))"'
-	[void](Invoke-AgentsSshTool $wsl $argsText ($plan | ConvertTo-Json -Compress -Depth 5) 120)
+	$hint = Invoke-AgentsWorkspaceHelper $owner $plan
+	if ( $Launch ) { $Launch.Hint = [string] $hint }
 
 	# Preparation can span a drive change, policy edit or a second choice on Home.
 	$latest = Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)
 	if ( (Get-AgentsPolicyHash $latest) -cne $PolicyHash -or
+		(Get-AgentsPermissionRevision $latest) -cne (Get-AgentsPermissionRevision $Config) -or
 		(Get-AgentsWorkspaceRevision (Get-AgentsRequestedWorkspace $latest $WorkspaceKey -SyncOnly:$SyncOnly)) -cne $WorkspaceRevision -or
 		(Get-AgentsOwner $latest).Id -ne $owner.Id ) { throw $changed }
 
@@ -209,14 +335,28 @@ function Initialize-AgentsNamedWorkspace {
 	return "/home/agent/Workspaces/$WorkspaceKey"
 }
 
-function Start-AgentsWorkspaceTerminal ($Config, [string] $Folder, [string] $Command, [string] $PolicyHash) {
+function Start-AgentsWorkspaceTerminal ($Config, [string] $Folder, [string] $Command, [string] $PolicyHash, [string] $Hint) {
 
 	if ( $Folder -cnotmatch '\A/home/agent/Workspaces/[a-zA-Z0-9_-]{1,48}-[a-f0-9]{16}\z' ) {
 		throw 'Invalid workspace directory.'
 	}
 	$owner = Get-AgentsOwner $Config
 	$arguments = '--distribution-id {0:B} -u agent --cd / --exec /usr/local/bin/agentswsl-launch /usr/bin/env --chdir "{1}"' -f ([guid]$owner.Id), $Folder
-	$arguments += if ( $Command -ceq 'shell' ) { ' /bin/bash -l' } else { Get-AgentsGuestAppArguments $Command }
+	if ( $Command -ceq 'grok' -and $Hint -ceq 'profile' ) {
+		$arguments += ' grok --sandbox agentsubsystem'
+	} elseif ( $Command -cin 'agy', 'grok' -and $Hint ) {
+		# Decode the guest's data directly into argv. Never interpolate names
+		# into a command or let either shell parse directory characters.
+		if ( $Hint.Length -gt 10000 -or $Hint -cnotmatch '\A[A-Za-z0-9+/]+={0,2}\z' ) {
+			throw 'Could not pass the linked folders to this terminal. Try a smaller workspace.'
+		}
+		$runner = 'import base64,json,os,sys,zlib; app=sys.argv[1]; ' +
+			'paths=json.loads(zlib.decompress(base64.b64decode(sys.argv[2]))); ' +
+			'os.execvp(app,[app]+[v for p in paths for v in (''--add-dir'',p)])'
+		$arguments += ' /usr/bin/python3 -I -B -c "{0}" {1} {2}' -f $runner, $Command, $Hint
+	} else {
+		$arguments += if ( $Command -ceq 'shell' ) { ' /bin/bash -l' } else { Get-AgentsGuestAppArguments $Command }
+	}
 	if ( $Command -cin 'grok-build', 'antigravity' ) { $arguments += ' .' }
 	Start-AgentsWslTerminal $arguments -PreferTerminal -AddingPolicyHash $PolicyHash
 }

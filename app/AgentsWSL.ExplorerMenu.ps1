@@ -111,6 +111,12 @@ function Set-UiExplorerMenuSize ( $Dialog ) {
 	$bar   = $model.Clear.Parent
 	$outer = $frame.Width + $model.Layout.Padding.Horizontal
 	$minWidth = [Math]::Max( [int] (240 * $scale), $bar.GetPreferredSize( [Drawing.Size]::Empty ).Width + $outer )
+
+	foreach ( $item in $model.List.Controls ) {
+		if ( $item -is [Windows.Forms.CheckBox] -and $item.Visible ) {
+			$minWidth = [Math]::Max( $minWidth, $item.PreferredSize.Width + $item.Margin.Horizontal + $outer )
+		}
+	}
 	$width = [Math]::Min( $area.Width, [Math]::Max( [int] (256 * $scale), $minWidth ) )
 	$space = [Drawing.Size]::new( [Math]::Max( 1, $width - $outer ), 0 )
 	$body  = $model.List.GetPreferredSize( $space ).Height
@@ -128,6 +134,11 @@ function Set-UiExplorerMenuSize ( $Dialog ) {
 		[Math]::Min( $area.Width, $minWidth ),
 		[Math]::Min( $area.Height, $fixed + [int] (96 * $scale) )
 	)
+
+	if ( -not $model.AutoFit ) {
+		$width  = [Math]::Min( $area.Width, $Dialog.Width )
+		$height = [Math]::Min( $area.Height, $Dialog.Height )
+	}
 	$Dialog.Size = [Drawing.Size]::new( $width, $height )
 	$Dialog.Left = [Math]::Max( $area.Left, [Math]::Min( $Dialog.Left, $area.Right - $Dialog.Width ) )
 	$Dialog.Top  = [Math]::Max( $area.Top, [Math]::Min( $Dialog.Top, $area.Bottom - $Dialog.Height ) )
@@ -199,6 +210,7 @@ function Show-UiExplorerMenu {
 	$dialog = [AgentsWSL.MonitorAwareForm]::new()
 
 	try {
+		$dialog.SuspendLayout()
 		Initialize-UiHomeDialog $dialog 'Folder context menu'
 		$dialog.ClientSize = [Drawing.Size]::new( 336, 400 )
 		$layout            = New-UiHomeDialogLayout
@@ -224,10 +236,9 @@ function Show-UiExplorerMenu {
 		$apps    = @( Get-UiHomeApps )
 
 		foreach ( $section in 'IDE over SSH', 'CLI' ) {
-			$heading        = New-UiLabel $section
-			$heading.Font   = [Drawing.Font]::new( $dialog.Font, [Drawing.FontStyle]::Bold )
+			$heading        = [AgentsWSL.SectionHeading]::new()
+			$heading.Text   = $section
 			$heading.Margin = [Windows.Forms.Padding]::new( 0, 0, 0, 6 )
-			$heading.Add_Disposed({ param( $s, $e ) $s.Font.Dispose() })
 			$headers[$section] = $heading
 			Add-UiLine $list $heading
 
@@ -326,7 +337,7 @@ function Show-UiExplorerMenu {
 		})
 		$dialog.Add_MonitorMetricsChanged({
 			param( $sender, $eventArgs )
-			if ( $sender.Tag.AutoFit ) { Set-UiExplorerMenuSize $sender }
+			Set-UiExplorerMenuSize $sender
 		})
 		$dialog.Add_ResizeBegin({
 			param( $sender, $eventArgs )
@@ -346,6 +357,7 @@ function Show-UiExplorerMenu {
 		}
 		Update-UiExplorerMenu $apps
 		Set-UiHomeDialogTheme ((Get-UiThemeMode) -eq 'Dark')
+		$dialog.ResumeLayout( $true )
 		[void] $dialog.ShowDialog( $script:form )
 	} finally {
 		$script:explorerDialog = $null
