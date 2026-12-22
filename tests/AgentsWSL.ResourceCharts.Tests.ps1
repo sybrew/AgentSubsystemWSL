@@ -228,8 +228,10 @@ try {
 	Assert-Chart (-not $signIn.Checked -and $script:signInHint.Text -like '*Disabled by Windows*' -and $script:startupWrites -eq 2) 'External Startup apps changes must be respected.'
 	$script:startupFixture.Blocked = $false
 	Update-UiSignIn
-	Assert-Chart (-not $keepWarm.Checked -and $keepWarm.Text -like '*agents distro*' -and $keepWarm.Parent.Controls['KeepWarmHint'].Text -like '*Home or the tray menu*' -and
-		$keepWarm.AccessibleDescription -like '*five idle minutes*') 'The startup option must explain its trigger and idle behavior.'
+	Assert-Chart (-not $keepWarm.Checked -and $keepWarm.Text -like '*agents distro*' -and
+		$keepWarm.Parent.Controls['KeepWarmHint'].Text -like '*sign-in*Home or the tray menu*' -and
+		$keepWarm.AccessibleDescription -like '*first launch*cancel*tray menu*five idle minutes*' -and
+		$script:signInHint.Text -notlike '*without starting WSL*') 'Describe sign-in preparation, cancellation and the idle timeout after first use.'
 	$help = [Windows.Forms.HelpEventArgs]::new([Drawing.Point]::Empty)
 	[void][Windows.Forms.Control].GetMethod('OnHelpRequested', [Reflection.BindingFlags]'NonPublic,Instance').Invoke($keepWarm, @($help))
 	Assert-Chart $help.Handled 'The background-start tooltip must also be available through keyboard help.'

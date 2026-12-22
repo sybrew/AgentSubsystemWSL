@@ -8,11 +8,15 @@ $script:protectionMessage        = ''
 $script:protectionElapsedSeconds = 0
 $script:protectionProcess        = $null
 $script:pendingFolderMounts      = @()
+$script:bootScan                 = $null
 $script:protectionProgram        = @'
-import json, os, select, stat, subprocess, sys, time
+import json, os, select, socket, stat, subprocess, sys, time
 
 MARKER = '/run/agentswsl-mask-ready'
 PENDING = '/run/agentswsl-pending-folders'
+PROGRESS = '/run/agentswsl-boot-progress'
+CONTROL = '/run/agentswsl-boot-control'
+DEFERRED = '/run/agentswsl-boot-deferred'
 LIMIT = 4 * 60 * 60
 
 def trusted(metadata):
@@ -50,6 +54,38 @@ def pending_mounts():
     except FileNotFoundError:
         return []
 
+def boot_progress():
+    try:
+        with open(PROGRESS, encoding='ascii') as progress:
+            metadata = os.fstat(progress.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or not trusted(metadata):
+                return None
+            return json.load(progress)
+    except (OSError, ValueError):
+        return None
+
+def hint(message):
+    # Scheduling is optional. Older guests have no listener.
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+            sender.setblocking(False)
+            sender.sendto(message, CONTROL)
+    except OSError:
+        pass
+
+def resume_deferred():
+    try:
+        marker = open(DEFERRED, 'rb')
+    except FileNotFoundError:
+        return None
+    try:
+        import fcntl
+        fcntl.flock(marker, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return marker
+    except OSError:
+        marker.close()
+        return None
+
 def scan_state(unit, now, since):
     elapsed = max(0, int(now - since))
     state = unit.get('ActiveState')
@@ -68,8 +104,8 @@ def scan_state(unit, now, since):
         return 'Checking', elapsed, 'starting'
     return 'Failed', elapsed, 'inactive-service' if state else 'unavailable'
 
-def report(state, elapsed, reason, pending=()):
-    print(json.dumps(dict(state=state, elapsed=elapsed, reason=reason, pending=pending)), flush=True)
+def report(state, elapsed, reason, pending=(), progress=None):
+    print(json.dumps(dict(state=state, elapsed=elapsed, reason=reason, pending=pending, progress=progress)), flush=True)
 
 def run():
     import pwd
@@ -77,13 +113,29 @@ def run():
         report('Failed', 0, 'account')
         return
     since = time.monotonic()
+    mode = preferred = buffer = b''
+    resume = None
     while True:
         now = time.monotonic()
         pending = []
+        progress = None
         try:
+            progress = boot_progress()
+            if progress:
+                if mode:
+                    hint(mode)
+                if preferred:
+                    hint(preferred)
             marker = marker_status()
             if marker == 'ready':
                 pending = pending_mounts()
+                if pending and not progress and os.path.exists(DEFERRED):
+                    if resume is None:
+                        resume = resume_deferred()
+                    progress = dict(mount='', items=0, waiting=pending)
+                elif resume is not None:
+                    resume.close()
+                    resume = None
                 since = now
                 state, elapsed, reason = 'Ready', 0, 'ready'
             elif marker == 'invalid':
@@ -92,12 +144,26 @@ def run():
                 state, elapsed, reason = scan_state(read_unit(), now, since)
         except OSError:
             state, elapsed, reason = 'Failed', 0, 'unavailable'
-        report(state, elapsed, reason, pending)
+        report(state, elapsed, reason, pending, progress)
         if state == 'Failed':
             return
         # A closed Windows input pipe releases the WSL client even when the GUI crashes.
-        if select.select([sys.stdin.buffer], [], [], 3)[0] and not os.read(0, 1):
-            return
+        if select.select([sys.stdin.buffer], [], [], 3)[0]:
+            data = os.read(0, 4096)
+            if not data:
+                return
+            buffer += data
+            while b'\n' in buffer:
+                line, buffer = buffer.split(b'\n', 1)
+                line = line.removeprefix(b'\xef\xbb\xbf').strip()
+                if line in (b'background', b'active', b'cancel'):
+                    mode = line
+                    hint(mode)
+                    if mode == b'cancel':
+                        return
+                elif line.startswith(b'prefer '):
+                    preferred = line.replace(b'|', b'\n')
+                    hint(preferred)
 
 if __name__ == '__main__':
     run()
@@ -133,6 +199,7 @@ function Stop-UiProtectionMonitor {
 
 	$job                             = $script:protectionProcess
 	$script:protectionProcess        = $null
+	$script:bootScan                 = $null
 	$script:protectionState          = 'Idle'
 	$script:protectionMessage        = ''
 	$script:protectionElapsedSeconds = 0
@@ -162,7 +229,7 @@ function Set-UiProtectionFailure ([string]$Message, [int]$Elapsed = 0) {
 }
 
 function Begin-UiProtectionMonitor {
-	param([switch]$Retry, [guid]$RegistrationId = [guid]::Empty)
+	param([switch]$Retry, [guid]$RegistrationId = [guid]::Empty, [switch]$AtSignIn)
 
 	if ( $script:protectionProcess -or ($script:protectionState -eq 'Failed' -and -not $Retry) ) {
 		return
@@ -172,6 +239,25 @@ function Begin-UiProtectionMonitor {
 
 	try {
 		$script:protectionProcess        = New-AgentsProtectionProcess -RegistrationId $RegistrationId
+
+		if ( -not $AtSignIn -and $script:protectionProcess.Input -is [IO.StreamWriter] ) {
+			$script:protectionProcess.Input.WriteLine('active')
+			$script:protectionProcess.Input.Flush()
+		}
+
+		if ( $script:config['ActiveWorkspace'] ) {
+			try {
+				$workspace = Get-AgentsActiveWorkspace $script:config
+				$plan      = Get-AgentsWorkspacePlan $script:config $workspace
+				$preferred = ($plan.folders.root | Select-Object -Unique) -join '|'
+				if ( $preferred ) {
+					$script:protectionProcess.Input.WriteLine('prefer ' + $preferred)
+					$script:protectionProcess.Input.Flush()
+				}
+			} catch {
+				# Workspace edits can invalidate this hint. The launch still validates the plan.
+			}
+		}
 		$script:protectionState          = 'Checking'
 		$script:protectionElapsedSeconds = 0
 		$script:protectionMessage        = ''
@@ -206,6 +292,7 @@ function Update-UiProtectionMonitor {
 				throw 'WSL returned an invalid scan duration.'
 			}
 			$elapsed = [int]$notice.elapsed
+			$script:bootScan = if ( $notice.PSObject.Properties['progress'] ) { $notice.progress }
 
 			switch -CaseSensitive ($notice.state) {
 				'Ready' {
@@ -256,6 +343,9 @@ function Update-UiProtectionMonitor {
 			}
 			$script:protectionState          = $notice.state
 			$script:protectionElapsedSeconds = $elapsed
+			if ( $script:bootScan -and $script:bootScan.mount -and $notice.state -ne 'Failed' ) {
+				$script:protectionMessage = 'Checking {0} - {1:N0} entries scanned' -f $script:bootScan.mount, $script:bootScan.items
+			}
 			$job.Received                    = $true
 			$job.LastSeen                    = $now
 			$job.Line                        = $job.Output.ReadLineAsync()

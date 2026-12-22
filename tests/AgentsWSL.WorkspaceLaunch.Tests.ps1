@@ -116,7 +116,7 @@ try {
 		[IO.File]::Copy((Join-Path $source $file), $copy)
 	}
 	foreach ( $module in 'Portable', 'Policy', 'Volume', 'Apps', 'Workspaces', 'AgentPermissions', 'WorkspacePower', 'EditorWorker', 'AppLauncher', 'Apply',
-		'Wsl', 'Software', 'Updates', 'GitPolicy', 'SshKeys', 'SshEditors', 'NativeIDE', 'SshCodex' ) {
+		'Wsl', 'Software', 'Updates', 'GitPolicy', 'SshKeys', 'SshEditors', 'NativeIDE', 'SshCodex', 'CodexPreferences' ) {
 		$name = "AgentsWSL.$module.ps1"
 		[IO.File]::Copy((Join-Path $source "app\$name"), (Join-Path $appDir $name))
 	}
@@ -218,6 +218,36 @@ function Start-AgentsSshEditor ($App, $SshConfigPath, $RemoteFolder, [switch] $N
 	$workspaceKey      = Get-AgentsWorkspaceKey $original
 	$workspaceRevision = Get-AgentsWorkspaceRevision $original
 	$originalDigest    = $original.OriginalDigest
+
+	# Test both sources against the same isolated Windows profile.
+	$preferences = $config.Clone()
+	$preferences.AgentPermissionMode = 'Inherit'
+	$preferences.AgentNetwork = $true
+	$codexFile = Join-Path $testUser.FullName 'config.toml'
+	$previous = [IO.File]::ReadAllText($codexFile)
+	foreach ( $preset in ':workspace', ':read-only' ) {
+		[IO.File]::WriteAllText($codexFile, @"
+default_permissions = "$preset"
+approval_policy = "on-request"
+approvals_reviewer = "auto_review"
+"@)
+		$plan = Get-AgentsWorkspacePlan $preferences $original -ReadPreferences
+		$codex = $plan.permissions.codex
+		Assert-Launch ($codex.reviewer -ceq 'auto_review' -and $plan.permissions.grok.network -and
+			$plan.permissions['grok-build'].network -and -not $plan.folders[0].writable) 'The override changed approvals or folder access, or skipped compatible apps.'
+		if ( $preset -ceq ':read-only' ) {
+			Assert-Launch ($codex.preset -ceq ':read-only' -and -not $codex.Contains('network')) 'The override replaced a read-only preset.'
+		} else {
+			Assert-Launch ($codex.network -and -not $codex.Contains('preset')) 'The override produced an invalid workspace profile.'
+		}
+	}
+	$preferences.AgentNetwork = $false
+	$restored = Get-AgentsClientPreferences $preferences -ReadPreferences -ForApp grok-build
+	Assert-Launch ($restored.Count -eq 1 -and $restored['grok-build'].network -eq $false) 'Removing the override failed to restore app settings.'
+	$preferences.AgentPermissionMode = 'Application'
+	Assert-Launch (-not (Get-AgentsClientPreferences $preferences -ReadPreferences).Count) 'Linux app settings inherited Windows permissions.'
+	[IO.File]::WriteAllText($codexFile, $previous)
+
 	# SHA-256 of the original ordered link names and Linux targets, separated by tabs and LF.
 	Assert-Launch ($originalDigest -ceq 'e93013a3f7a721456044d2cf3f45a64e3b8b711cf7887d9c73c47cecc049883d' -and
 		$workspaceRevision -cmatch '^[0-9a-f]{64}$') 'The workspace lacks the original link digest or revision.'

@@ -325,6 +325,7 @@ try {
 	$sources = @(
 		( Join-Path $PSScriptRoot 'MsiCleanup.cs' )
 		( Join-Path $PSScriptRoot 'MsiTrayHandoff.cs' )
+		( Join-Path $root 'windows/AgentsWSL.CodexPreferences.cs' )
 		( Join-Path $root 'windows/AgentsWSL.SetupLaunch.cs' )
 		( Join-Path $root 'windows/Shortcut.cs' )
 		( Join-Path $root 'windows/AgentsWSL.ExplorerMenus.cs' )

@@ -25,6 +25,7 @@ $script:tray                 = $null
 $script:exitAfterSoftware    = $false
 $script:wslShutdownJob       = $null
 $script:trayProtectionAction = $null
+$script:traySignInAction     = $null
 $script:displayedPendingMounts = ''
 $script:lastLaunchSurface    = [Diagnostics.Stopwatch]::StartNew()
 
@@ -181,6 +182,8 @@ function Format-UiScanCount ([long] $Count) {
 	return [string]$Count
 }
 
+$script:displayedBootScan = $null
+
 function Update-UiFolderProgress {
 	param([switch] $Refresh)
 
@@ -212,7 +215,16 @@ function Update-UiFolderProgress {
 		$cell = $row.Cells['Effective']
 		$step = $steps[$folder.Mount]
 		$detail = ''
-		if ( $step -and $step.Windows -eq $folder.Windows -and $step.Access -ceq $folder.Access -and
+		if ( -not $script:mountBusy -and $script:bootScan -and $folder.Mount -cin $script:bootScan.waiting ) {
+			$label  = 'Queued'
+			$detail = 'This folder stays unavailable until WSL verifies it.'
+
+			if ( $folder.Mount -ceq $script:bootScan.mount ) {
+				$count  = [long]$script:bootScan.items
+				$label  = if ( $count ) { 'Scanned ' + (Format-UiScanCount $count) } else { 'Scanning' }
+				$detail = 'Checked {0:N0} entries against your filename exclusions.' -f $count
+			}
+		} elseif ( $step -and $step.Windows -eq $folder.Windows -and $step.Access -ceq $folder.Access -and
 			(Get-ToolField $step 'VolumeRoot') -ceq (Get-ToolField $folder 'VolumeRoot') -and
 			(Get-ToolField $folder 'VolumeRoot') -ne 'unbound' ) {
 			$elapsed = Get-UiFolderElapsed $step.StartedUtc
@@ -462,6 +474,76 @@ function Set-UiLaunchAvailability ([bool]$Ready) {
 			'Connecting to VM - open Home'
 		} else { 'Folder access status - open Home' }
 	}
+
+	if ( $script:traySignInAction -and -not $script:traySignInAction.IsDisposed ) {
+		$script:traySignInAction.Available = $script:protectionProcess -and $script:protectionProcess['AtSignIn'] -and
+			-not $script:workspaceAutoStartPaused
+		$script:traySignInAction.Text = if ( $script:protectionState -eq 'Ready' -and -not $script:bootScan ) {
+			'Let agents go idle'
+		} else {
+			'Cancel background start'
+		}
+	}
+}
+
+function Send-UiPreparationSignal ( [ValidateSet('background', 'active', 'cancel')][string] $Signal ) {
+
+	# Only the launcher that opened this pipe can change its sign-in request.
+	# Normal health checks handle an exit racing a button click.
+	try {
+		$script:protectionProcess.Input.WriteLine( $Signal )
+		$script:protectionProcess.Input.Flush()
+	} catch [IO.IOException], [ObjectDisposedException] { }
+}
+
+function Start-UiSignInPreparation {
+
+	if ( -not $script:config['KeepWarm'] -or $script:workspaceAutoStartPaused -or
+		-not $script:homeReady -or $script:protectionProcess -or $script:protectionState -ne 'Idle' ) { return }
+
+	Begin-UiProtectionMonitor -AtSignIn
+
+	if ( $script:protectionProcess ) {
+		$script:protectionProcess['AtSignIn'] = $true
+		Send-UiPreparationSignal 'background'
+		$script:lastLaunchSurface.Restart()
+	}
+	Set-UiLaunchAvailability $script:homeReady
+}
+
+function Stop-UiSignInPreparation {
+
+	if ( -not $script:protectionProcess -or -not $script:protectionProcess['AtSignIn'] ) { return }
+
+	# Release only the idle launcher connection. A pending launch or setup
+	# still owns the monitor until it finishes or takes over the connection.
+	$script:workspaceAutoStartPaused = $true
+	Update-UiProtectionSession
+}
+
+function Test-UiBootWorkspaceWaiting ( $Config, [string] $Command ) {
+
+	if ( -not $script:bootScan -or -not $script:pendingFolderMounts.Count ) { return $false }
+
+	try {
+		if ( $Config['ActiveWorkspace'] ) {
+			$group = Get-AgentsActiveWorkspace $Config
+			$plan  = Get-AgentsWorkspacePlan $Config $group
+			foreach ( $item in $plan.folders ) {
+				if ( $item.root -cin $script:pendingFolderMounts ) { return $true }
+			}
+		} elseif ( $Command -clike 'ssh:*' -or ($Command -eq 'antigravity' -and (Test-UiNativeAntigravity)) ) {
+			$id = $Command -creplace '^ssh:', ''
+			$path = Get-AgentsRemoteWorkspace $Config $id
+			foreach ( $root in $script:pendingFolderMounts ) {
+				if ( $path -ceq $root -or $path.StartsWith($root + '/', [StringComparison]::Ordinal) ) { return $true }
+			}
+		}
+	} catch {
+		# Let the normal launch path explain an invalid workspace.
+	}
+
+	return $false
 }
 
 function Update-UiProtectionSession {
@@ -473,17 +555,19 @@ function Update-UiProtectionSession {
 		$script:tabs.SelectedTab.Name -eq 'Folder access' -and $script:vmObserved -eq 'Online'
 	$trayOpen = $script:tray -and $script:tray.ContextMenuStrip.Visible
 	$prewarm  = [bool]$script:config['KeepWarm'] -and -not $script:workspaceAutoStartPaused
+	$signIn   = $script:protectionProcess -and $script:protectionProcess['AtSignIn']
 	$needed   = $script:pendingSshLaunches.Count -or $script:editorLaunchJobs.Count -or $script:explicitAppRefresh -or $script:homeProbe -or
 		$script:pendingAppSetup -or $script:claudeCliInstall -or $script:claudeEnrollment
 
 	if ( $needed -or ($onFolders -and -not $script:workspaceAutoStartPaused) -or
-		($script:workspacePowerHold -and $script:protectionProcess) -or ($prewarm -and ($onHome -or $trayOpen)) ) {
+		($script:workspacePowerHold -and $script:protectionProcess) -or ($prewarm -and ($signIn -or $onHome -or $trayOpen)) ) {
 		$script:lastLaunchSurface.Restart()
 
 		if ( $script:protectionState -eq 'Idle' -and (Test-UiCanLaunch) ) {
 			Begin-UiProtectionMonitor
 		}
 	} elseif ( $script:protectionProcess -and (-not $prewarm -or $script:lastLaunchSurface.Elapsed.TotalMinutes -ge 5) ) {
+		if ( $signIn ) { Send-UiPreparationSignal 'cancel' }
 		# Release our Linux process so an otherwise idle distro can stop normally.
 		Stop-UiProtectionMonitor
 	}
@@ -495,12 +579,18 @@ function Update-UiProtectionSession {
 		Update-UiFolderStatus (Test-UiFolderPolicy)
 	}
 
+	if ( -not [object]::ReferenceEquals($script:bootScan, $script:displayedBootScan) ) {
+		$script:displayedBootScan = $script:bootScan
+		Update-UiFolderProgress -Refresh
+	}
+
 	if ( $script:pendingSshLaunches.Count -and (Test-UiProtectionReady) ) {
 		$current = Read-UiConfig
 		$policy  = Get-AgentsPolicyHash $current
 
 		foreach ( $command in @($script:pendingSshLaunches.Keys) ) {
 			$requested = $script:pendingSshLaunches[$command]
+			if ( $requested.PolicyHash -ceq $policy -and (Test-UiBootWorkspaceWaiting $current $command) ) { continue }
 			$script:pendingSshLaunches.Remove($command)
 
 			if ( $requested.PolicyHash -ceq $policy ) {
@@ -1020,6 +1110,12 @@ function Start-UiAgent {
 		return
 	}
 
+	if ( $script:protectionProcess -and $script:protectionProcess['AtSignIn'] ) {
+		$script:protectionProcess.Remove('AtSignIn')
+		Send-UiPreparationSignal 'active'
+		$script:lastLaunchSurface.Restart()
+	}
+
 	$nativeEditor = $Command -cin @('ssh:grok-build', 'ssh:vscode', 'ssh:codex', 'ssh:claude') -or
 		($Command -ceq 'antigravity' -and (Test-UiNativeAntigravity))
 
@@ -1035,8 +1131,9 @@ function Start-UiAgent {
 		return
 	}
 
-	if ( -not $effective -and -not (Test-UiProtectionReady) ) {
-		if ( $script:protectionState -eq 'Idle' -or
+	$waiting = -not $effective -and (Test-UiBootWorkspaceWaiting $script:config $Command)
+	if ( -not $effective -and ($waiting -or -not (Test-UiProtectionReady)) ) {
+		if ( $waiting -or $script:protectionState -eq 'Idle' -or
 			($nativeEditor -and $script:protectionState -ne 'Failed') ) {
 			$script:pendingSshLaunches[$Command] = @{
 				PolicyHash        = Get-AgentsPolicyHash $script:config
@@ -1045,7 +1142,7 @@ function Start-UiAgent {
 		}
 		$script:tabs.SelectTab('Home')
 		Show-UiMainWindow
-		Begin-UiProtectionMonitor -Retry
+		if ( -not $waiting ) { Begin-UiProtectionMonitor -Retry }
 		Set-UiLaunchAvailability $true
 
 		return
@@ -1400,8 +1497,10 @@ function Update-UiSoftwareExitAction {
 }
 
 function Close-UiLauncher {
+	param([switch] $ForSetup)
 
-	$script:quitting = $true
+	$script:uiExitReason = if ( $ForSetup ) { 'Setup close' } else { 'Tray exit' }
+	$script:quitting     = $true
 	$script:form.Close()
 }
 
@@ -1431,7 +1530,7 @@ function Update-UiSetupClose {
 	if ( $script:form.HasModalDialog -or $script:softwareConfirming -or (Get-UiWorkspacePowerState -ForSetup) -eq 'Busy' ) { return }
 
 	Stop-UiBackgroundPublisherCheck
-	Close-UiLauncher
+	Close-UiLauncher -ForSetup
 }
 
 function Confirm-UiExitWithoutStop ( [string] $Reason ) {
@@ -1492,6 +1591,10 @@ function New-UiTray {
 		$script:tabs.SelectTab('Home')
 		Show-UiMainWindow
 	})
+	$script:traySignInAction = $menu.Items.Add('Cancel background start')
+	$script:traySignInAction.ToolTipText = $script:traySignInAction.AccessibleDescription =
+		'Pause automatic startup until you launch an app. Existing sessions keep running.'
+	$script:traySignInAction.Add_Click({ Stop-UiSignInPreparation })
 	$commands = [ordered]@{
 		'Shell'          = ''
 		'Grok'           = 'grok'
@@ -1597,6 +1700,8 @@ function Start-AgentsWindow {
 	$script:mutex      = [Threading.Mutex]::new($false, 'Local\AgentsWSL')
 	$script:setupClose = $null
 	$owns              = $false
+	$marker            = $null
+	$completed         = $null
 
 	try {
 		try {
@@ -1640,12 +1745,17 @@ function Start-AgentsWindow {
 		try {
 			[void][AgentsWSL.MainWindowPlacement]::new($script:form, [AgentsWSL.MainWindowPlacement]::UserKey)
 			New-UiTray
+			$script:uiStarted    = $true
+			$script:uiExitReason = 'Message loop ended'
+			$marker              = Start-AgentsUiSession -Startup:$Startup
 			$script:form.Add_FormClosing({
 				param($sender, $eventArgs)
 
 				if ( $eventArgs.CloseReason -eq 'UserClosing' -and -not $script:quitting ) {
 					$eventArgs.Cancel = $true
 					$sender.Hide()
+				} elseif ( $eventArgs.CloseReason -eq 'WindowsShutDown' ) {
+					$script:uiExitReason = 'Windows shutdown'
 				}
 			})
 			$script:resourceTimer          = New-Object Windows.Forms.Timer
@@ -1689,6 +1799,7 @@ function Start-AgentsWindow {
 			$script:timer.Start()
 
 			if ( $Startup ) {
+				Start-UiSignInPreparation
 				# Run(form) shows the window. Keep it hidden until the first manual
 				# launch and honor tray Exit even if no form handle was ever created.
 				$script:form.Add_Disposed({ [Windows.Forms.Application]::ExitThread() })
@@ -1730,9 +1841,12 @@ function Start-AgentsWindow {
 			}
 			$script:form.Dispose()
 		}
+		$completed = $script:uiExitReason
 	} finally {
 		if ( $script:setupClose ) { $script:setupClose.Dispose() }
 		if ( $owns ) {
+			# A terminating error is recorded by the host trap instead of a normal exit.
+			if ( $marker -or $completed ) { Stop-AgentsUiSession $marker $completed }
 			[void]$script:mutex.ReleaseMutex()
 		}
 		$script:mutex.Dispose()

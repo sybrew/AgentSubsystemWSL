@@ -158,12 +158,13 @@ Assert-PowerWindow ($script:closedWorkers -eq $script:actions.Count) 'A complete
 # Run the same completion path used by tray Exit and a deferred software exit.
 $script:tray.ContextMenuStrip.Items = @{ ExitAgentsWSL = @{ Text = ''; Enabled = $true } }
 $script:exitCount = $script:reopened = 0
-function Close-UiLauncher { $script:exitCount++ }
+Add-Member -InputObject $script:form -MemberType ScriptMethod -Name Close -Value { $script:exitCount++ }
 function Show-UiMainWindow { $script:reopened++ }
 $before = $script:actions.Count
 $script:confirmPower = $false
 Close-UiAfterSoftware
-Assert-PowerWindow ($script:exitCount -eq 1 -and $script:actions.Count -eq $before) 'An unset exit preference stopped the distro.'
+Assert-PowerWindow ($script:exitCount -eq 1 -and $script:actions.Count -eq $before -and
+	$script:uiExitReason -ceq 'Tray exit') 'Tray exit must record its reason and honor an unset stop preference.'
 $script:config.StopAgentsOnExit = 'false'
 Close-UiAfterSoftware
 Assert-PowerWindow ($script:exitCount -eq 2 -and $script:actions.Count -eq $before) 'An invalid exit preference stopped the distro.'
@@ -222,7 +223,7 @@ try {
 	[void]$sender.Set()
 	Update-UiSetupClose
 	Assert-PowerWindow ($script:exitCount -eq ($beforeExit + 1) -and $script:actions.Count -eq $beforeActions -and
-		$script:config.StopAgentsOnExit -eq $true) 'Installer handoff must exit without changing the saved preference or dispatching a WSL power action.'
+		$script:config.StopAgentsOnExit -eq $true -and $script:uiExitReason -ceq 'Setup close') 'Installer handoff must identify setup without changing the saved preference or dispatching a WSL power action.'
 } finally {
 	$sender.Dispose()
 	$script:setupClose.Dispose()

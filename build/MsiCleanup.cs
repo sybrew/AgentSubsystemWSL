@@ -139,6 +139,13 @@ internal static class MsiCleanup {
 
 				return 0;
 			}
+			try {
+				AgentsWSL.CodexPreferences.Sync(
+					AgentsWSL.CodexPreferences.UserFile(), Path.Combine( directory, "AgentsWSL.exe" ), true
+				);
+			} catch ( Exception ) {
+				Console.Error.WriteLine( "Could not remove the Codex editor registration." );
+			}
 			ClearModernMenu( directory );
 			AgentsWSL.ExplorerMenus.Uninstall( Registry.CurrentUser, Path.Combine( directory, "AgentsWSL.exe" ) );
 			ClearResume( directory );

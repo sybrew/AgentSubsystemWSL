@@ -162,12 +162,16 @@ def check_recording(launcher, app, selected):
     receipt = launcher.parent / 'observed.txt'
     deadline = time.monotonic() + 10
 
-    while not receipt.exists():
-        if time.monotonic() >= deadline:
-            raise TimeoutError('The test launcher did not receive the selected folder.')
-        time.sleep(0.02)
-    *arguments, pid = receipt.read_text(encoding='utf-8-sig').splitlines()
-    receipt.unlink()
+    # Windows can expose the renamed receipt before it releases the handle.
+    while True:
+        try:
+            *arguments, pid = receipt.read_text(encoding='utf-8-sig').splitlines()
+            receipt.unlink()
+            break
+        except (FileNotFoundError, PermissionError) as error:
+            if time.monotonic() >= deadline:
+                raise TimeoutError('The test launcher receipt was unavailable.') from error
+            time.sleep(0.02)
     check(arguments, ['--explorer', app, str(selected)], 'recorded native command line')
     kernel = ct.WinDLL('kernel32', use_last_error=True)
     open_process = export(kernel, 'OpenProcess', PTR, ct.c_uint, ct.c_int, ct.c_uint)

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 . (Join-Path $PSScriptRoot 'AgentsWSL.Apps.ps1')
+. (Join-Path $PSScriptRoot 'AgentsWSL.CodexPreferences.ps1')
 
 # Codex and Claude desktop discover their named hosts in the user's Windows OpenSSH config.
 function Assert-AgentsDesktopSshRoute {
@@ -136,6 +137,7 @@ function Start-AgentsSshCodex {
 	$info                 = New-Object Diagnostics.ProcessStartInfo
 	$info.FileName        = Get-AgentsSshCodexUri $RemoteFolder
 	$info.UseShellExecute = $true
+	Sync-AgentsCodexEditor
 	$process              = [Diagnostics.Process]::Start($info)
 
 	if ( $process ) {

@@ -124,6 +124,8 @@ class ClaudeInventoryTests(unittest.TestCase):
             revision.unlink()
             self.assertTrue(self.inventory([], self.home)['legacyGitGate'])
             revision.write_text('3\n')
+            self.assertTrue(self.inventory([], self.home)['legacyGitGate'])
+            revision.write_text('4\n')
             self.assertFalse(self.inventory([], self.home)['legacyGitGate'])
 
             for path in paths:

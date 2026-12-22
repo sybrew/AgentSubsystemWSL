@@ -18,6 +18,8 @@ $suites                = @(
 	@{ Name = 'Window status row'; File = 'AgentsWSL.StatusRow.Tests.ps1'; Args = @() }
 	@{ Name = 'Error diagnostics'; File = 'AgentsWSL.Diagnostics.Tests.ps1'; Args = @() }
 	@{ Name = 'Home app shortcuts'; File = 'AgentsWSL.Apps.Tests.ps1'; Args = @() }
+	@{ Name = 'Codex editor preferences'; File = 'AgentsWSL.CodexPreferences.Tests.ps1'; Args = @() }
+	@{ Name = 'VS Code links'; File = 'AgentsWSL.EditorTarget.Tests.ps1'; Args = @() }
 	@{ Name = 'Named workspace settings'; File = 'AgentsWSL.Workspaces.Tests.ps1'; Args = @() }
 	@{ Name = 'Windows permission inheritance'; File = 'AgentsWSL.AgentPermissions.Tests.ps1'; Args = @() }
 	@{ Name = 'Workspace manager'; File = 'AgentsWSL.WorkspaceDialog.Tests.ps1'; Args = @() }

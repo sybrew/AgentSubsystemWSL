@@ -53,7 +53,12 @@ try {
 	$script:config.HiddenGlobs = @('*.private')
 	Send-TestLine '{"state":"Checking","elapsed":182,"reason":"scanning"}'
 	Assert-ReadyCase ($script:protectionMessage -match 'Applying filename exclusions.*00:03:02' -and -not (Test-UiProtectionReady)) 'The scan must be identified and launches must wait for the boot marker.'
+	Send-TestLine '{"state":"Checking","elapsed":188,"reason":"scanning","progress":{"mount":"/work/sample","items":3074,"waiting":["/work/sample"]}}'
+	Assert-ReadyCase ($script:bootScan.items -eq 3074 -and -not (Test-UiProtectionReady)) 'A progress report cannot replace a trusted receipt.'
+	Send-TestLine '{"state":"Ready","elapsed":0,"reason":"ready","pending":["/work/archive"],"progress":{"mount":"/work/archive","items":808,"waiting":["/work/archive"]}}'
+	Assert-ReadyCase ((Test-UiProtectionReady) -and $script:protectionMessage -like '*archive*808*') 'Verified shares become available while a different one scans.'
 	Send-TestLine '{"state":"Ready","elapsed":0,"reason":"ready","pending":["/work/example-2"]}'
+	Assert-ReadyCase (-not $script:bootScan -and -not $script:protectionMessage) 'Old guests and completed checks clear temporary counts.'
 	Assert-ReadyCase ((Test-UiProtectionReady) -and $script:pendingFolderMounts.Count -eq 1 -and $script:pendingFolderMounts[0] -ceq '/work/example-2') 'A missing share blocked launch or lost its waiting status.'
 	Send-TestLine '{"state":"Ready","elapsed":0,"reason":"ready","pending":[]}'
 	Assert-ReadyCase ((Test-UiProtectionReady) -and $script:pendingFolderMounts.Count -eq 0) 'A mounted share kept its waiting status.'
@@ -143,6 +148,13 @@ with patch.dict(sys.modules, {'pwd': SimpleNamespace(getpwuid=lambda uid: Simple
     notice = json.loads(capture.getvalue())
     assert read.call_count == 1 and notice['state'] == 'Ready' and notice['pending'] == ['/work/sample-2']
 print('PASS  Linux monitor marker metadata, systemd status, elapsed time and EOF.')
+with patch.dict(sys.modules, {'pwd': SimpleNamespace(getpwuid=lambda uid: SimpleNamespace(pw_name='agent'))}), \
+     patch.object(os, 'geteuid', return_value=1000, create=True), patch('__main__.marker_status', return_value='ready'), \
+     patch('__main__.pending_mounts', return_value=[]), patch('__main__.hint') as send, \
+     patch.object(select, 'select', return_value=([0],[],[])), \
+     patch.object(os, 'read', side_effect=[b'back',b'ground\r\nprefer /work/a|/work/b\r\ncancel\r\n']), redirect_stdout(StringIO()):
+    run()
+    assert [entry.args[0] for entry in send.call_args_list] == [b'background', b'prefer /work/a\n/work/b', b'cancel']
 '@
 	($program + [char]10 + $cases) | & $python.Source -I -B -
 

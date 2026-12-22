@@ -122,6 +122,7 @@ class FolderMountTests(unittest.TestCase):
         for absolute, fixture in {
             '/etc/fstab': 'fstab', '/etc/agentswsl-hidden-globs': 'globs', '/etc/agentswsl-hide-roots': 'roots',
             '/usr/local/sbin/agentswsl-hide-secrets': 'true', '/run/agentswsl-mask-ready': 'ready',
+            '/run/agentswsl-mask.lock': 'lock',
         }.items():
             effective = effective.replace(absolute, fixture)
         harness = r'''
@@ -129,6 +130,7 @@ set -euo pipefail
 export PATH=/usr/bin:/bin
 validate_owner() { :; }
 systemctl() { :; }
+flock() { test "$*" = '-s 8'; }
 id() { echo 1000; }
 python3() { :; }
 fail() { echo "$1" >&2; exit 1; }
@@ -243,7 +245,7 @@ runuser() {
                 return []
 
             fixtures = dict(FSTAB=table, ROOTS=roots, GLOBS=globs, SCANNER=scanner, VERIFIER=verifier, STATE=state,
-                            RECEIPT=root/'ready', RETRY_STAGE=root/'stage', PENDING=root/'pending',
+                            RECEIPT=root/'ready', RETRY_STAGE=root/'stage', PENDING=root/'pending', DEFERRED=root/'deferred',
                             boot_id=lambda: 'current', reserve_unmounted=reserve, pending_folders=verify,
                             record_pending=lambda rows: self.assertEqual(rows, []))
             with patch.dict(RECONCILE.__globals__, fixtures), patch.object(subprocess, 'check_output', return_value=b'ready'):
@@ -302,7 +304,7 @@ runuser() {
                 self.enterContext(patch.object(os, 'fchmod', check_mode, create=True))
 
             fixtures = dict(FSTAB=table, ROOTS=roots, GLOBS=globs, STATE=root/'transaction',
-                            RECEIPT=root/'ready', PENDING=root/'pending', RETRY_STAGE=root/'stage',
+                            RECEIPT=root/'ready', PENDING=root/'pending', RETRY_STAGE=root/'stage', DEFERRED=root/'deferred',
                             publication_lock=contextlib.nullcontext, run=run, clear_stage=check_stage,
                             prepare_returning_mount=prepare, check_private_access=lambda path, _: validated.add(path),
                             pending_folders=lambda: [n for n in names if n not in published], record_pending=status)
@@ -432,11 +434,14 @@ runuser() {
             with patch.dict(env, AGENTSWSL_SCAN_PROGRESS='1'):
                 self.assertEqual(invoke(), '')
 
-            # A narrow entrance must still fan out. Require all readers to
-            # reach the final traversal together before any of them can exit.
+            # A static partition would assign the only large subtree to one
+            # reader. All readers must reach its descendants together.
             tree = project.with_name('nested')
             trunk = tree / 'one branch' / 'two\nlines'
             trunk.mkdir(parents=True)
+
+            for index in range(20):
+                (tree / f'empty {index}').mkdir()
 
             for index in range(32):
                 folder = trunk / f'branch {index}'
@@ -451,11 +456,12 @@ runuser() {
             find = fixture / 'bin/find'
             find.write_text(
                 '#!/bin/bash\n'
-                'if [[ $1 == -files0-from && " $* " != *" -maxdepth "* ]]; then\n'
-                '    touch "$BARRIER/$$"\n'
+                'goal=${AGENTSWSL_BOOT_READERS:-$AGENTSWSL_SCAN_READERS}\n'
+                'if [[ $1 == -files0-from ]] && { [[ $goal == 1 ]] || grep -Fzq "/branch " "$2"; }; then\n'
+                '    touch "$BARRIER/${2##*.}"\n'
                 '    for ((i=0; i<200; i++)); do\n'
                 '        all=("$BARRIER"/*)\n'
-                '        if (( ${#all[@]} >= AGENTSWSL_SCAN_READERS )); then break; fi\n'
+                '        if (( ${#all[@]} >= goal )); then break; fi\n'
                 '        sleep .01\n'
                 '    done\n'
                 '    (( i < 200 )) || exit 99\n'
@@ -463,6 +469,8 @@ runuser() {
                 'fi\n'
                 'exec /usr/bin/find "$@"\n'
             )
+
+            entries = 20 + 2 + 32 * 35
 
             for readers in (1, 2, 14, 16):
                 barrier = fixture / f'barrier-{readers}'
@@ -473,9 +481,22 @@ runuser() {
                     env, SHARE=str(tree), AGENTSWSL_SCAN_PROGRESS='1',
                     AGENTSWSL_SCAN_READERS=str(readers), BARRIER=str(barrier),
                 ):
-                    self.assertEqual(invoke('--stage', str(tree)), '.' * (2 + 32 * 35))
+                    self.assertEqual(invoke('--stage', str(tree)), '.' * entries)
                     self.assertEqual(len(list(barrier.iterdir())), readers)
                     self.assertEqual(trace.read_text().splitlines().count('cover'), 32 * 4)
+
+            for progress in ('0', '1'):
+                barrier = fixture / f'boot-{progress}'
+                barrier.mkdir()
+
+                with patch.dict(env, SHARE=str(tree), AGENTSWSL_SCAN_PROGRESS=progress,
+                                AGENTSWSL_BOOT_READERS='12', BARRIER=str(barrier)):
+                    self.assertEqual(invoke('--stage', str(tree)), '.' * entries if progress == '1' else '')
+                    self.assertEqual(len(list(barrier.iterdir())), 12)
+
+            for invalid in ('0', '17', '-2', '1+1'):
+                with patch.dict(env, SHARE=str(tree), AGENTSWSL_BOOT_READERS=invalid):
+                    invoke('--stage', str(tree), expect=1)
 
             trace.write_text('')
 
@@ -654,6 +675,185 @@ class LiveAdditionTests(unittest.TestCase):
         self.commands.assert_not_called()
         self.assertFalse(self.stage.exists())
         self.assertEqual(self.receipt.read_bytes(), b'old')
+
+
+class BootScanTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.receipt = self.root / 'ready'
+        self.pending = self.root / 'pending'
+        self.progress = self.root / 'progress'
+        self.journal = self.root / 'journal'
+        self.control = self.root / 'control'
+        self.table = self.root / 'fstab'
+        self.table.write_text(FSTAB.replace('nodev 0 0', 'nodev,noauto 0 0'))
+        self.names = ['/dump', '/work/project']
+        self.roots = self.root / 'roots'
+        self.roots.write_text('\n'.join(self.names))
+        self.globs = self.root / 'globs'
+        self.globs.write_text('*.private\n')
+        self.signature = b'a' * 64 + b'\n'
+        self.published = []
+        self.events = []
+        self.hints = []
+        self.lib = RECONCILE.__globals__
+        self.session = self.lib['BootScan']
+        self.device = Mock(return_value='0:11')
+
+        if not hasattr(os, 'fchmod'):
+            self.enterContext(patch.object(os, 'fchmod', create=True))
+
+        def commands(*args):
+            if args[1] == '--rbind':
+                self.published.append(args[-1])
+            self.events.append(args[1])
+
+        self.enterContext(patch.dict(self.lib, FSTAB=self.table, ROOTS=self.roots, GLOBS=self.globs,
+                                     BOOT_PROGRESS=self.progress, BOOT_CONTROL=self.control, RETRY_STAGE=self.journal,
+                                     PENDING=self.pending, RECEIPT=self.receipt, STATE=self.root / 'transaction',
+                                     DEFERRED=self.root / 'deferred', publication_lock=contextlib.nullcontext,
+                                     run=commands, verify_staged_mount=self.device, check_private_access=Mock(),
+                                     prepare_returning_mount=lambda stage, i, name, *_: stage / str(i),
+                                     pending_folders=lambda: [n for n in self.names if n not in self.published],
+                                     clear_stage=Mock(), scan_reader_limit=lambda: 14))
+        self.enterContext(patch.object(tempfile, 'mkdtemp', return_value=str(self.root)))
+
+        def enter(boot):
+            boot.control = Mock()
+            boot.control.recv.side_effect = lambda _: self.receive()
+            return boot
+
+        self.enterContext(patch.object(self.session, '__enter__', enter))
+
+    def receive(self):
+        if self.hints:
+            return self.hints.pop(0)
+        raise BlockingIOError()
+
+    def boot(self, scan):
+        with patch.dict(self.lib, scan_unpublished=scan):
+            return RECONCILE(False, scanner_locked=True, signature=self.signature)
+
+    def test_only_verified_roots_are_available_during_boot(self):
+        self.hints.extend([b'background', b'prefer /unexpected\n/work/project'])
+
+        def scan(scanner, target, cancelled, name, readers, *, boot):
+            boot.report(name, 54601)
+            data = json.loads(self.progress.read_text())
+            self.assertEqual(data, dict(mount=name, items=54601, waiting=[n for n in self.names if n not in self.published]))
+            self.assertNotIn(str(target), self.progress.read_text())
+
+            if name == '/work/project':
+                self.assertEqual(readers, 12)
+                self.assertFalse(self.receipt.exists())
+                self.hints.append(b'active')
+            else:
+                self.assertEqual(readers, 14)
+                self.assertEqual(self.published, ['/work/project'])
+                self.assertEqual(self.receipt.read_bytes(), self.signature)
+                self.assertEqual(self.pending.read_text().splitlines(), ['/dump'])
+
+        self.assertEqual(self.boot(scan), ['/work/project', '/dump'])
+        self.assertFalse(self.progress.exists())
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(self.pending.read_bytes(), b'')
+        self.assertEqual(self.device.call_count, 4)
+
+    def test_a_failed_scan_never_authorizes_that_share(self):
+        def scan(scanner, target, cancelled, name, readers, *, boot):
+            if name == '/dump':
+                raise subprocess.CalledProcessError(1, 'fixture')
+            self.assertFalse(self.receipt.exists())
+
+        self.assertEqual(self.boot(scan), ['/work/project'])
+        self.assertEqual(self.pending.read_text().splitlines(), ['/dump'])
+
+    def test_same_device_and_access_are_required_before_early_readiness(self):
+        self.device.side_effect = ['0:11', '0:19']
+        with self.assertRaises(ValueError):
+            self.boot(Mock())
+        self.assertFalse(self.receipt.exists())
+        self.assertFalse(self.progress.exists())
+
+    def test_cancel_keeps_verified_shares_and_discards_private_work(self):
+        self.hints.append(b'background')
+
+        def scan(scanner, target, cancelled, name, readers, *, boot):
+            if name == '/work/project':
+                self.hints.append(b'cancel')
+                boot.poll()
+
+        self.assertEqual(self.boot(scan), ['/dump'])
+        self.assertEqual(self.pending.read_text().splitlines(), ['/work/project'])
+        self.assertEqual(self.receipt.read_bytes(), self.signature)
+        self.assertFalse(self.journal.exists())
+        self.assertFalse(self.progress.exists())
+        self.assertTrue((self.root / 'deferred').exists())
+
+        with patch.dict(self.lib, resume_requested=lambda: False):
+            self.assertEqual(RECONCILE(True), [])
+            self.assertEqual(self.published, ['/dump'])
+
+        with patch.dict(self.lib, resume_requested=lambda: True, scan_unpublished=Mock()):
+            self.assertEqual(RECONCILE(True), ['/work/project'])
+            self.assertIn('--check-ready', self.events)
+            self.assertEqual(self.published, self.names)
+            self.assertFalse((self.root / 'deferred').exists())
+
+    def test_active_launch_ignores_stale_cancel_and_one_cpu_keeps_a_reader(self):
+        self.hints.extend([b'background', b'active', b'background', b'cancel'])
+        scan = Mock()
+        self.assertEqual(self.boot(scan), self.names)
+        self.assertEqual(scan.call_args.args[-1], 14)
+        self.published.clear()
+        self.receipt.unlink()
+        with patch.dict(self.lib, scan_reader_limit=lambda: 1):
+            self.assertEqual(self.boot(scan), self.names)
+        self.assertEqual(scan.call_args.args[-1], 1)
+
+    def test_existing_mount_never_uses_early_receipt(self):
+        self.published.append('/dump')
+        self.assertEqual(self.boot(Mock(side_effect=AssertionError('unexpected early scan'))), ['/work/project'])
+        self.assertIn('--stage', self.events)
+        self.assertFalse(self.receipt.exists())
+
+
+@unittest.skipUnless(os.name == 'posix', 'uses Linux scheduling socket and advisory locks')
+class MonitorIntegrationTests(unittest.TestCase):
+    def test_scheduling_hints_and_resume_require_a_live_monitor(self):
+        source = (ROOT / 'app' / 'AgentsWSL.Readiness.ps1').read_text(encoding='utf-8-sig')
+        program = source.split("$script:protectionProgram        = @'\n", 1)[1].split("\n'@", 1)[0]
+        monitor = {'__name__': 'test_monitor'}
+        exec(compile(program, 'readiness', 'exec'), monitor)
+        helper = RECONCILE.__globals__
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            monitor.update(CONTROL=str(root / 'control'), PROGRESS=str(root / 'progress'), DEFERRED=str(root / 'paused'))
+            self.enterContext(patch.dict(helper, BOOT_CONTROL=root / 'control', BOOT_PROGRESS=root / 'progress',
+                                        RECEIPT=root / 'ready', DEFERRED=root / 'paused'))
+            self.enterContext(patch('pwd.getpwnam', return_value=Mock(pw_gid=os.getgid())))
+            self.enterContext(patch.object(os, 'chown'))
+
+            with self.assertRaises(helper['BackgroundCancelled']):
+                with helper['BootScan'](['/work/sample'], b'fixture') as boot:
+                    monitor['hint'](b'prefer /work/sample\n/work/unknown')
+                    monitor['hint'](b'background')
+                    boot.poll()
+                    self.assertTrue(boot.background)
+                    self.assertEqual(boot.preferred, {'/work/sample'})
+                    boot.report('/work/sample', 3000)
+                    self.assertEqual(json.loads((root / 'progress').read_bytes())['items'], 3000)
+                    monitor['hint'](b'cancel')
+                    boot.poll()
+
+            self.assertFalse((root / 'control').exists())
+            self.assertFalse((root / 'progress').exists())
+            (root / 'paused').touch()
+            self.assertFalse(helper['resume_requested']())
+            with monitor['resume_deferred']():
+                self.assertTrue(helper['resume_requested']())
+            self.assertFalse(helper['resume_requested']())
 
 
 class ScannerProgressTests(unittest.TestCase):

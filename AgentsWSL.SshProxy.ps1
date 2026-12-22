@@ -23,7 +23,7 @@ printf '%s' "$(cat "$state/owner")" | sha256sum
 gate=/usr/local/sbin/agentswsl-git-gate
 if [[ -u /usr/bin/git || -g /usr/bin/git || -u /usr/lib/git-core/git || -g /usr/lib/git-core/git ||
       -u "$gate" || -g "$gate" || ( -f "$gate" && ( -L "$gate.revision" || ! -f "$gate.revision" ||
-      $(<"$gate.revision") != 3 ) ) ]]; then
+      $(<"$gate.revision") != 4 ) ) ]]; then
     echo legacy-gate
 fi
 '@

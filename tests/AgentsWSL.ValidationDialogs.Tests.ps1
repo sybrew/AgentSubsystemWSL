@@ -7,9 +7,19 @@ Add-Type -Path @((Join-Path $native 'AgentsWSL.FolderGrid.cs'), (Join-Path $nati
 
 function Get-UiThemeMode { return $script:testTheme }
 
-function Read-UiConfig { return @{ Folders = @(); EditorWorkspaces = @{}; HiddenGlobs = @('*.old'); AgentsUiRevision = 'fixture' } }
+function Read-UiConfig {
+	if ( $script:linkSettings ) { return $script:linkSettings.Clone() }
+	return @{ Folders = @(); EditorWorkspaces = @{}; HiddenGlobs = @('*.old'); AgentsUiRevision = 'fixture' }
+}
 
 function Save-SandboxConfig ($Data, $Path, $ExpectedHash) {
+
+	if ( $script:linkSettings ) {
+		Assert-Dialog ($ExpectedHash -ceq $script:linkSettings.AgentsUiRevision) 'Editor defaults used an outdated revision.'
+		$script:linkSettings = $Data
+		++$script:linkWrites
+		return
+	}
 
 	if ( $script:writeFailure ) {
 		throw $script:writeFailure
@@ -24,6 +34,60 @@ function Assert-Dialog ($Condition, [string]$Message) { if ( -not $Condition ) {
 function Get-DialogGeometry ($Form, $Editor, $Save, $Cancel) {
 	return @($Form.Bounds, $Editor.RectangleToScreen($Editor.ClientRectangle),
 		$Save.RectangleToScreen($Save.ClientRectangle), $Cancel.RectangleToScreen($Cancel.ClientRectangle)) -join '|'
+}
+
+function Test-EditorLinkPreference {
+
+	$script:linkSettings = @{ Folders = @(); AgentsUiRevision = 'first' }
+	$script:linkWrites   = 0
+	$script:issue        = ''
+	$timer               = [Windows.Forms.Timer]::new()
+
+	try {
+		$timer.Interval = 50
+		$timer.Add_Tick({
+			param( $sender, $eventArgs )
+			$dialog = $script:workspaceDialog
+			if ( -not $dialog -or -not $dialog.Visible ) { return }
+			$sender.Stop()
+
+			try {
+				$dialog.Opacity = 0
+				$option = $dialog.Tag.LocalFiles
+				Assert-Dialog ($option.Checked -eq ($step -eq 'Disable')) 'Local links must start off and reflect the saved preference.'
+				if ( $step -ne 'Unchanged' ) { $option.Checked = -not $option.Checked }
+				if ( $step -eq 'Cancel' ) {
+					$dialog.CancelButton.PerformClick()
+					return
+				}
+				if ( $step -eq 'Enable' ) {
+					$script:linkSettings.AgentsUiRevision = 'second'
+					$script:linkSettings.EditorWorkspaces = @{ vscode = '/work/new' }
+				}
+				$dialog.AcceptButton.PerformClick()
+				Assert-Dialog ($dialog.DialogResult -eq 'OK') 'Could not save just the local editor preference.'
+			} catch {
+				$script:issue = $_.Exception.Message
+				$dialog.DialogResult = 'Cancel'
+			}
+		})
+
+		foreach ( $step in 'Unchanged', 'Cancel', 'Enable', 'Disable' ) {
+			$timer.Start()
+			Show-UiWorkspaceDialog
+			Assert-Dialog (-not $script:issue) $script:issue
+			if ( $step -in 'Unchanged', 'Cancel' ) {
+				Assert-Dialog ($script:linkWrites -eq 0) 'Editor defaults changed a preference without a save.'
+			} else {
+				Assert-Dialog ($script:linkSettings.OpenCodexFilesLocally -eq ($step -eq 'Enable')) 'The editor preference did not persist.'
+				Assert-Dialog ($script:linkSettings.EditorWorkspaces.Count -eq 1 -and $script:linkSettings.EditorWorkspaces.vscode -ceq '/work/new') 'Saving a file preference replaced a concurrent folder edit.'
+			}
+		}
+		Assert-Dialog ($script:linkWrites -eq 2) 'Expected one write per change to the editor preference.'
+	} finally {
+		$timer.Dispose()
+		$script:linkSettings = $null
+	}
 }
 
 function Test-FirstRunWindow {
@@ -146,6 +210,7 @@ try {
 			$script:testTheme = if ( $scale -eq 1.0 ) { 'Light' } else { 'Dark' }
 			Test-FirstRunWindow
 			Test-PublisherDialog
+			Test-EditorLinkPreference
 
 			foreach ( $case in 'Workspace', 'Short workspace', 'Minimum workspace', 'Exclusions', 'Narrow exclusions' ) {
 				$script:testTheme = if ( $scale -eq 1.0 ) { 'Light' } else { 'Dark' }
@@ -205,6 +270,14 @@ try {
 								Assert-Dialog ($dialog.FormBorderStyle -eq 'Sizable' -and -not $dialog.MinimumSize.IsEmpty -and
 									$save.TabIndex -lt $cancel.TabIndex -and $save.Parent.GetNextControl($save, $true) -eq $cancel) 'Workspace resizing or the visible Save-to-Cancel keyboard order was lost.'
 								Assert-Dialog (-not $viewport.HorizontalScroll.Visible) 'Workspace fields must fit the available width.'
+								$option   = $dialog.Tag.LocalFiles
+								$fileHint = $fields.Controls['CodexFileHint']
+								Assert-Dialog ($option.TabStop -and $option.AccessibleDescription -eq $fileHint.Text -and
+									$fileHint.Text.Contains('VS Code (AgentSubSystem)') -and $fileHint.Top -ge $option.Bottom + 4) 'Missing or overlapping Codex file guidance.'
+								foreach ( $control in $option, $fileHint ) {
+									$needed = $control.GetPreferredSize([Drawing.Size]::new($control.Width, 0))
+									Assert-Dialog ($needed.Height -le $control.Height -and $control.Right -le $viewport.ClientSize.Width) 'The local file option or its guidance is clipped.'
+								}
 								if ( $case -eq 'Workspace' -and $dialog.Height -lt [Windows.Forms.Screen]::GetWorkingArea($dialog).Height ) {
 									Assert-Dialog (-not $viewport.VerticalScroll.Visible) 'Opening SSH workspaces must fit all five fields when the display has room.'
 								}
@@ -301,6 +374,7 @@ try {
 		}
 	}
 	'PASS  Workspace and filename validation preserve dialog, editor, Save and Cancel bounds through invalid input and a successful retry, including narrow exclusions and large text.'
+	'PASS  Local Codex files are opt-in. Save preserves concurrent defaults and Cancel does not write.'
 	'PASS  Publisher download confirmations fit compact work areas at three text sizes and keep the full file details and both actions accessible.'
 } finally {
 	$script:form.Dispose()

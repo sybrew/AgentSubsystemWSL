@@ -318,7 +318,7 @@ function Update-UiSignIn {
 		} elseif ( $state.Task ) {
 			'An earlier version registered a Windows sign-in task.'
 		} else {
-			'Open in the system tray without starting WSL.'
+			'Open in the system tray at Windows sign-in.'
 		}
 	} catch {
 		$control.Checked = $false
@@ -541,7 +541,7 @@ function New-UiResourcePage {
 		Set-UiSettingHelp $script:signInControl 'Windows starts the tray app for this account. You can also manage it in Settings > Apps > Startup.'
 		$script:signInControl.Add_Click({ param($sender, $eventArgs) Set-UiSignIn $sender })
 		Add-UiLine $preferences $script:signInControl
-		$script:signInHint        = New-UiLabel 'Open in the system tray without starting WSL.'
+		$script:signInHint        = New-UiLabel 'Open in the system tray at Windows sign-in.'
 		$script:signInHint.Name   = 'SignInHint'
 		$script:signInHint.Dock   = 'Fill'
 		Add-UiLine $preferences $script:signInHint
@@ -554,11 +554,11 @@ function New-UiResourcePage {
 		$keepWarm.AutoSize = $true
 		$keepWarm.Anchor   = 'Left'
 		$keepWarm.Text     = 'Start the agents distro in the background'
-		Set-UiSettingHelp $keepWarm 'Opening Home or the tray menu starts the distro and checks folder access. After you leave Home and close the tray menu, the launcher releases its connection after five idle minutes.'
+		Set-UiSettingHelp $keepWarm 'When the tray app starts at sign-in, it checks folder access and keeps agents ready until your first launch. You can cancel from the tray menu. After that first launch, the app releases its connection after five idle minutes away from Home and the tray menu.'
 		$keepWarm.Checked = [bool]$script:config['KeepWarm']
 		$keepWarm.Add_Click({ param($sender, $eventArgs) Set-UiWorkspacePreference $sender 'KeepWarm' })
 		Add-UiLine $preferences $keepWarm
-		$trigger        = New-UiLabel 'Opening Home or the tray menu prepares the distro for faster launches.'
+		$trigger        = New-UiLabel 'Prepare agents at sign-in with the tray app and when you open Home or the tray menu.'
 		$trigger.Name   = 'KeepWarmHint'
 		$trigger.Dock   = 'Fill'
 		Add-UiLine $preferences $trigger

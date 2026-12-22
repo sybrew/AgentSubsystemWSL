@@ -10,6 +10,7 @@ state=/var/lib/agentswsl
 receipt=/run/agentswsl-mask-ready
 reader=(find)
 tick=(-true)
+stage_limit=
 
 policy_signature() {
 	sha256sum /etc/fstab /etc/agentswsl-hide-roots /etc/agentswsl-hidden-globs /usr/local/sbin/agentswsl-hide-secrets /usr/local/sbin/agentswsl-check-folders | sha256sum | cut -d' ' -f1
@@ -41,9 +42,12 @@ elif [[ $# -eq 2 && "$1" == --stage && "$2" =~ ^/run/agentswsl-add\.[a-zA-Z0-9_-
 	ready=
 	roots=("$2")
 	mapfile -t globs < /etc/agentswsl-hidden-globs
+	stage_limit=${AGENTSWSL_BOOT_READERS:-}
+
 	# Only private staging opts into numeric progress. No entry names cross
 	# this pipe, and every reader writes its matches to a separate file.
 	if [[ ${AGENTSWSL_SCAN_PROGRESS:-} == 1 ]]; then
+		stage_limit=${stage_limit:-${AGENTSWSL_SCAN_READERS:-}}
 		# Flush small batches on slow shares without a write per file.
 		reader=(stdbuf -o256 find)
 		tick=(-printf .)
@@ -82,7 +86,7 @@ if [[ -n "$ready" ]]; then
 	if [[ ! -s "$ready" ]] && grep -q ',noauto 0 0$' /etc/fstab; then
 		# The helper inherits the publication lock. It scans available shares
 		# before exposing them, and returns their names for this pass only.
-		prechecked=$(/usr/bin/python3 -IB /usr/local/sbin/agentswsl-live-folders boot-attach-locked)
+		prechecked=$(AGENTSWSL_BOOT_SIGNATURE="$signature" /usr/bin/python3 -IB /usr/local/sbin/agentswsl-live-folders boot-attach-locked)
 	fi
 	# Only reserved, root-owned mode-000 directories can be reported here.
 	pending=$(runuser -u agent -- /usr/bin/python3 -I -B /usr/local/sbin/agentswsl-check-folders --pending)
@@ -116,11 +120,10 @@ done
 
 reader_limit() {
 
-	# Live additions divide one WSL CPU allowance between their private scans.
-	if [[ -z "$ready" && ${AGENTSWSL_SCAN_PROGRESS:-} == 1 && -n ${AGENTSWSL_SCAN_READERS:-} ]]; then
-		local requested=$AGENTSWSL_SCAN_READERS
-		[[ $requested =~ ^([1-9]|1[0-6])$ ]] || return 1
-		echo "$requested"
+	# Live additions and startup allocate a separate budget to each private scan.
+	if [[ -n "$stage_limit" ]]; then
+		[[ $stage_limit =~ ^([1-9]|1[0-6])$ ]] || return 1
+		echo "$stage_limit"
 		return
 	fi
 
@@ -134,8 +137,7 @@ reader_limit() {
 
 collect_matches() {
 
-	local root=$1 readers device input index pid failed=0 level=0
-	local -a inputs=("$scratch/roots.00") pids outputs children depth branch
+	local root=$1 readers
 	local -a selection=('(' "${patterns[@]}" ')' -prune)
 	# A protected root itself is covered as one entry.
 	"${reader[@]}" "$root" -maxdepth 0 "${selection[@]}" -fprint0 "$matches" "${tick[@]}"
@@ -143,47 +145,77 @@ collect_matches() {
 	if [[ -s "$matches" ]]; then return; fi
 
 	readers=$(reader_limit)
-	device=$(stat -c %d -- "$root")
-	printf '%s\0' "$root" >"${inputs[0]}"
 
-	# A share may have just one top-level directory. Expand a level at a time
-	# until every reader has work, then let find traverse the remaining trees.
-	# Bound the extra passes for long chains of single directories.
-	while (( ${#inputs[@]} )); do
-		pids=() outputs=() children=() depth=()
-		if (( ${#inputs[@]} < readers && level < 8 )); then depth=(-maxdepth 1); fi
+	# With no other readers, find can walk the entire tree in one pass.
+	if (( readers == 1 )); then
+		printf '%s\0' "$root" >"$scratch/roots.00"
+		"${reader[@]}" -files0-from "$scratch/roots.00" -mindepth 1 -xdev \
+			"${tick[@]}" "${selection[@]}" -fprint0 "$matches"
+		return
+	fi
 
-		for input in "${inputs[@]}"; do
-			branch=()
-			if (( ${#depth[@]} )); then
-				branch=(-o -type d -fprintf "$input.dirs" '%D %p\0')
-				children+=("$input.dirs")
-			fi
-			# Parent entries were already counted and checked for exclusions.
-			"${reader[@]}" -files0-from "$input" -mindepth 1 -xdev "${depth[@]}" \
-				"${tick[@]}" '(' "${selection[@]}" -fprint0 "$input.hits" "${branch[@]}" ')' &
-			pids+=("$!")
-			outputs+=("$input.hits")
-		done
+	# Keep find's native name matching, pruning and progress output. A reader
+	# returns child directories to the pool instead of owning a whole subtree.
+	/usr/bin/python3 -IB - "$root" "$scratch" "$readers" "${reader[@]}" -files0-from \
+		-mindepth 1 -maxdepth 1 -xdev "${tick[@]}" '(' "${selection[@]}" <<'PY'
+import os
+import shutil
+import subprocess
+import sys
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from pathlib import Path
 
-		for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+root, scratch, limit, *command = sys.argv[1:]
+readers = int(limit)
+device = str(os.stat(root).st_dev).encode() + b' '
+split = command.index('-files0-from') + 1
+slots = [Path(scratch) / f'roots.{i:02d}' for i in range(readers)]
+pending = [os.fsencode(root)]
+running = {}
+size = 1
 
-		if (( failed )); then echo 'Could not enumerate every approved subtree.' >&2; return 1; fi
-		cat "${outputs[@]}" >>"$matches"
-		if (( ! ${#children[@]} )); then break; fi
 
-		# Preserve -xdev across partitions. Stream NUL-delimited paths through
-		# coreutils so huge directories never become shell arrays of filenames.
-		LC_ALL=C sed -zn "s/^$device //p" "${children[@]}" |
-			split -t '\0' -n "r/$readers" -d -a 2 - "$scratch/roots."
-		inputs=()
+def scan(slot, paths):
+    slot.write_bytes(b'\0'.join(paths) + b'\0')
+    hits = Path(str(slot) + '.hits')
+    children = Path(str(slot) + '.dirs')
+    subprocess.run([*command[:split], slot, *command[split:], '-fprint0', hits,
+                    '-o', '-type', 'd', '-fprintf', children, r'%D %p\0', ')'], check=True)
 
-		for (( index=0; index<readers; ++index )); do
-			printf -v input '%s/roots.%02d' "$scratch" "$index"
-			if [[ -s "$input" ]]; then inputs+=("$input"); fi
-		done
-		level=$(( level + 1 ))
-	done
+    return hits, children
+
+
+try:
+    with ThreadPoolExecutor(max_workers=readers) as pool, open(Path(scratch) / 'matches', 'wb') as matches:
+        while pending or running:
+            while pending and slots:
+                slot = slots.pop()
+                running[pool.submit(scan, slot, pending[-size:])] = slot
+                del pending[-size:]
+
+            queued = len(pending)
+            finished, _ = wait(running, return_when=FIRST_COMPLETED)
+
+            for future in finished:
+                hits, children = future.result()
+
+                with hits.open('rb') as stream:
+                    shutil.copyfileobj(stream, matches)
+
+                # Preserve -xdev across batches. Keep names as bytes, including
+                # whitespace and newlines, and never write them to stdout.
+                for entry in children.read_bytes().split(b'\0'):
+                    if entry.startswith(device):
+                        pending.append(entry[len(device):])
+                slots.append(running.pop(future))
+
+            # Share new work with busy readers as they finish. Keep batches
+            # intact while draining a wide level to avoid a tail of tiny jobs.
+            if len(pending) > queued:
+                size = max(1, min(64, len(pending) // readers))
+except (OSError, subprocess.CalledProcessError):
+    sys.exit('Could not enumerate every approved subtree.')
+PY
 }
 
 for root in "${roots[@]}"; do

@@ -144,34 +144,54 @@ function Get-AgentsPermissionMode ($Config) {
 
 	if ( -not $Config.Contains('AgentPermissionMode') ) { return 'Inherit' }
 	$mode = $Config['AgentPermissionMode']
-	if ( $mode -is [string] -and $mode -cin 'Custom', 'Inherit' ) { return $mode }
+	if ( $mode -is [string] -and $mode -ceq 'Inherit' ) { return $mode }
+	# The former Custom option started with Linux app settings.
 	return 'Application'
+}
+
+function Test-AgentsNetworkOverride ($Config) {
+
+	$mode = $Config['AgentPermissionMode']
+	return $mode -is [string] -and $mode -cin 'Inherit', 'Application', 'Custom' -and
+		$Config['AgentNetwork'] -is [bool] -and $Config['AgentNetwork']
 }
 
 function Get-AgentsPermissionRevision ($Config) {
 
 	$mode = Get-AgentsPermissionMode $Config
-	$allow = $mode -ceq 'Custom' -and $Config['AgentNetwork'] -is [bool] -and $Config['AgentNetwork']
+	$allow = Test-AgentsNetworkOverride $Config
 	return "$mode/$allow"
+}
+
+function Set-AgentsNetworkOverride ($Preferences, [string] $ForApp) {
+
+	foreach ( $client in 'codex', 'grok', 'grok-build' ) {
+		if ( $ForApp -cne 'sync' -and $ForApp -cne $client ) { continue }
+		if ( -not $Preferences.Contains($client) ) { $Preferences[$client] = @{} }
+		$settings = $Preferences[$client]
+
+		# Codex needs a workspace profile to set network access. Never turn
+		# a read-only preset into a writable one or replace its reviewer.
+		if ( $settings.Contains('preset') ) {
+			if ( $settings.preset -cne ':workspace' ) { continue }
+			$settings.Remove('preset')
+		}
+		$settings.network = $true
+	}
 }
 
 function Get-AgentsClientPreferences ($Config, [switch] $ReadPreferences, [string] $ForApp = 'sync') {
 
 	# Windows preferences never supply writable paths. The guest derives
 	# them from Folder access and checks the actual mounts on each launch.
-	$mode = Get-AgentsPermissionMode $Config
-	if ( $mode -ceq 'Inherit' -and $ReadPreferences ) {
+	$preferences = @{}
+	if ( $ReadPreferences -and (Get-AgentsPermissionMode $Config) -ceq 'Inherit' ) {
 		. (Join-Path $PSScriptRoot 'AgentsWSL.AgentPermissions.ps1')
-		return Get-AgentsWindowsPermissions -ForApp $ForApp
+		$preferences = Get-AgentsWindowsPermissions -ForApp $ForApp
 	}
 
-	$preferences = @{}
-	if ( $mode -ceq 'Custom' -and $Config['AgentNetwork'] -is [bool] -and $Config['AgentNetwork'] ) {
-		foreach ( $client in 'codex', 'grok', 'grok-build' ) {
-			if ( $ForApp -ceq 'sync' -or $ForApp -ceq $client ) {
-				$preferences[$client] = @{ network = $true }
-			}
-		}
+	if ( Test-AgentsNetworkOverride $Config ) {
+		Set-AgentsNetworkOverride $preferences $ForApp
 	}
 	return $preferences
 }

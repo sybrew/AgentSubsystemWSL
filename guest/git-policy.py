@@ -308,7 +308,7 @@ def configure(enable, snapshot, source=None):
                     publish(refusal, path, 0o755)
             publish(gate, GATE, 0o755)
             revision = temp / 'revision'
-            revision.write_text('3\n')
+            revision.write_text('4\n')
             publish(revision, GATE.with_suffix('.revision'), 0o644)
         else:
             for path in paths:

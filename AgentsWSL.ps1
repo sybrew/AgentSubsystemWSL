@@ -19,6 +19,7 @@ $script:WorkPrefix     = '/work'
 $script:LogDir         = Join-Path $env:LOCALAPPDATA 'AgentsWSL'
 $script:mountProcess   = $null
 $script:mountBusy      = $false
+$script:uiStarted      = $false
 . (Join-Path $PSScriptRoot 'app\AgentsWSL.Diagnostics.ps1')
 trap {
 	if ( $SelfTest -or $Mounts -or $Apply -or $DisplayMode -or $WorkspacePower ) {
@@ -28,7 +29,8 @@ trap {
 	$message        = $startupFailure.Exception.Message
 
 	try {
-		$reference = Write-AgentsDiagnostic -Operation Startup -Failure $startupFailure -Message $message
+		$operation = if ( $script:uiStarted ) { 'Window host' } else { 'Startup' }
+		$reference = Write-AgentsDiagnostic -Operation $operation -Failure $startupFailure -Message $message
 		$message   = Format-AgentsDiagnosticMessage $message $reference
 	} catch { }
 
@@ -36,7 +38,8 @@ trap {
 
 	try {
 		Add-Type -AssemblyName System.Windows.Forms
-		[void][Windows.Forms.MessageBox]::Show($message, 'AgentSubSystem could not start', 'OK', 'Error')
+		$caption = if ( $script:uiStarted ) { 'AgentSubSystem stopped' } else { 'AgentSubSystem could not start' }
+		[void][Windows.Forms.MessageBox]::Show($message, $caption, 'OK', 'Error')
 	} catch {
 		[Console]::Error.WriteLine($message)
 	}
@@ -239,4 +242,5 @@ if ( $SelfTest ) {
 	return
 }
 
+Sync-AgentsCodexEditor
 Start-AgentsWindow -Startup:$Startup

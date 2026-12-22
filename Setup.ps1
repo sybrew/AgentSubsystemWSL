@@ -74,6 +74,8 @@ if ( $EnableAppSSH ) {
 if ( $Uninstall ) {
 	Set-AgentsSetupResume -ScriptPath $PSCommandPath -Clear
 	& (Join-Path $PSScriptRoot 'setup\Install-Task.ps1') -Uninstall
+	. (Join-Path $PSScriptRoot 'app\AgentsWSL.CodexPreferences.ps1')
+	Sync-AgentsCodexEditor -Uninstall
 
 	return
 }
@@ -205,10 +207,7 @@ if ( $Repair ) {
 		Invoke-AgentsGuest repair-profile @($owner.Token)
 		. (Join-Path $PSScriptRoot 'app\AgentsWSL.SshKeys.ps1')
 
-		if ( [IO.File]::Exists((Get-AgentsAntigravitySshConfigPath)) ) {
-			& (Join-Path $PSScriptRoot 'setup\Enable-AntigravitySSH.ps1') -RepairClient
-		}
-		$enrolled = @(foreach ( $app in 'vscode', 'grok-build', 'codex', 'claude' ) {
+		$enrolled = @(foreach ( $app in 'antigravity', 'vscode', 'grok-build', 'codex', 'claude' ) {
 			if ( [IO.File]::Exists((Get-AgentsSshConfigPath $app)) ) {
 				$app
 			}
@@ -234,6 +233,11 @@ if ( $Repair ) {
 		}
 
 		throw "The sandbox could not be provisioned and verified. See $script:LogDir\apply.log."
+	}
+
+	. (Join-Path $PSScriptRoot 'app\AgentsWSL.SshKeys.ps1')
+	if ( [IO.File]::Exists((Get-AgentsAntigravitySshConfigPath)) ) {
+		& (Join-Path $PSScriptRoot 'setup\Enable-AntigravitySSH.ps1') -RepairClient
 	}
 }
 & (Join-Path $PSScriptRoot 'setup\Install-Task.ps1')

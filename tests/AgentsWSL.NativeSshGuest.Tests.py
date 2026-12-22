@@ -42,6 +42,8 @@ class NativeSshGuestTests(unittest.TestCase):
     def test_syntax_and_command_envelope(self):
         syntax = subprocess.run(['/bin/bash', '-n'], input=SOURCE, text=True, capture_output=True)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        self.assertNotIn('antigravity-server.py', SOURCE, 'SSH must survive removal of older editor releases.')
+        self.assertIn('wait_for_access\n\texec "$server"', SOURCE)
 
         for args in [
             (),

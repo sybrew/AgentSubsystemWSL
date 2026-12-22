@@ -632,6 +632,90 @@ function Invoke-UiHomeChecks {
 	}
 }
 
+function Invoke-UiSignInChecks {
+
+	# Run the real tray action against a private pipe substitute. A cold scan
+	# can outlast the normal five-minute timeout before the first launch.
+	$before         = $script:config
+	$previousState  = $script:protectionState
+	$previousPause  = $script:workspaceAutoStartPaused
+	$oldClock       = $script:lastLaunchSurface
+	$visible        = $script:form.Visible
+	$action         = $script:traySignInAction
+	$script:config  = $before.Clone()
+
+	function Read-UiConfig { return $script:config }
+
+	function Begin-UiProtectionMonitor {
+		$script:protectionState   = 'Checking'
+		$script:protectionProcess = @{ Received = $false; Input = [IO.StringWriter]::new() }
+	}
+
+	function Stop-UiProtectionMonitor {
+		$script:protectionProcess.Input.Dispose()
+		$script:protectionProcess = $null
+		$script:protectionState   = 'Idle'
+	}
+
+	function Start-AgentsWslTerminal { }
+
+	try {
+		$script:form.Hide()
+		$script:protectionState    = 'Idle'
+		$script:config['KeepWarm'] = $false
+		Start-UiSignInPreparation
+		Assert-Ui (-not $script:protectionProcess -and -not $action.Available) 'sign-in defaults to the tray without starting WSL'
+		$script:config['KeepWarm']       = $true
+		$script:workspaceAutoStartPaused = $true
+		Start-UiSignInPreparation
+		Assert-Ui (-not $script:protectionProcess) 'a manual pause overrides background preparation'
+		$script:workspaceAutoStartPaused = $false
+		Start-UiSignInPreparation
+		$pipe = $script:protectionProcess.Input
+		Start-UiSignInPreparation
+		Assert-Ui ($action.Available -and $action.Text -ceq 'Cancel background start' -and
+			$pipe.ToString().Trim() -ceq 'background' -and -not $script:form.Visible) 'start one quiet check at sign-in and offer cancellation'
+		$script:lastLaunchSurface = [pscustomobject]@{ Elapsed = [TimeSpan]::FromMinutes(10) }
+		$script:lastLaunchSurface | Add-Member ScriptMethod Restart {}
+		Update-UiProtectionSession
+		Assert-Ui ($script:protectionProcess.Input -eq $pipe) 'a long scan must not time out before first use'
+		$script:explicitAppRefresh = $true
+		$action.PerformClick()
+		Assert-Ui ($script:protectionProcess.Input -eq $pipe -and $pipe.ToString().Trim() -ceq 'background') 'do not cancel an active refresh'
+		$script:explicitAppRefresh = $false
+		Update-UiProtectionSession
+		Assert-Ui (-not $script:protectionProcess -and $script:workspaceAutoStartPaused -and
+			$pipe.ToString().Trim().EndsWith('cancel') -and $script:config.KeepWarm) 'cancel only this sign-in after the refresh finishes'
+		$script:form.Show()
+		Update-UiProtectionSession
+		Assert-Ui (-not $script:protectionProcess) 'opening Home after cancellation must not start another scan'
+		$script:form.Hide()
+		$script:workspaceAutoStartPaused = $false
+		Start-UiSignInPreparation
+		$pipe = $script:protectionProcess.Input
+		$script:protectionState = 'Ready'
+		Update-UiProtectionSession
+		Assert-Ui ($action.Available -and $action.Text -ceq 'Let agents go idle') 'a prepared workspace can still be released from the tray'
+		Start-UiAgent ''
+		Update-UiProtectionSession
+		Assert-Ui (-not $script:protectionProcess -and -not $action.Available -and
+			$pipe.ToString().Trim().EndsWith('active')) 'first launch restores normal scheduling and the five-minute idle timeout'
+		Start-UiSignInPreparation
+		$script:protectionProcess.Input.Dispose()
+		$action.PerformClick()
+		Assert-Ui (-not $script:protectionProcess) 'an already closed startup pipe should not prevent cancellation'
+	} finally {
+		if ( $script:protectionProcess ) { Stop-UiProtectionMonitor }
+		$script:lastLaunchSurface       = $oldClock
+		$script:workspaceAutoStartPaused = $previousPause
+		$script:config                  = $before
+		$script:protectionState         = $previousState
+		$script:explicitAppRefresh      = $false
+		$script:form.Visible            = $visible
+		Update-UiAvailability
+	}
+}
+
 # The saved Windows grants remain verified for every step. Only the guest
 # readiness changes. Capture terminal requests at the final process boundary.
 function Invoke-UiProtectionGateChecks {
@@ -997,6 +1081,7 @@ function Invoke-UiProtectionGateChecks {
 		$script:protectionState = 'Ready'
 		Update-UiProtectionSession
 		Assert-Ui ($script:pendingSshLaunches.Count -eq 0 -and $script:testGateDispatch.Count -eq 2) 'cold Shell opens exactly once after readiness'
+		Invoke-UiSignInChecks
 		& {
 			$original = $script:config
 			$verified = $script:testState
@@ -1065,6 +1150,20 @@ function Invoke-UiProtectionGateChecks {
 				$vscode.PerformClick()
 				Assert-Ui (($script:workspaceCalls -join ',') -ceq 'shell/True,vscode/False') 'the tray terminal and the SSH tile launch the selected group'
 				$script:editorLaunchJobs.Clear()
+				$script:bootScan = @{ mount = '/work/web'; items = 130; waiting = @('/work/web', '/work/archive') }
+				$script:pendingFolderMounts = @('/work/web', '/work/archive')
+				Start-UiAgent 'ssh:vscode'
+				Update-UiProtectionSession
+				Assert-Ui ($script:pendingSshLaunches.Count -eq 1 -and $script:workspaceCalls.Count -eq 2) 'a partial boot receipt cannot release a pending workspace'
+				$script:bootScan = @{ mount = '/work/archive'; items = 10; waiting = @('/work/archive') }
+				$script:pendingFolderMounts = @('/work/archive')
+				Update-UiProtectionSession
+				Assert-Ui (-not $script:pendingSshLaunches.Count -and $script:workspaceCalls.Count -eq 3) 'a ready workspace opens while an unrelated tree is still scanning'
+				$script:bootScan = $null
+				$script:pendingFolderMounts = @()
+				$script:workspaceCalls = @($script:workspaceCalls[0], $script:workspaceCalls[1])
+				$script:editorLaunchJobs.Clear()
+				Update-UiProtectionSession
 				$script:protectionState = 'Idle'
 				Start-UiAgent ''
 				$identity = Get-AgentsActiveWorkspace $script:workspaceFixture
@@ -1119,6 +1218,9 @@ function Invoke-UiProtectionGateChecks {
 				$script:editorLaunchJobs.Clear()
 				$script:mountState = $script:testState = $verified
 				$script:config = $original
+				$script:bootScan = $null
+				$script:pendingFolderMounts = @()
+				Sync-UiFolderRows
 				Update-UiWorkspaceSelector
 				Set-UiStatus ''
 			}

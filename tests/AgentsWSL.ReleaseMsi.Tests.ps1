@@ -46,6 +46,24 @@ function Test-DesktopLaunchPolicy( [string] $Runtime ) {
 	Write-Output 'PASS  All four session and window-station combinations use the expected launch policy.'
 }
 
+function Wait-LaunchReceipt( [string] $Directory ) {
+
+	$receipt = Join-Path $Directory 'launch-probe.txt'
+	$elapsed = [Diagnostics.Stopwatch]::StartNew()
+
+	while ( $elapsed.Elapsed.TotalSeconds -lt 15 ) {
+		if ( [IO.File]::Exists( $receipt ) ) {
+			try {
+				return [IO.File]::ReadAllText( $receipt )
+			} catch [UnauthorizedAccessException] {
+				# The rename can be visible just before the writer releases the file.
+			}
+		}
+		Start-Sleep -Milliseconds 50
+	}
+	throw 'MSI: the interactive launcher did not start.'
+}
+
 # An elevated installer must still open the app as the same user, without elevation.
 function Test-UnelevatedLaunch( [string] $Runtime ) {
 
@@ -67,19 +85,53 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Security.Principal;
+using System.Threading;
 
 internal static class LaunchProbe {
-	private static int Main() {
-		string folder = Path.GetDirectoryName( Process.GetCurrentProcess().MainModule.FileName );
-		var user = WindowsIdentity.GetCurrent();
-		bool admin = new WindowsPrincipal( user ).IsInRole( WindowsBuiltInRole.Administrator );
-		File.WriteAllText( Path.Combine( folder, "launch-probe.txt" ), user.User.Value + " " + admin );
+	private static void WaitFor( string path ) {
+
+		for ( int i = 0; i < 600; ++i ) {
+			if ( File.Exists( path ) ) return;
+			Thread.Sleep( 25 );
+		}
+		throw new TimeoutException();
+	}
+
+	private static int Main( string[] args ) {
+
+		try {
+			using ( var current = Process.GetCurrentProcess() )
+			using ( var user = WindowsIdentity.GetCurrent() ) {
+				string executable = current.MainModule.FileName;
+				string folder = Path.GetDirectoryName( executable );
+				string ready = Path.Combine( folder, "job-ready" );
+
+				if ( args.Length == 1 && args[0] == "--setup" ) {
+					WaitFor( ready );
+					OpenInstalledUserApp.Start( executable, folder );
+					return 0;
+				}
+				bool admin = new WindowsPrincipal( user ).IsInRole( WindowsBuiltInRole.Administrator );
+				string pending = Path.Combine( folder, current.Id + ".tmp" );
+				File.WriteAllText( pending, user.User.Value + " " + admin + " " + current.SessionId );
+				if ( File.Exists( ready ) ) File.WriteAllText( Path.Combine( folder, "child.pid" ), current.Id.ToString() );
+				File.Move( pending, Path.Combine( folder, "launch-probe.txt" ) );
+
+				if ( File.Exists( ready ) ) {
+					WaitFor( Path.Combine( folder, "ping" ) );
+					File.WriteAllText( Path.Combine( folder, "pong" ), "ok" );
+				}
+			}
+		} catch ( Exception ) {
+			return 1;
+		}
 		return 0;
 	}
 }
 '@
 	[IO.File]::WriteAllText( $source, $code )
-	& "$env:SystemRoot/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /nologo /target:winexe /platform:x64 "/out:$binary" $source | Out-Null
+	$launcher = Join-Path $Runtime 'windows/AgentsWSL.SetupLaunch.cs'
+	& "$env:SystemRoot/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /nologo /target:winexe /platform:x64 "/out:$binary" $source $launcher | Out-Null
 	Assert-Msi ( $LASTEXITCODE -eq 0 ) 'could not build the unelevated launch probe'
 
 	$ordinary = [OpenInstalledUserApp].GetMethod( 'HasOrdinaryUserToken', [Reflection.BindingFlags]'Static,NonPublic' )
@@ -91,18 +143,80 @@ internal static class LaunchProbe {
 		Write-Output 'PASS  This elevated session has no ordinary user token, so the launcher leaves the app closed.'
 		return
 	}
-	$receipt = Join-Path $dir 'launch-probe.txt'
-	$elapsed = [Diagnostics.Stopwatch]::StartNew()
-	while ( -not [IO.File]::Exists( $receipt ) -and $elapsed.Elapsed.TotalSeconds -lt 15 ) {
-		Start-Sleep -Milliseconds 100
-	}
-	Assert-Msi ( [IO.File]::Exists( $receipt ) ) 'the interactive launcher did not start'
 	$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 	try {
-		Assert-Msi ( [IO.File]::ReadAllText( $receipt ) -ceq ( $identity.User.Value + ' False' ) ) 'the launcher stayed elevated or changed Windows user'
+		$expected = $identity.User.Value + ' False ' + [Diagnostics.Process]::GetCurrentProcess().SessionId
+		Assert-Msi ( ( Wait-LaunchReceipt $dir ) -ceq $expected ) 'the launcher stayed elevated or changed Windows user or session'
+		$admin = [Security.Principal.WindowsPrincipal]::new( $identity ).IsInRole( [Security.Principal.WindowsBuiltInRole]::Administrator )
 	} finally { $identity.Dispose() }
 	$script:canOpenUnelevated = $true
 	Write-Output 'PASS  An interactive launch opens as the installing user without elevation.'
+	if ( -not $admin ) { Test-SetupLifetime $binary $expected }
+}
+
+# Each disposable job owns only a test installer. The runner, desktop and live app are untouched.
+function Test-SetupLifetime( [string] $Probe, [string] $Expected ) {
+
+	Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class SetupLifetimeFixture {
+	[DllImport( "kernel32.dll", SetLastError = true )]
+	private static extern SafeFileHandle CreateJobObject( IntPtr attributes, string name );
+	[DllImport( "kernel32.dll", SetLastError = true )]
+	private static extern bool SetInformationJobObject( SafeFileHandle job, int kind, byte[] info, int size );
+	[DllImport( "kernel32.dll", SetLastError = true )]
+	private static extern bool AssignProcessToJobObject( SafeFileHandle job, IntPtr process );
+
+	public static SafeFileHandle Bind( IntPtr process, bool independent ) {
+
+		// x64 JOBOBJECT_EXTENDED_LIMIT_INFORMATION. Only LimitFlags is set.
+		byte[] limits = new byte[144];
+		BitConverter.GetBytes( independent ? 0x2800 : 0x2000 ).CopyTo( limits, 16 );
+		var job = CreateJobObject( IntPtr.Zero, null );
+		if ( job.IsInvalid || !SetInformationJobObject( job, 9, limits, limits.Length )
+			|| !AssignProcessToJobObject( job, process ) ) {
+			var error = new Win32Exception();
+			job.Dispose();
+			throw error;
+		}
+		return job;
+	}
+}
+'@
+	foreach ( $allowed in $false, $true ) {
+		$dir = Join-Path $work "setup job $allowed"
+		[void] [IO.Directory]::CreateDirectory( $dir )
+		$binary = Join-Path $dir 'Test launcher.exe'
+		[IO.File]::Copy( $Probe, $binary )
+		$session = Start-Process -FilePath $binary -ArgumentList '--setup' -WindowStyle Hidden -PassThru
+		$job = $null
+		$child = $null
+
+		try {
+			$job = [SetupLifetimeFixture]::Bind( $session.Handle, $allowed )
+			[IO.File]::WriteAllText( ( Join-Path $dir 'job-ready' ), '' )
+			Assert-Msi ( $session.WaitForExit( 10000 ) -and $session.ExitCode -eq 0 ) 'test setup failed to launch'
+			Assert-Msi ( ( Wait-LaunchReceipt $dir ) -ceq $Expected ) 'job launch changed account, elevation or session'
+			$childId = [int] [IO.File]::ReadAllText( ( Join-Path $dir 'child.pid' ) )
+			$child = [Diagnostics.Process]::GetProcessById( $childId )
+			Assert-Msi ( $child.MainModule.FileName -eq $binary -and -not $child.HasExited ) 'test app closed before host cleanup'
+			$job.Dispose()
+
+			# Only a surviving app can answer a fresh challenge after setup and its job are gone.
+			if ( $allowed ) { [IO.File]::WriteAllText( ( Join-Path $dir 'ping' ), '' ) }
+			Assert-Msi ( $child.WaitForExit( 10000 ) ) 'test launcher outlived its required job'
+			Assert-Msi ( [IO.File]::Exists( ( Join-Path $dir 'pong' ) ) -eq $allowed ) 'desktop launch ignored the host job lifetime policy'
+		} finally {
+			if ( $child ) { $child.Dispose() }
+			if ( $job ) { $job.Dispose() }
+			$session.Dispose()
+		}
+	}
+	Write-Output 'PASS  The tray survives installer cleanup only when the host job permits it.'
 }
 
 # CI temp directories can inherit access through Administrators, and an elevated

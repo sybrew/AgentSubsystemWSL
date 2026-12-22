@@ -27,6 +27,20 @@ public static class OpenInstalledUserApp {
 		internal int ProcessId, ThreadId;
 	}
 
+	[StructLayout( LayoutKind.Sequential )]
+	private struct JobLimits {
+		internal long ProcessTime, JobTime;
+		internal int Flags;
+		internal UIntPtr MinWorkingSet, MaxWorkingSet;
+		internal int ActiveProcesses;
+		internal UIntPtr Affinity;
+		internal int Priority, Scheduling;
+	}
+
+	private const int JobObjectBasicLimitInformation = 2;
+	private const int JobBreakawayOk = 0x0800;
+	private const int JobKillOnClose = 0x2000;
+	private const int CreateBreakawayFromJob = 0x01000000;
 	private const int TokenAssignPrimary = 0x0001;
 	private const int TokenDuplicate = 0x0002;
 	private const int TokenQuery = 0x0008;
@@ -62,6 +76,12 @@ public static class OpenInstalledUserApp {
 	private static extern bool SaferComputeTokenFromLevel( IntPtr level, IntPtr input, out IntPtr result, int flags, IntPtr reserved );
 	[DllImport( "advapi32.dll" )]
 	private static extern bool SaferCloseLevel( IntPtr level );
+	[DllImport( "kernel32.dll" )]
+	private static extern bool QueryInformationJobObject( IntPtr job, int kind, out JobLimits limits, int size, out int returned );
+	[DllImport( "kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true )]
+	private static extern bool CreateProcessW( string application, StringBuilder arguments, IntPtr processAttributes,
+		IntPtr threadAttributes, bool inheritHandles, int flags, IntPtr environment, string directory,
+		ref StartupInfo startup, out ProcessInfo process );
 	[DllImport( "kernel32.dll", SetLastError = true )]
 	private static extern IntPtr OpenProcess( int access, bool inherit, int processId );
 	[DllImport( "kernel32.dll" )]
@@ -212,6 +232,35 @@ public static class OpenInstalledUserApp {
 		}
 	}
 
+	// A temporary installer job may close long after setup returns. Only request a
+	// separate lifetime when Windows explicitly permits it for that kind of job.
+	private static void StartOnDesktop( string executable, string directory ) {
+
+		JobLimits limits;
+		int returned;
+		const int required = JobBreakawayOk | JobKillOnClose;
+		bool independent = QueryInformationJobObject( IntPtr.Zero, JobObjectBasicLimitInformation,
+			out limits, Marshal.SizeOf( typeof( JobLimits ) ), out returned ) && ( limits.Flags & required ) == required;
+
+		// Inherit the installing user's session and environment, never setup's pipe handles.
+		int flags = independent ? CreateBreakawayFromJob : 0;
+		ProcessInfo process;
+
+		while ( true ) {
+			var startup = new StartupInfo { Size = Marshal.SizeOf( typeof( StartupInfo ) ) };
+			var command = new StringBuilder( "\"" + executable + "\"" );
+			if ( CreateProcessW( executable, command, IntPtr.Zero, IntPtr.Zero, false, flags,
+				IntPtr.Zero, directory, ref startup, out process ) ) break;
+
+			// A containing job may still deny the request. Retry with ordinary inheritance.
+			int error = Marshal.GetLastWin32Error();
+			if ( flags == 0 || error != ErrorAccessDenied ) throw new Win32Exception( error );
+			flags = 0;
+		}
+		CloseHandle( process.Thread );
+		CloseHandle( process.Process );
+	}
+
 	private static void StartWithToken( SafeFileHandle token, string executable, string directory ) {
 
 		var startup = new StartupInfo {
@@ -270,11 +319,14 @@ public static class OpenInstalledUserApp {
 
 		if ( !HasInteractiveDesktop ) return;
 
+		// CreateProcessW uses the process token even when the thread is impersonating.
+		using ( var impersonated = WindowsIdentity.GetCurrent( true ) ) {
+			if ( impersonated != null ) throw new Win32Exception( ErrorAccessDenied );
+		}
+
 		using ( var user = WindowsIdentity.GetCurrent() ) {
-			if ( !new WindowsPrincipal( user ).IsInRole( WindowsBuiltInRole.Administrator ) ) {
-				using ( Process.Start( new ProcessStartInfo {
-					FileName = executable, WorkingDirectory = directory, UseShellExecute = false
-				} ) ) { }
+			if ( !IsAdministrator( user, user.Token ) ) {
+				StartOnDesktop( executable, directory );
 				return;
 			}
 

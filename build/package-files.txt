@@ -18,7 +18,9 @@ app/AgentsWSL.AgentPermissions.ps1
 app/AgentsWSL.AppLauncher.ps1
 app/AgentsWSL.Apply.ps1
 app/AgentsWSL.Apps.ps1
+app/AgentsWSL.CodexPreferences.ps1
 app/AgentsWSL.Diagnostics.ps1
+app/AgentsWSL.EditorTarget.ps1
 app/AgentsWSL.EditorWorker.ps1
 app/AgentsWSL.ExplorerLaunch.ps1
 app/AgentsWSL.ExplorerMenu.ps1
@@ -28,6 +30,7 @@ app/AgentsWSL.GitPolicy.ps1
 app/AgentsWSL.HomeWindow.ps1
 app/AgentsWSL.ModernMenu.ps1
 app/AgentsWSL.NativeIDE.ps1
+app/AgentsWSL.OpenEditor.ps1
 app/AgentsWSL.Policy.ps1
 app/AgentsWSL.Portable.ps1
 app/AgentsWSL.Readiness.ps1
@@ -118,7 +121,9 @@ tests/AgentsWSL.Apply.Tests.ps1
 tests/AgentsWSL.Apps.Tests.ps1
 tests/AgentsWSL.ClaudeInstall.Tests.py
 tests/AgentsWSL.DesktopUpdate.Tests.py
+tests/AgentsWSL.CodexPreferences.Tests.ps1
 tests/AgentsWSL.Diagnostics.Tests.ps1
+tests/AgentsWSL.EditorTarget.Tests.ps1
 tests/AgentsWSL.ExplorerLaunch.Tests.ps1
 tests/AgentsWSL.ExplorerMenu.Tests.ps1
 tests/AgentsWSL.ExplorerShareDialog.Tests.ps1
@@ -186,6 +191,7 @@ tests/Test-ReleaseDownloads.ps1
 tests/Test-ReleaseDraft.py
 tests/Test-ReleaseWorkflow.py
 windows/AgentsWSL-OpenSSH.cs
+windows/AgentsWSL.CodexPreferences.cs
 windows/AgentsWSL.ExplorerMenus.cs
 windows/AgentsWSL.ExplorerProgress.cs
 windows/AgentsWSL.FolderDialog.cs

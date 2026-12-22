@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -69,6 +70,46 @@ static int is_blocked( const char *name ) {
 	return 0;
 }
 
+/* A single-user namespace can map the caller but leave the system owner
+ * unmapped. Never treat a particular numeric overflow UID as root. */
+static int single_user_namespace( uid_t caller ) {
+
+	unsigned int inside, outside, count;
+	char extra;
+	FILE *map = fopen( "/proc/self/uid_map", "re" );
+	int fields;
+
+	if ( !map )
+		return 0;
+
+	fields = fscanf( map, "%u %u %u %c", &inside, &outside, &count, &extra );
+	fclose( map );
+
+	return fields == 3 && inside == caller && count == 1;
+}
+
+static int trusted_owner( const struct stat *package ) {
+
+	struct stat system, wrapper, store;
+	uid_t caller = getuid();
+
+	if ( package->st_uid == 0 )
+		return 1;
+
+	/* In a restricted namespace only, require the same protected system
+	 * owner as the wrapper, /usr and the package directory. The caller
+	 * cannot own any of them or acquire privileges from the executable. */
+	if ( !caller || package->st_uid == caller || prctl( PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0 ) != 1
+		|| !single_user_namespace( caller ) || lstat( "/usr", &system ) != 0
+		|| stat( "/proc/self/exe", &wrapper ) != 0 || lstat( "/usr/lib/agentswsl", &store ) != 0 )
+		return 0;
+
+	return S_ISDIR( system.st_mode ) && S_ISREG( wrapper.st_mode ) && S_ISDIR( store.st_mode )
+		&& package->st_uid == system.st_uid && package->st_uid == wrapper.st_uid
+		&& package->st_uid == store.st_uid && package->st_dev == store.st_dev
+		&& ( ( system.st_mode | wrapper.st_mode | store.st_mode ) & ( S_IWGRP | S_IWOTH ) ) == 0;
+}
+
 static int open_package( void ) {
 
 	struct stat info;
@@ -78,7 +119,7 @@ static int open_package( void ) {
 		return -1;
 
 	/* Inspect the same inode we execute. A package replacement cannot race a pathname check. */
-	if ( fstat( fd, &info ) == 0 && S_ISREG( info.st_mode ) && info.st_uid == 0
+	if ( fstat( fd, &info ) == 0 && S_ISREG( info.st_mode ) && trusted_owner( &info )
 		&& ( info.st_mode & ( S_ISUID | S_ISGID | S_IWGRP | S_IWOTH ) ) == 0
 		&& fgetxattr( fd, "security.capability", NULL, 0 ) < 0
 		&& ( errno == ENODATA || errno == ENOTSUP ) ) {

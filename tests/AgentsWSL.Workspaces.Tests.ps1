@@ -122,9 +122,9 @@ try {
 	$parallel.ActiveWorkspace = 'Second'
 	Save-SandboxConfig $parallel $path
 	$before = $script:config
-	$network = Set-UiAgentPermissions $before Custom $true
+	$network = Set-UiAgentPermissions $before Application $true
 	$stored = Read-UiConfig
-	Assert-Group ($network.AgentNetwork -and $network.AgentPermissionMode -ceq 'Custom' -and
+	Assert-Group ($network.AgentNetwork -and $network.AgentPermissionMode -ceq 'Application' -and
 		$stored.ShowMissingApps -and $stored.NamedWorkspaces.Count -eq 2 -and $stored.ActiveWorkspace -ceq 'Second' -and
 		$script:syncRequests.Count -eq 2) 'The app-wide preference lost concurrent edits or skipped a group.'
 	foreach ( $entry in $stored.NamedWorkspaces ) {
@@ -137,7 +137,7 @@ try {
 	}
 	Assert-Group ((Get-AgentsWorkspaceRevision (Get-AgentsRequestedWorkspace $stored $loaded.Key -SyncOnly)) -ceq
 		(Get-AgentsWorkspaceRevision $loaded)) 'Network preferences changed the workspace identity.'
-	Assert-GroupError { Set-UiAgentPermissions $before Custom $false } 'Permissions changed'
+	Assert-GroupError { Set-UiAgentPermissions $before Inherit $false } 'Permissions changed'
 	Assert-Group ($script:syncRequests.Count -eq 2) 'A stale update reached the workspace queue.'
 
 	$script:syncRequests = @()
@@ -148,7 +148,20 @@ try {
 	$stored.AgentNetwork = 'true'
 	Assert-Group (-not (Get-AgentsClientPreferences $stored).Count) 'Malformed network settings granted access.'
 
-	$off = Set-UiAgentPermissions $network Application $true
+	$legacy = @{ AgentPermissionMode = 'Custom'; AgentNetwork = $true }
+	Assert-Group ((Get-AgentsPermissionRevision $legacy) -ceq (Get-AgentsPermissionRevision $network) -and
+		(Get-AgentsClientPreferences $legacy -ReadPreferences).Count -eq 3) 'A saved network request lost its Linux settings or grants.'
+	$legacy.AgentNetwork = $false
+	Assert-Group ((Get-AgentsPermissionMode $legacy) -ceq 'Application' -and
+		-not (Get-AgentsClientPreferences $legacy -ReadPreferences).Count) 'An old unchecked option enabled network access.'
+	foreach ( $invalid in @(@{ AgentNetwork = $true }, @{ AgentPermissionMode = 'Unknown'; AgentNetwork = $true }) ) {
+		Assert-Group (-not (Test-AgentsNetworkOverride $invalid)) 'An orphaned network preference enabled the override.'
+	}
+
+	$inherited = Set-UiAgentPermissions $network Inherit $true
+	Assert-Group ((Get-AgentsPermissionRevision $inherited) -ceq 'Inherit/True') 'Changing source cleared the network override.'
+	Assert-GroupError { Set-UiAgentPermissions $network Application $false } 'Permissions changed'
+	$off = Set-UiAgentPermissions $inherited Application $false
 	Assert-Group (-not $off.AgentNetwork -and -not (Get-AgentsClientPreferences $off -ReadPreferences).Count -and
 		(Get-AgentsPolicyHash $off) -ceq $policy) 'Application mode retained network preferences or changed the mount policy.'
 	foreach ( $client in 'codex', 'grok' ) {

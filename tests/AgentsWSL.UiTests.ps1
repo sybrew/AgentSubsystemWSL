@@ -470,7 +470,15 @@ function Invoke-AgentsUiTests {
 			$script:mountState = [pscustomobject]@{ Status = 'Verified'; Folders = $Entries }
 			Sync-UiFolderRows
 			Assert-Ui ($first.Value -ceq 'read-only' -and -not $first.ToolTipText -and -not $existing.ToolTipText) 'a completed check clears the progress and its tooltips'
+			$script:bootScan = @{ mount = $scan.Mount; items = 18005; waiting = @($scan.Mount, $other.Mount) }
+			Update-UiFolderProgress -Refresh
+			Assert-Ui ($first.Value -like 'Scanned 18*k' -and $first.ToolTipText -like 'Checked * entries*' -and
+				$second.Value -ceq 'Queued' -and $existing.Value -ceq 'read-only') 'boot progress is shown only on unpublished shares'
+			$script:bootScan = $null
+			Update-UiFolderProgress -Refresh
+			Assert-Ui ($first.Value -ceq 'read-only' -and -not $first.ToolTipText) 'a verified boot mount loses its progress caption'
 		} finally {
+			$script:bootScan = $null
 			$Grid.CancelAccessEdit()
 			$script:mountBusy = $wasBusy
 			$script:mountState = $before
@@ -1864,14 +1872,14 @@ function Invoke-UiSoftwareChecks {
 			++$script:testPermissionChanges
 			$next = $Config.Clone()
 			$next.AgentPermissionMode = $Mode
-			if ( $Mode -eq 'Custom' ) { $next.AgentNetwork = $Network } else { $next.Remove('AgentNetwork') }
+			$next.AgentNetwork = $Network
 			$script:config = $next
 			return $next
 		}
 
 		try {
 			foreach ( $scenario in 'Saved', 'Snapshot', 'ReadAndClose', 'Reopen', 'Queue', 'AfterWrite', 'DirectOn', 'DirectOff',
-				'Stopped', 'FailedRead', 'Instructions', 'Permissions', 'PermissionsReopen', 'OldCustom', 'Scaling' ) {
+				'Stopped', 'FailedRead', 'Instructions', 'Permissions', 'PermissionsReopen', 'OldCustom', 'OldAllowed', 'Scaling' ) {
 				$script:testRestrictionScenario = $scenario
 				$script:testRestrictionError = $null
 
@@ -1882,9 +1890,9 @@ function Invoke-UiSoftwareChecks {
 						$script:config.ActiveWorkspace = 'Sample'
 						$script:config.NamedWorkspaces = @(@{ Name = 'Sample'; PermissionMode = 'Application' })
 					}
-					OldCustom {
+					{ $_ -in 'OldCustom', 'OldAllowed' } {
 						$script:config.AgentPermissionMode = 'Custom'
-						$script:config.AgentNetwork = $false
+						$script:config.AgentNetwork = $scenario -eq 'OldAllowed'
 					}
 					Snapshot     { $script:config.Remove('RestrictGitCommands') }
 					ReadAndClose { $script:testLegacyValue = $null }
@@ -1920,7 +1928,7 @@ function Invoke-UiSoftwareChecks {
 								}
 								Saved {
 									Assert-Ui ($state.Editor.Text -ceq "Operator fixture`r`nSecond line" -and -not $state.Save.Enabled) 'Saved instructions open as editable Windows text without a pending write'
-									Assert-Ui ($state.Permissions.Choices.Inherit.Checked -and $state.Permissions.Choices.Custom.Enabled -and
+									Assert-Ui ($state.Permissions.Choices.Inherit.Checked -and $state.Permissions.Network.Enabled -and
 										-not $script:config['ActiveWorkspace']) 'Permissions are available without a named workspace'
 									$list = $state.List
 									$viewport = $list.Parent
@@ -1971,51 +1979,63 @@ function Invoke-UiSoftwareChecks {
 								Permissions {
 									$permissions = $state.Permissions
 									$choices = $permissions.Choices
+									$network = $permissions.Network
 									$position = $state.Editor.Bounds
 									Assert-Ui ($permissions.Scope.Text -like '*all workspaces*Linked projects follow Folder access.*' -and
 										$dialog.Controls.Find('AgentWrite', $true).Length -eq 0 -and
-										$dialog.Controls.Find('AgentNetwork', $true).Length -eq 0 -and
-										$choices.Custom.AccessibleDescription -like '*uploads*local previews*') 'One permission choice, without redundant checkboxes'
-									Assert-Ui ($permissions.Group.AccessibleName -ceq 'Agent permissions' -and $choices.Count -eq 3) 'Three choices share one native radio group'
+										$dialog.Controls.Find('AgentNetwork', $true).Length -eq 1 -and $network.TabStop -and
+										$network.AutoCheck -and $network.Enabled -and $network.Parent -ne $permissions.Group -and
+										$network.AccessibleDescription -like '*uploads*local previews*unchecked*' -and
+										$network.AccessibleDescription -ceq $permissions.NetworkHelp.Text) 'Network access is a separate, accessible override'
+									Assert-Ui ($permissions.Group.AccessibleName -ceq 'Permission source' -and $choices.Count -eq 2) 'Two settings sources share one native radio group'
 									foreach ( $choice in $choices.Values ) {
 										Assert-Ui ($choice -is [Windows.Forms.RadioButton] -and $choice.Enabled -and $choice.Visible -and
 											$choice.Parent -eq $permissions.Group -and $choice.AccessibleName -ceq $choice.Text -and
 											$choice.AccessibleDescription -ceq $permissions.Group.Controls[$choice.Name + 'Help'].Text) 'Each option has its own visible and accessible explanation'
 									}
-									Assert-Ui ($choices.Inherit.Checked -and $choices.Inherit.TabStop -and
+									Assert-Ui ($choices.Inherit.Checked -and $choices.Inherit.TabStop -and -not $network.Checked -and
 										$script:testPermissionChanges -eq 0) 'Inheriting settings does not write or claim specific grants'
 									$state.Editor.Text = 'Unsaved instruction'
-									$choices.Custom.PerformClick()
-									Assert-Ui ($script:config.AgentPermissionMode -eq 'Custom' -and $choices.Custom.Checked -and
-										$script:config.AgentNetwork -and $script:testPermissionChanges -eq 1) 'Network access takes one action and one save'
-									$choices.Custom.PerformClick()
+									[AgentsTestMonitor]::ClickButton($network.Handle)
+									Assert-Ui ($script:config.AgentPermissionMode -eq 'Inherit' -and $choices.Inherit.Checked -and
+										$script:config.AgentNetwork -and $script:testPermissionChanges -eq 1) 'Allowing network access preserves Windows inheritance'
+									$choices.Inherit.PerformClick()
 									Assert-Ui ($script:testPermissionChanges -eq 1) 'Reselecting the current policy does not save again'
 									$script:testPermissionError = ''
 									function Show-UiError ($Message) { $script:testPermissionError = $Message }
 									$script:testPermissionConflict = $true
 									$choices.Application.PerformClick()
-									$script:testPermissionConflict = $false
-									Assert-Ui ($choices.Custom.Checked -and -not $choices.Application.Checked -and
+									Assert-Ui ($choices.Inherit.Checked -and -not $choices.Application.Checked -and
 										$script:testPermissionError -eq 'Fixture permissions changed elsewhere.' -and
 										$script:testPermissionChanges -eq 1) 'A conflict restores the saved radio choice without another write'
+									$script:testPermissionError = ''
+									$network.Checked = $false
+									$script:testPermissionConflict = $false
+									Assert-Ui ($network.Checked -and $script:testPermissionError -eq 'Fixture permissions changed elsewhere.' -and
+										$script:testPermissionChanges -eq 1) 'A conflict restores the saved network override without another write'
 									Assert-Ui (-not $box.Checked -and $state.Editor.Text -ceq 'Unsaved instruction' -and $state.Save.Enabled -and
 										$state.Editor.Bounds -eq $position) 'Permission changes leave Git and unsaved instructions in place'
 								}
 								PermissionsReopen {
 									$choices = $state.Permissions.Choices
-									Assert-Ui ($choices.Custom.Checked -and $script:testPermissionChanges -eq 1) 'Selecting a workspace does not override the global setting'
+									Assert-Ui ($choices.Inherit.Checked -and $state.Permissions.Network.Checked -and
+										$script:testPermissionChanges -eq 1) 'Selecting a workspace does not override the global setting'
 									$choices.Application.PerformClick()
 									Assert-Ui ($script:config.AgentPermissionMode -eq 'Application' -and $choices.Application.Checked -and
-										-not $script:config.Contains('AgentNetwork') -and $script:testPermissionChanges -eq 2) 'Linux app settings remove the network override'
+										$script:config.AgentNetwork -and $script:testPermissionChanges -eq 2) 'Linux app settings preserve the network override'
 									[void] $choices.Application.Focus()
 									$method = $choices.Application.GetType().GetMethod('ProcessDialogKey', [Reflection.BindingFlags]'Instance,NonPublic')
 									[void] $method.Invoke($choices.Application, @([Windows.Forms.Keys]::Up))
 									Assert-Ui ($script:config.AgentPermissionMode -eq 'Inherit' -and $choices.Inherit.Checked -and
-										$script:testPermissionChanges -eq 3) 'Arrow keys can return to Windows inheritance'
+										$script:config.AgentNetwork -and $script:testPermissionChanges -eq 3) 'Arrow keys can change sources without resetting the override'
+									[AgentsTestMonitor]::ClickButton($state.Permissions.Network.Handle)
+									Assert-Ui ($script:config.AgentPermissionMode -eq 'Inherit' -and -not $script:config.AgentNetwork -and
+										$script:testPermissionChanges -eq 4) 'Removing the override restores the selected source'
 								}
-								OldCustom {
-									Assert-Ui ($state.Permissions.Choices.Application.Checked -and $script:testPermissionChanges -eq 3 -and
-										$script:config.AgentPermissionMode -ceq 'Custom' -and -not $script:config.AgentNetwork) 'Older unchecked network overrides display as app settings without writing'
+								{ $_ -in 'OldCustom', 'OldAllowed' } {
+									Assert-Ui ($state.Permissions.Choices.Application.Checked -and $script:testPermissionChanges -eq 4 -and
+										$script:config.AgentPermissionMode -ceq 'Custom' -and
+										$state.Permissions.Network.Checked -eq ($script:testRestrictionScenario -eq 'OldAllowed')) 'Old Custom options display as Linux settings with their saved override and no write'
 								}
 								Scaling {
 									$viewport = $state.List.Parent

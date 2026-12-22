@@ -35,13 +35,15 @@ function Write-AgentsDiagnostic {
 
 	try {
 		# A new UI action must still show its original error. Keep arbitrary labels out of the log.
-		if ( $Operation -cnotin @('Startup', 'Window callback', 'App action', 'Explorer launch',
+		$lifecycle = $Operation -cin @('Window started', 'Tray started', 'Tray exit', 'Setup close',
+			'Windows shutdown', 'Message loop ended', 'Previous session interrupted')
+		if ( -not $lifecycle -and $Operation -cnotin @('Startup', 'Window host', 'Window callback', 'App action', 'Explorer launch',
 			'Open About link', 'Open restrictions', 'Change Git restriction', 'Save agent instructions', 'Workspace power') ) {
 			$Operation = 'App action'
 		}
 
 		$id    = [Guid]::NewGuid().ToString('N').Substring(0, 12)
-		$entry = [ordered]@{ id = $id; time = [DateTimeOffset]::Now.ToString('o'); operation = $Operation }
+		$entry = [ordered]@{ id = $id; time = [DateTimeOffset]::Now.ToString('o'); operation = $Operation; pid = $PID }
 
 		if ( $Failure ) {
 			$Exception = $Failure.Exception
@@ -101,13 +103,15 @@ function Write-AgentsDiagnostic {
 			}
 		}
 
-		foreach ( $caller in (Get-PSCallStack) ) {
-			if ( $frames.Count -ge 8 ) { break }
+		if ( -not $lifecycle ) {
+			foreach ( $caller in (Get-PSCallStack) ) {
+				if ( $frames.Count -ge 8 ) { break }
 
-			$frame = Get-AgentsDiagnosticFrame $caller.ScriptName $caller.ScriptLineNumber $caller.FunctionName
+				$frame = Get-AgentsDiagnosticFrame $caller.ScriptName $caller.ScriptLineNumber $caller.FunctionName
 
-			if ( $frame -and $frame.file -ne 'AgentsWSL.Diagnostics.ps1' -and $caller.FunctionName -ne 'Show-UiError' ) {
-				$frames.Add($frame)
+				if ( $frame -and $frame.file -ne 'AgentsWSL.Diagnostics.ps1' -and $caller.FunctionName -ne 'Show-UiError' ) {
+					$frames.Add($frame)
+				}
 			}
 		}
 		$entry.frames = $frames.ToArray()
@@ -140,6 +144,46 @@ function Write-AgentsDiagnostic {
 		if ( $lock ) {
 			$lock.Dispose()
 		}
+	}
+}
+
+# Only the tray owner enters and leaves this scope, while holding the session
+# mutex. A forced process exit can skip every exception handler and finally.
+function Start-AgentsUiSession {
+	param([switch] $Startup)
+
+	$marker = $null
+
+	try {
+		$process = [Diagnostics.Process]::GetCurrentProcess()
+		try {
+			$path = Join-Path $script:LogDir ('ui-{0}.running' -f $process.SessionId)
+		} finally {
+			$process.Dispose()
+		}
+		[void][IO.Directory]::CreateDirectory($script:LogDir)
+
+		if ( [IO.File]::Exists($path) ) {
+			[void](Write-AgentsDiagnostic -Operation 'Previous session interrupted')
+			[IO.File]::Delete($path)
+		}
+		[IO.File]::Open($path, 'CreateNew', 'Write', 'None').Dispose()
+		$marker = $path
+	} catch { }
+
+	$operation = if ( $Startup ) { 'Tray started' } else { 'Window started' }
+	[void](Write-AgentsDiagnostic -Operation $operation)
+	return $marker
+}
+
+function Stop-AgentsUiSession ([string] $Marker, [string] $Reason) {
+
+	if ( $Reason ) {
+		[void](Write-AgentsDiagnostic -Operation $Reason)
+	}
+
+	if ( $Marker ) {
+		try { [IO.File]::Delete($Marker) } catch { }
 	}
 }
 

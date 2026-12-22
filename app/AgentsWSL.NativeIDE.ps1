@@ -17,7 +17,7 @@ function Get-AgentsNativeAntigravityExecutable {
 	throw 'Install Antigravity IDE for Windows to open a native editor window.'
 }
 
-function Assert-AgentsNativeAntigravityBuild {
+function Get-AgentsNativeAntigravityBuild {
 	param([string]$ExecutablePath = (Get-AgentsNativeAntigravityExecutable))
 
 	if ( -not [IO.File]::Exists($ExecutablePath) ) {
@@ -25,21 +25,53 @@ function Assert-AgentsNativeAntigravityBuild {
 	}
 	$app = Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ExecutablePath))) 'resources\app'
 
+	$connector = Join-Path $app 'extensions\antigravity-remote-openssh'
+	$version   = '\A[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}\z'
+
 	try {
-		$product    = [IO.File]::ReadAllText((Join-Path $app 'product.json')) | ConvertFrom-Json -ErrorAction Stop
-		$package    = [IO.File]::ReadAllText((Join-Path $app 'package.json')) | ConvertFrom-Json -ErrorAction Stop
-		$compatible = 'antigravity-ide' -ceq $product.applicationName -and
-					  '2.9.0' -ceq $product.ideVersion -and
-					  '021820754b38bd33967f549fa46e3962c493e320' -ceq $product.commit -and
-					  '1.107.0' -ceq $product.version -and '1.107.0' -ceq $package.version -and
-					  'Antigravity IDE' -ceq $package.name
+		$product = [IO.File]::ReadAllText((Join-Path $app 'product.json')) | ConvertFrom-Json -ErrorAction Stop
+		$package = [IO.File]::ReadAllText((Join-Path $app 'package.json')) | ConvertFrom-Json -ErrorAction Stop
+		$ssh     = [IO.File]::ReadAllText((Join-Path $connector 'package.json')) | ConvertFrom-Json -ErrorAction Stop
+
+		# Only these two bounded values enter the remote command. The download
+		# origin, platform and archive name are fixed in the Linux installer.
+		$compatible = $product -is [pscustomobject] -and $package -is [pscustomobject] -and $ssh -is [pscustomobject] -and
+			'antigravity-ide' -ceq $product.applicationName -and 'stable' -ceq $product.quality -and
+			'antigravity-ide-server' -ceq $product.serverApplicationName -and
+			'.antigravity-ide-server' -ceq $product.serverDataFolderName -and
+			$product.ideVersion -is [string] -and $product.ideVersion -cmatch $version -and
+			$product.commit -is [string] -and $product.commit -cmatch '\A[0-9a-f]{40}\z' -and
+			$product.version -is [string] -and $product.version -cmatch $version -and
+			$package.version -is [string] -and $product.version -ceq $package.version -and
+			'Antigravity IDE' -ceq $package.name -and 'google' -ceq $ssh.publisher -and
+			'antigravity-remote-openssh' -ceq $ssh.name -and [IO.File]::Exists((Join-Path $connector 'dist\extension.js'))
 	} catch {
-		throw 'Could not verify the installed Windows Antigravity IDE product and package metadata. Repair the Windows installation and try again.'
+		throw 'Could not verify Antigravity IDE and its SSH extension. Repair the Windows installation and try again.'
 	}
 
 	if ( -not $compatible ) {
-		throw 'The Windows editor does not match the SSH server included with AgentSubSystem. Use Antigravity IDE 2.9.0 build 021820754b38bd33967f549fa46e3962c493e320, or install an AgentSubSystem release that supports your editor.'
+		throw 'Install the stable Windows build of Antigravity IDE with its Google SSH extension.'
 	}
+
+	return [pscustomobject]@{ Version = $product.ideVersion; Commit = $product.commit }
+}
+
+function Initialize-AgentsNativeAntigravityServer {
+	param([Parameter(Mandatory)][string]$ExecutablePath, [Parameter(Mandatory)][string]$SshConfigPath)
+
+	$build = Get-AgentsNativeAntigravityBuild $ExecutablePath
+	$path  = [IO.Path]::GetFullPath($SshConfigPath)
+
+	if ( $path -cne (Get-AgentsAntigravitySshConfigPath) -or $path -match '["\r\n]' ) {
+		throw 'The Antigravity connection must use the private AgentSubSystem SSH configuration.'
+	}
+
+	# Follow the same host pin, access check and agent identity as an IDE
+	# reconnect. Never run the downloaded editor or its installer as root.
+	$file = Join-Path (Split-Path -Parent $PSScriptRoot) 'guest\install-native-antigravity-server.py'
+	$ssh  = Get-AgentsWindowsSshTool 'ssh.exe'
+	$argsText = '-T -o BatchMode=yes -F "{0}" agentswsl-antigravity /usr/bin/python3 -IB - {1} {2}' -f $path, $build.Version, $build.Commit
+	[void](Invoke-AgentsSshTool $ssh $argsText ([IO.File]::ReadAllText($file)) 180)
 }
 
 function New-AgentsNativeAntigravityStartInfo {
@@ -56,7 +88,7 @@ function New-AgentsNativeAntigravityStartInfo {
 	if ( -not [IO.File]::Exists($config) ) {
 		throw 'The private AgentSubSystem SSH configuration is missing.'
 	}
-	Assert-AgentsNativeAntigravityBuild -ExecutablePath $ExecutablePath
+	[void](Get-AgentsNativeAntigravityBuild $ExecutablePath)
 	$systemSsh = Join-Path ([Environment]::SystemDirectory) 'OpenSSH\ssh.exe'
 
 	if ( -not [IO.File]::Exists($systemSsh) ) {
@@ -169,7 +201,8 @@ function Start-AgentsNativeAntigravity {
 		  [string]$RemoteFolder = '/home/agent/Antigravity',
 		  [switch]$NamedWorkspace)
 
-	$start   = New-AgentsNativeAntigravityStartInfo @PSBoundParameters
+	$start = New-AgentsNativeAntigravityStartInfo @PSBoundParameters
+	Initialize-AgentsNativeAntigravityServer $start.FileName $SshConfigPath
 	$process = [Diagnostics.Process]::Start($start)
 	$process.Dispose()
 }

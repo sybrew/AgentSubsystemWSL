@@ -15,6 +15,7 @@ import runpy
 import secrets
 import select
 import signal
+import socket
 import stat
 import struct
 import subprocess
@@ -39,6 +40,9 @@ RECEIPT = Path('/run/agentswsl-mask-ready')
 PENDING = Path('/run/agentswsl-pending-folders')
 RETRY_STAGE = Path('/run/agentswsl-folders-stage')
 RETRY_TIMER = 'agentswsl-folders-retry.timer'
+BOOT_PROGRESS = Path('/run/agentswsl-boot-progress')
+BOOT_CONTROL = Path('/run/agentswsl-boot-control')
+DEFERRED = Path('/run/agentswsl-boot-deferred')
 MOUNT_TIMEOUT = 4  # Bound a Windows drive lookup without serializing other drives.
 BOOT_TOKEN = Path('/run/agentswsl-add-boot')
 VERIFIER_LOCK = threading.Lock()
@@ -51,6 +55,7 @@ ADD_ONLY_SCANNER = '20fa4b975aa8a17710cd4a45673edcf5c1a997db3b226ad95e2c3c88c872
 SCOPED_SCANNER = '83863d154d44835308f37bc16b5217cc3720ee2f5813710ea41a04bb9b269ad8'
 # The previous progress scanner uses the same receipts and per-root locks.
 PROGRESS_SCANNER = 'f5f98c40b8ea004d74c7be826003e3f6ce82248e6275254043b3d1791095e918'
+PARTITION_SCANNER = '89487360e01a05326b95aedca5ae1b1eba2a220babea8dc96ecc20966ea5823e'
 
 
 class RestartRequired(Exception):
@@ -80,10 +85,11 @@ def scan_reader_limit():
     return max(1, min(16, (available or 1) - 2))
 
 
-def scan_unpublished(scanner, target, cancelled, index, readers):
+def scan_unpublished(scanner, target, cancelled, index, readers, *, boot=None):
     # Only the private scanner and its children may be interrupted. The caller
     # still owns the staging mounts and the publication lock during cleanup.
-    env = dict(os.environ, AGENTSWSL_SCAN_PROGRESS='1', AGENTSWSL_SCAN_READERS=str(readers))
+    env = dict(os.environ, AGENTSWSL_SCAN_PROGRESS='1')
+    env['AGENTSWSL_BOOT_READERS' if boot else 'AGENTSWSL_SCAN_READERS'] = str(readers)
     with subprocess.Popen([scanner, '--stage', target], start_new_session=True,
                           stdout=subprocess.PIPE, env=env) as process:
         count = reported = 0
@@ -92,7 +98,10 @@ def scan_unpublished(scanner, target, cancelled, index, readers):
             while True:
                 if cancelled.is_set():
                     return
-                yield_if_requested()
+                if boot:
+                    boot.poll()
+                else:
+                    yield_if_requested()
                 if not select.select([process.stdout], [], [], 0.25)[0]:
                     continue
                 block = os.read(process.stdout.fileno(), 65536)
@@ -100,13 +109,18 @@ def scan_unpublished(scanner, target, cancelled, index, readers):
                     break
                 count += len(block)
                 if time.monotonic() >= deadline:
-                    report_folder(index, 'Scanning', count)
+                    if boot:
+                        boot.report(index, count)
+                    else:
+                        report_folder(index, 'Scanning', count)
                     reported = count
                     deadline = time.monotonic() + 1
             status = process.wait()
             if status:
                 raise subprocess.CalledProcessError(status, process.args)
-            if count > reported:
+            if boot:
+                boot.report(index, count)
+            elif count > reported:
                 report_folder(index, 'Scanning', count)
         finally:
             if process.poll() is None:
@@ -285,10 +299,14 @@ def pending_folders():
         raise
 
 
-def record_pending(pending):
+def write_pending(pending):
     # This file reports the effective mounts. It never grants permission to skip
     # verification. Readiness relies on the kernel table and protected placeholders.
     atomic_write(PENDING, ''.join(name + '\n' for name in pending).encode(), 0o644)
+
+
+def record_pending(pending):
+    write_pending(pending)
     run('/usr/bin/systemctl', '--no-block', 'start' if pending else 'stop', RETRY_TIMER)
 
 
@@ -336,12 +354,124 @@ def prepare_returning_mount(stage, index, name, source, options):
     return target
 
 
-def reconcile(retry, *, scanner_locked=False):
+class BackgroundCancelled(Exception):
+    """Only private mounts may be abandoned. Published mounts stay available."""
+
+
+class BootScan:
+    """Expose verified shares during one clean boot. Never trust a previous boot's file list."""
+
+    def __init__(self, pending, signature):
+        self.pending = list(pending)
+        self.signature = signature
+        self.control = None
+        self.background = None
+        self.preferred = set()
+
+    def __enter__(self):
+        import pwd
+
+        # This socket only accepts scheduling hints. No path, permission, count or
+        # verification result provided by a client can authorize a mount.
+        BOOT_CONTROL.unlink(missing_ok=True)
+        self.control = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+
+        try:
+            self.control.bind(str(BOOT_CONTROL))
+            self.control.setblocking(False)
+            os.chown(BOOT_CONTROL, -1, pwd.getpwnam('agent').pw_gid)
+            os.chmod(BOOT_CONTROL, 0o620)
+            self.report('', 0)
+        except BaseException:
+            self.close()
+            raise
+
+        return self
+
+    def close(self):
+        self.control.close()
+        BOOT_CONTROL.unlink(missing_ok=True)
+        BOOT_PROGRESS.unlink(missing_ok=True)
+
+    def __exit__(self, kind, value, traceback):
+        self.close()
+
+        if kind is not None and kind is not BackgroundCancelled:
+            RECEIPT.unlink(missing_ok=True)
+
+    def poll(self):
+        # Bound each drain so continuous input cannot starve the scanner.
+        for _ in range(16):
+            try:
+                hint = self.control.recv(4096)
+            except BlockingIOError:
+                break
+
+            if hint == b'active':
+                self.background = False
+            elif hint == b'background' and self.background is None:
+                self.background = True
+            elif hint == b'cancel' and self.background:
+                raise BackgroundCancelled()
+            elif hint.startswith(b'prefer '):
+                self.preferred = set(hint[7:].decode('ascii', 'ignore').splitlines()).intersection(self.pending)
+
+    def report(self, name, count):
+        # Only approved Linux roots and aggregate counts cross the monitor pipe.
+        status = dict(mount=name, items=count, waiting=self.pending)
+        atomic_write(BOOT_PROGRESS, json.dumps(status).encode(), 0o644)
+
+    def scan(self, name, target):
+        self.poll()
+        self.report(name, 0)
+        budget = scan_reader_limit()
+        # A missing hint is common in the first seconds of sign-in. Start gently.
+        readers = budget if self.background is False else max(1, budget - 2)
+        scan_unpublished(SCANNER, target, threading.Event(), name, readers, boot=self)
+
+    def publish(self, name, source, options, device):
+        if verify_staged_mount(source, Path(name), options) != device:
+            raise ValueError('The published share differs from the verified private mount.')
+        check_private_access(Path(name), options)
+        self.pending.remove(name)
+        # A legacy launcher can read the receipt at any time. Publish the
+        # conservative pending list first, under the same lock as the mount.
+        write_pending(self.pending)
+
+        if not RECEIPT.exists():
+            atomic_write(RECEIPT, self.signature, 0o600)
+        self.report('', 0)
+
+
+def resume_requested():
+    """A fresh monitor holds a shared lock while waiting for the next retry."""
+    import fcntl
+
+    with DEFERRED.open('rb') as marker:
+        try:
+            fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+
+    return False
+
+
+def reconcile(retry, *, scanner_locked=False, signature=None):
     with contextlib.nullcontext() if scanner_locked else publication_lock():
         # A Windows transaction owns the desired policy until commit. During
         # provisioning, its first boot must prepare mounts before effective().
         if retry and (STATE.exists() or not RECEIPT.is_file()):
             return []
+        resuming = retry and DEFERRED.exists()
+
+        if resuming:
+            if not resume_requested():
+                return []
+            # A scheduling hint never substitutes for the current boot's verified policy.
+            run(SCANNER, '--check-ready')
+            signature = RECEIPT.read_bytes()
+        elif not retry:
+            DEFERRED.unlink(missing_ok=True)
         if STATE.is_dir():
             began = STATE / 'began-boot'
             if began.exists() and began.read_text() == boot_id():
@@ -376,8 +506,17 @@ def reconcile(retry, *, scanner_locked=False):
             previous = PENDING.read_text().splitlines()
             pending = list(dict.fromkeys([name for name in previous if name in pending] + pending))
         if not pending:
+            DEFERRED.unlink(missing_ok=True)
             record_pending([])
             return []
+        # A partial receipt is safe only when the unprivileged verifier has
+        # confirmed *every* share is still an inaccessible reserved directory.
+        # Existing mounts, upgrades and recovery take the full verification path.
+        early = (signature and scanner_locked and not retry and not STATE.exists()
+                 and not RECEIPT.exists() and set(pending) == set(policy)
+                 and all(options.endswith(',noauto') for _, options in policy.values())
+                 and GLOBS.stat().st_size)
+        session = BootScan(pending, signature) if early or resuming else contextlib.nullcontext()
         # Try different drives concurrently. A slow removable drive cannot
         # consume the mount timeout separately for each share on that drive.
         drives = {}
@@ -407,22 +546,45 @@ def reconcile(retry, *, scanner_locked=False):
                         return staged, attempted
                 return staged, []
 
-            if drives:
+            with session as boot:
+                if resuming:
+                    DEFERRED.unlink(missing_ok=True)
+
                 # Drive letters bound concurrency to at most 26 mount helpers.
                 with ThreadPoolExecutor(max_workers=len(drives)) as workers:
                     groups = list(workers.map(mount_drive, drives.values()))
+                waiting = {}
+
                 for staged, slow in groups:
                     timed_out.update(slow)
-                    for name, target, options in staged:
-                        try:
-                            if GLOBS.stat().st_size:
-                                run(SCANNER, '--stage', target)
-                            check_private_access(target, options)
-                        except (OSError, ValueError, subprocess.SubprocessError) as error:
-                            print(f'Could not verify folder access for {name}: {error}', file=sys.stderr)
-                            continue
-                        run('/usr/bin/mount', '--rbind', target, name)
-                        published.append(name)
+                    waiting.update({name: (target, options) for name, target, options in staged})
+
+                while waiting:
+                    if boot:
+                        boot.poll()
+                    name = next((key for key in waiting if boot and key in boot.preferred), next(iter(waiting)))
+                    target, options = waiting.pop(name)
+                    source = policy[name][0]
+
+                    try:
+                        if boot:
+                            boot.scan(name, target)
+                            device = verify_staged_mount(source, target, options)
+                        elif GLOBS.stat().st_size:
+                            run(SCANNER, '--stage', target)
+                        check_private_access(target, options)
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        print(f'Could not verify folder access for {name}: {error}', file=sys.stderr)
+                        continue
+                    run('/usr/bin/mount', '--rbind', target, name)
+
+                    if boot:
+                        boot.publish(name, source, options, device)
+                    published.append(name)
+        except BackgroundCancelled:
+            # Keep the regular retry timer from immediately undoing the user's
+            # cancellation. A fresh monitor or a new boot releases the pause.
+            atomic_write(DEFERRED, b'', 0o644)
         finally:
             clear_stage(stage)
             RETRY_STAGE.unlink()
@@ -514,7 +676,7 @@ def verify_previous(old_table, old_roots, globs, scanner, verifier, *, changing=
             raise LiveChangeNeedsRestart('The previous mounts are unavailable or have no current boot receipt.') from None
         raise
     installed = SCANNER.read_bytes()
-    compatible = (PREVIOUS_SCANNER, ADD_ONLY_SCANNER, SCOPED_SCANNER, PROGRESS_SCANNER)
+    compatible = (PREVIOUS_SCANNER, ADD_ONLY_SCANNER, SCOPED_SCANNER, PROGRESS_SCANNER, PARTITION_SCANNER)
     if ((installed != scanner and hashlib.sha256(installed).hexdigest() not in compatible)
             or VERIFIER.read_bytes() != verifier):
         raise HelperUpdateRequired()
@@ -889,7 +1051,8 @@ def lock_scans(stack, changed, installed, scanner):
     try:
         stack.enter_context(publication_lock('/run/agentswsl-refresh.lock', wait=False))
     except BlockingIOError:
-        if installed != scanner and hashlib.sha256(installed).hexdigest() not in (SCOPED_SCANNER, PROGRESS_SCANNER):
+        scoped = (SCOPED_SCANNER, PROGRESS_SCANNER, PARTITION_SCANNER)
+        if installed != scanner and hashlib.sha256(installed).hexdigest() not in scoped:
             raise LiveChangeNeedsRestart('An earlier exclusion scanner is active.') from None
         try:
             with publication_lock('/run/agentswsl-scoped-refresh.lock', wait=False):
@@ -958,7 +1121,9 @@ if __name__ == '__main__':
                     reserve_unmounted(folder_table(FSTAB.read_text(), ROOTS.read_text()))
             else:
                 retrying = sys.argv[1] == 'retry-folders'
-                checked = reconcile(retrying, scanner_locked=not retrying)
+                signature = os.environ.get('AGENTSWSL_BOOT_SIGNATURE', '')
+                receipt = (signature + '\n').encode() if re.fullmatch('[a-f0-9]{64}', signature) else None
+                checked = reconcile(retrying, scanner_locked=not retrying, signature=receipt)
                 if not retrying:
                     for target in checked:
                         print(target)

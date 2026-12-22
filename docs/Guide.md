@@ -19,7 +19,7 @@ To update the Windows app from source while keeping a provisioned distro running
 | Enable missing WSL components | Run `.\Setup.cmd -InstallPrerequisites` and approve the Windows prompt. Restart if requested. Setup resumes after you sign back in to the same account. If a restart is unnecessary, run `.\Setup.cmd` again. |
 | Move the portable copy | Quit AgentSubSystem from the tray, move the entire folder, then run `.\Setup.cmd -Repair` from its new location. |
 | Remove the app | For the setup EXE or MSI, use **Settings → Apps → Installed apps**. For a portable copy, run `.\Setup.cmd -Uninstall` to remove its Windows registration. Both keep your settings and WSL virtual disk. |
-| Find an error | Look for the dialog’s reference in `%LOCALAPPDATA%\AgentsWSL\diagnostics.jsonl` or its rotated copy, `diagnostics.1.jsonl`. The adjacent `apply.log` records setup stages and error codes. Check older entries for private details before sharing them. |
+| Find an error | Look for the dialog’s reference in `%LOCALAPPDATA%\AgentsWSL\diagnostics.jsonl` or its rotated copy, `diagnostics.1.jsonl`. If the tray disappears, reopen the app and look for **Previous session interrupted**. It means the app missed its normal exit, which can also happen during a forced shutdown. The adjacent `apply.log` records setup stages and error codes. Check older entries for private details before sharing them. |
 
 **Upgrading a legacy installation.** Quit its tray launcher. On first setup you can import its configuration when offered, or specify the old file with `.\Setup.cmd -LegacyConfig "path\to\sandbox.psd1"`. If setup recognizes a legacy distro and asks you to claim it, run `.\Setup.cmd -AdoptExisting`, then `.\Setup.cmd`. Provisioning can restart that distro. Check the imported permissions. Setup retires the app’s old sign-in task and preserves its enabled or disabled state.
 
@@ -44,12 +44,20 @@ Once **Folder access** shows verified permissions, open PowerShell in the instal
 | Windows client | Enrollment |
 | --- | --- |
 | Grok Build, VS Code or Codex desktop | Run `.\setup\Enable-AgentsSSH.ps1 -App vscode`, substituting `grok-build` or `codex` as appropriate. To enroll all three, run `.\Setup.cmd -EnableAppSSH`. |
-| Antigravity | Run `.\Setup.cmd -EnableAntigravitySSH`. This release pairs Antigravity IDE 2.9.0 (package 1.107.0) on Windows with a matching SSH server. Updating the separate Linux desktop app on **Software** leaves that pair unchanged. |
+| Antigravity | Install the stable Windows IDE and run `.\Setup.cmd -EnableAntigravitySSH`. On the first launch of each build, AgentSubSystem prepares the matching Linux server over SSH. **Software** updates the separate Linux desktop app. |
 | Claude desktop | Use Anthropic’s direct-download Windows app and Microsoft OpenSSH 9.4 or newer. Choose **Refresh** on Home, then **Set up SSH** on the Claude desktop button. On first connection Claude asks you to confirm the host and workspace. |
 
 On Home, launch the editor under **IDE over SSH**. Use **Refresh** (the circular arrow beside the power menu) after installing or removing an app outside AgentSubSystem, or to retry a failed check. Refresh can start `agents` to check its installed apps. To select a starting directory for each client, choose **Workspaces → Editor defaults**. The first launch may install the editor’s remote helper in Linux. Sign in to your provider when its app asks. **Claude Code** under **CLI** has its own **Install** action for the Linux command-line tool.
 
 Each SSH client has its own Windows key and pins the guest host key. It reaches the registered distro through WSL, independently of the guest IP. The remote connection waits for verified folder access. The Windows application and its local extensions have your usual Windows permissions.
+
+**After a Windows Antigravity update**, launch it from Home. The Linux account `agent` reuses a matching server or downloads it from Google over HTTPS. AgentSubSystem checks the server’s version and build ID against the Windows IDE. It records a SHA-256 digest locally and relies on HTTPS to authenticate the download source.
+
+**Open in Editor from Codex.** With both SSH clients set up, AgentSubSystem adds **VS Code (AgentSubSystem)** to Codex for Windows. In a project’s **Open** menu, select it once. Codex saves your selection for that project and as the default for projects without a saved choice. You can choose a different editor in any project. If the option is missing after installation, reopen Codex when convenient.
+
+File links normally open over SSH. To use your regular Windows VS Code window, turn on **Home → Workspaces → Editor defaults → Open Codex file links in Windows VS Code**. Shared files open at their original Windows paths with your Windows account’s permissions. Linux-only files open through `\\wsl.localhost\agents`. No copy is made. Some Windows extensions may not support these paths. Workspaces and files that cannot be mapped safely still use SSH.
+
+If a file link still fails, check which editor Codex saved. The built-in **VS Code** command bypasses AgentSubSystem. In a changed file, right-click a line and choose **Open with → VS Code (AgentSubSystem)** to update the choice.
 
 **Preview links open on a different port?** An SSH client can open a Windows loopback port and forward requests to the preview in Linux. The browser sends the Windows address in its `Host` header. The tunnel can stay open after the preview stops.
 
@@ -77,17 +85,18 @@ Renaming a group keeps its Linux paths and editor settings. Removing a folder fr
 
 ### Choose agent permissions
 
-Choose one option under **Home → Restrictions → Agent permissions**. Your choice saves immediately for all workspaces. Reopen the app from Home and start a new session to pick up changes.
+Under **Home → Restrictions → Agent permissions**, choose where apps get their settings. Changes save immediately for all workspaces. Relaunch the client from Home and start a new session to pick them up.
 
 **Linked projects follow Folder access.** A verified read-write share lets the launcher include its selected projects in the agent’s writable folders. Read-only shares stay read-only. You don’t need to enable editing separately. An app can still enforce a stricter policy.
 
-| Mode | What happens |
+| Settings source | What happens |
 | --- | --- |
 | **Inherit Windows settings** (default) | Each launch reads compatible preferences for that app from your Windows user profile. |
 | **Use Linux app settings** | Each app controls network access and approvals in Linux. |
-| **Allow network access** | Requests DNS, downloads, uploads and local previews in compatible apps. |
 
-Network access is a request to the app. It can still ask for approval. For private scratch space in Linux, run `mktemp -d /tmp/agent.XXXXXXXX`.
+**Allow network access** works with either source. Leave it unchecked to follow the selected settings. Check it to request DNS, downloads, uploads and local previews in Codex, Grok CLI and Grok Build. This preserves the Codex reviewer and read-only presets. Apps can still ask for approval.
+
+For private scratch space in Linux, run `mktemp -d /tmp/agent.XXXXXXXX`.
 
 #### Which settings transfer?
 
@@ -113,7 +122,9 @@ Watch **Verified access** for each folder’s progress. When filename exclusions
 
 When Home says **Verifying folders. New folders appear when ready.**, open apps as usual. You can work in verified folders while new ones are checked. Changes to existing permissions still pause launches.
 
-New folders share a pool of up to 16 directory readers. The pool uses two fewer readers than the number of logical CPUs available to WSL, with a minimum of one. A single folder can use the whole pool if it has enough independent subfolders. Periodic background checks use at most four readers.
+When WSL starts, each share stays private until its access and exclusions have been checked. A named workspace can open as soon as its own shares are ready. **Folder access → Verified access** shows which shares are queued, how many entries have been scanned, and the access level once verified.
+
+The scanner uses up to 16 readers, leaving two logical CPUs free when possible. Background startup uses two fewer readers, with a minimum of one. Readers share newly discovered subfolders so a large branch can use the whole pool. Periodic checks use at most four readers.
 
 If a drive is offline when `agents` starts, you can work in the other verified folders. The missing folder's Linux path stays reserved and inaccessible. While the distro is running, AgentSubSystem retries unavailable shares, including the inbox. When a share returns, it checks the source, access and filename exclusions before making it available to existing sessions. A drive returning does not restart WSL.
 
@@ -126,6 +137,8 @@ New projects start read-only. Adding a folder gives all agents in the distro acc
 You can edit access while verification runs. The latest edit takes priority over queued work. Additions scan the new folder for excluded names. Changing access usually updates the live mount. If a process holds a file open or WSL cannot verify a change, AgentSubSystem may restart `agents` and close its running sessions. If a check fails, choose **Retry folder check**. If the app restored a previous policy, review your edits and choose **Verify changes**.
 
 Use **Filename exclusions** to block matching file and directory names in all shares and the inbox. Patterns such as `*.key` match regardless of case. Names can still appear in listings, and newly created or renamed files can be readable between scans. To share an exact set of files, put only those files in a separate folder. With an empty pattern list the access check verifies mount roots without scanning the directory trees.
+
+Verified shares remain usable during routine rechecks. When the distro stops, its mounts disappear. The next start reapplies exclusions because files may have changed while WSL was offline.
 
 The Linux `agent` account has network access and can read anything you grant. Read-only mounts prevent writes. For stronger separation from your Windows account or its network, consider a separate account with its own file permissions or a dedicated VM.
 
@@ -183,7 +196,9 @@ Under **WSL resources**, enable **Start AgentSubSystem when I sign in** to launc
 
 Closing the window hides it in the tray. By default, choosing **Exit** leaves your Linux sessions running. Enable **Stop agents on exit** under **WSL resources** to end terminals, SSH connections and jobs in `agents` when you quit from the tray. Other WSL distributions keep running.
 
-The separate **Start the agents distro in the background** option prepares the guest when Home or the tray menu opens. By default, launching an app starts the guest on demand.
+Enable **Start the agents distro in the background** to prepare WSL when Home or the tray menu opens. With both options enabled, preparation begins at sign-in and the tray app keeps WSL ready until your first launch. By default, WSL starts on demand.
+
+To free resources, choose **Cancel background start** in the tray menu, or **Let agents go idle** once preparation finishes. This leaves running sessions alone. Launching an app resumes preparation. After the first launch, the tray app releases its connection after five idle minutes away from Home and the tray menu.
 
 **Run agents without Linux GUI apps** is on by default. Linux GUI support can keep Windows and its display awake on some systems. Headless mode avoids that source of power requests for `agents`. Windows editors over SSH, terminals, the Inbox and the Windows clipboard still work. Changes take effect the next time `agents` stops and starts and leave other distros alone.
 

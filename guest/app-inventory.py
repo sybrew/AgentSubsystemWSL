@@ -73,7 +73,7 @@ def needs_git_gate_upgrade():
         return False
     revision = gate.with_suffix('.revision')
     try:
-        return revision.is_symlink() or not revision.is_file() or revision.read_bytes().rstrip(b'\n') != b'3'
+        return revision.is_symlink() or not revision.is_file() or revision.read_bytes().rstrip(b'\n') != b'4'
     except OSError:
         return True
 

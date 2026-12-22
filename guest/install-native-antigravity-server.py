@@ -2,14 +2,16 @@
 # SPDX-FileCopyrightText: 2026 Sybre Waaijer, CyberWire B.V.
 # SPDX-License-Identifier: MIT
 
-"""Install the exact remote server selected by the Windows Antigravity IDE 2.9.0 connector."""
+"""Prepare the matching SSH server for the installed Windows Antigravity IDE."""
 
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import pwd
+import re
 import shutil
 import stat
 import sys
@@ -18,45 +20,49 @@ import tempfile
 import urllib.request
 
 
-VERSION = '2.9.0'
-COMMIT = '021820754b38bd33967f549fa46e3962c493e320'
-BUILD = f'{VERSION}-{COMMIT}'
-ARCHIVE_SIZE = 70_641_200
-# SHA-256 observed independently from the connector's Google edge endpoint and dl.google.com.
-SHA256 = '397a6fe04d12140579dedca98687f4d8bbdc6e0f6c84ed37177f4f2b435908be'
-URL = f'https://dl.google.com/release2/j0qc3/antigravity/stable/{BUILD}/linux-x64/Antigravity%20IDE-reh.tar.gz'
-PREFIX = Path('/opt/agentswsl-tools')
-PAYLOAD = PREFIX / f'antigravity-remote-{BUILD}'
+MAX_DOWNLOAD = 256 * 1024**2
 RECEIPT = '.agentswsl-archive-sha256'
 ENTRY = 'bin/antigravity-ide-server'
 
 
+def build_id(version, commit):
+    if not re.fullmatch(r'[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}', version) or not re.fullmatch(r'[0-9a-f]{40}', commit):
+        raise ValueError('Invalid Antigravity IDE version or commit.')
+    return f'{version}-{commit}'
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
-        raise ValueError('Google changed the pinned server URL; review it before installing.')
+        raise ValueError('Unexpected redirect from the Google server archive.')
 
 
-def fetch(destination):
+def fetch(destination, build):
+    url = f'https://dl.google.com/release2/j0qc3/antigravity/stable/{build}/linux-x64/Antigravity%20IDE-reh.tar.gz'
     digest = hashlib.sha256()
     total = 0
 
     with (
-        urllib.request.build_opener(NoRedirect).open(URL, timeout=30) as response,
+        urllib.request.build_opener(NoRedirect).open(url, timeout=30) as response,
         destination.open('xb') as out,
     ):
-        if response.status != 200 or response.geturl() != URL:
+        size = int(response.headers.get('Content-Length', 0))
+
+        if response.status != 200 or response.geturl() != url or not 0 < size <= MAX_DOWNLOAD:
             raise ValueError('Unexpected Google server archive response.')
 
         while chunk := response.read(1024 * 1024):
             total += len(chunk)
 
-            if total > ARCHIVE_SIZE:
-                raise ValueError('Google server archive exceeds the pinned size.')
+            if total > size:
+                raise ValueError('Google server archive exceeds its declared size.')
             digest.update(chunk)
             out.write(chunk)
 
-    if total != ARCHIVE_SIZE or digest.hexdigest() != SHA256:
-        raise ValueError('Google server archive failed its size or SHA-256 check.')
+    if total != size:
+        raise ValueError('Google server archive download is incomplete.')
+
+    # Google supplies the build over HTTPS. The digest records which bytes we received.
+    return digest.hexdigest()
 
 
 def checked_members(archive):
@@ -70,11 +76,12 @@ def checked_members(archive):
             continue
 
         if (
-            path.is_absolute()
+            not path.parts
+            or path.is_absolute()
             or '..' in path.parts
             or '\\' in str(path)
             or path in entries
-            or str(path) == RECEIPT
+            or path.parts[0] == RECEIPT
             or not (member.isdir() or member.isreg())
         ):
             raise ValueError('Unexpected file type or path in the remote server archive.')
@@ -96,135 +103,130 @@ def checked_members(archive):
     return entries
 
 
-def install_program():
-    # Staging and publication are root-only. First authenticate the entire archive and
-    # preflight every entry. Only create regular files and directories; ignore all archive
-    # ownership and strip write, set-ID and special mode bits from the published program.
-    with tempfile.TemporaryDirectory(prefix='.antigravity-remote-', dir=PREFIX) as temp:
-        stage = Path(temp)
-        archive_path = stage / 'server.tgz'
-        fetch(archive_path)
-        tree = stage / 'payload'
-        tree.mkdir(mode=0o700)
+@contextmanager
+def owned(path, *, directory=False, create=False):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
-        with tarfile.open(archive_path, 'r:gz') as archive:
-            entries = checked_members(archive)
+    if directory:
+        flags |= os.O_DIRECTORY
 
-            for path, member in entries.items():
-                target = tree / path
-
-                if member.isdir():
-                    target.mkdir(parents=True, exist_ok=True)
-                    continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-
-                with archive.extractfile(member) as source, target.open('xb') as dest:
-                    shutil.copyfileobj(source, dest, length=1024 * 1024)
-                target.chmod(0o555 if member.mode & 0o111 else 0o444)
-        product = json.loads((tree / 'product.json').read_text())
-
-        if (
-            product.get('ideVersion'),
-            product.get('commit'),
-            product.get('serverApplicationName'),
-        ) != (VERSION, COMMIT, 'antigravity-ide-server'):
-            raise ValueError("Google's remote product metadata differs from the Windows build.")
-        (tree / RECEIPT).write_text(SHA256 + '\n')
-        (tree / RECEIPT).chmod(0o444)
-
-        for directory, _, _ in os.walk(tree, topdown=False):
-            # The publishing owner needs write permission on the top directory to move it
-            # to a different parent. The unprivileged agent can only read and traverse it.
-            os.chmod(directory, 0o755 if Path(directory) == tree else 0o555)
-        tree.rename(PAYLOAD)
-
-
-def trusted(path, directory=False):
-    metadata = path.lstat()
-    check_type = stat.S_ISDIR if directory else stat.S_ISREG
-
-    if metadata.st_uid != 0 or metadata.st_mode & 0o022 or not check_type(metadata.st_mode):
-        raise ValueError(f'Untrusted remote server path: {path}')
-
-
-def check_program():
-    for path in [PAYLOAD, PAYLOAD / 'bin', PAYLOAD / 'out']:
-        trusted(path, directory=True)
-
-    for path in [ENTRY, 'node', 'out/server-main.js', RECEIPT]:
-        trusted(PAYLOAD / path)
-
-    if (PAYLOAD / RECEIPT).read_text() != SHA256 + '\n' or any(
-        not (PAYLOAD / path).stat().st_mode & 0o111 for path in [ENTRY, 'node']
-    ):
-        raise ValueError('Pinned remote server installation is incomplete.')
-
-
-def user_link(check_only):
-    # Drop all privileges before touching agent-controlled paths. Use directory FDs and
-    # reject symlinks for both parent directories. The expected version link is published
-    # only if absent or if the vendor's failed first-run attempt left an empty directory.
-    account = pwd.getpwnam('agent')
-
-    if account.pw_uid == 0 or account.pw_dir != '/home/agent':
-        raise ValueError('Unexpected Linux agent account.')
-    os.setgroups([])
-    os.setgid(account.pw_gid)
-    os.setuid(account.pw_uid)
-    flags = os.O_DIRECTORY | os.O_NOFOLLOW
-    parent = os.open(account.pw_dir, flags)
-
-    for name in ['.antigravity-ide-server', 'bin']:
-        if os.fstat(parent).st_uid != account.pw_uid:
-            raise ValueError('Unexpected owner of the remote server directory.')
-
-        if not check_only:
+        if create:
             try:
-                os.mkdir(name, 0o700, dir_fd=parent)
+                path.mkdir(mode=0o700)
             except FileExistsError:
                 pass
-        child = os.open(name, flags, dir_fd=parent)
-        os.close(parent)
-        parent = child
-
-    if os.fstat(parent).st_uid != account.pw_uid:
-        raise ValueError('Unexpected owner of the remote server bin directory.')
+    elif create:
+        flags |= os.O_CREAT
+    fd = os.open(path, flags, 0o600)
 
     try:
-        info = os.stat(BUILD, dir_fd=parent, follow_symlinks=False)
-    except FileNotFoundError:
-        info = None
+        info = os.fstat(fd)
 
-    if info is not None:
-        if stat.S_ISLNK(info.st_mode) and os.readlink(BUILD, dir_fd=parent) == str(PAYLOAD):
-            return
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError('Unsafe Antigravity server ownership or permissions.')
 
-        if check_only or not stat.S_ISDIR(info.st_mode) or info.st_uid != account.pw_uid:
-            raise ValueError('An existing Antigravity server path needs review.')
-        os.rmdir(BUILD, dir_fd=parent)  # Only an empty directory can be removed.
+        if not directory and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+            raise ValueError('Unexpected Antigravity server file type.')
 
-    if check_only:
-        raise ValueError('The pinned Antigravity server link is missing.')
-    os.symlink(str(PAYLOAD), BUILD, dir_fd=parent)
+        # Anchor subsequent lookups to the opened directory even if the IDE moves it.
+        yield Path(f'/proc/self/fd/{fd}') if directory else fd
+    finally:
+        os.close(fd)
+
+
+def check_program(tree, version, commit):
+    with owned(tree / 'product.json') as metadata:
+        size = os.fstat(metadata).st_size
+
+        if size > 4 * 1024**2:
+            raise ValueError('Antigravity server metadata is too large.')
+        product = json.loads(os.read(metadata, size))
+
+    if not isinstance(product, dict) or (
+        product.get('ideVersion'),
+        product.get('commit'),
+        product.get('serverApplicationName'),
+    ) != (version, commit, 'antigravity-ide-server'):
+        raise ValueError('Antigravity server metadata differs from the Windows build.')
+
+    with owned(tree / 'bin', directory=True) as binary, owned(tree / 'out', directory=True) as scripts:
+        for path in (binary / 'antigravity-ide-server', tree / 'node', scripts / 'server-main.js'):
+            with owned(path) as fd:
+                info = os.fstat(fd)
+
+                if not info.st_size or (path.suffix != '.js' and not info.st_mode & stat.S_IXUSR):
+                    raise ValueError('Incomplete Antigravity server installation.')
+
+    # The IDE can also install a matching server itself. Only our downloads have a receipt.
+    if os.path.lexists(tree / RECEIPT):
+        with owned(tree / RECEIPT) as receipt:
+            if not re.fullmatch(rb'[0-9a-f]{64}\n', os.read(receipt, 66)):
+                raise ValueError('Invalid Antigravity download receipt.')
+
+
+def install_program(directory, version, commit):
+    build = build_id(version, commit)
+    target = directory / build
+
+    # Concurrent launches of the same editor share a download. Other builds can start independently.
+    with owned(directory / f'.{build}.lock', create=True) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+        if os.path.lexists(target):
+            with owned(target, directory=True) as existing:
+                if any(existing.iterdir()):
+                    check_program(existing, version, commit)
+                    return
+
+        with tempfile.TemporaryDirectory(prefix='.download-', dir=directory) as temp:
+            stage = Path(temp)
+            archive_path = stage / 'server.tgz'
+            digest = fetch(archive_path, build)
+            tree = stage / 'payload'
+            tree.mkdir(mode=0o700)
+
+            with tarfile.open(archive_path, 'r:gz') as archive:
+                for path, member in checked_members(archive).items():
+                    output = tree / path
+
+                    if member.isdir():
+                        output.mkdir(parents=True, exist_ok=True)
+                        continue
+                    output.parent.mkdir(parents=True, exist_ok=True)
+
+                    with archive.extractfile(member) as source, output.open('xb') as dest:
+                        shutil.copyfileobj(source, dest, length=1024 * 1024)
+                    output.chmod(0o700 if member.mode & 0o111 else 0o600)
+
+            (tree / RECEIPT).write_text(digest + '\n')
+            check_program(tree, version, commit)
+
+            # A failed first run can leave an empty directory. Rename replaces only an empty one.
+            tree.rename(target)
+
+
+def prepare(home, version, commit):
+    with (
+        owned(home, directory=True) as root,
+        owned(root / '.antigravity-ide-server', directory=True, create=True) as data,
+        owned(data / 'bin', directory=True, create=True) as directory,
+    ):
+        install_program(directory, version, commit)
 
 
 def main():
-    if os.getuid() != 0 or sys.argv[1:] not in ([], ['--check']):
-        raise ValueError('Expected root invocation with optional --check.')
+    account = pwd.getpwnam('agent')
+
+    if (
+        len(sys.argv) != 3
+        or account.pw_uid == 0
+        or account.pw_dir != '/home/agent'
+        or os.getuid() != account.pw_uid
+        or os.geteuid() != account.pw_uid
+    ):
+        raise ValueError('Expected an Antigravity version and commit from the Linux agent account.')
     os.umask(0o077)
-    check_only = bool(sys.argv[1:])
-    trusted(PREFIX.parent, directory=True)
-    trusted(PREFIX, directory=True)
-
-    if not check_only:
-        # A directory FD is also a flock target. No permanent lock file or cross-filesystem rename.
-        with_lock = os.open(PREFIX, os.O_DIRECTORY | os.O_NOFOLLOW)
-        fcntl.flock(with_lock, fcntl.LOCK_EX)
-
-        if not os.path.lexists(PAYLOAD):
-            install_program()
-    check_program()
-    user_link(check_only)
+    prepare(Path(account.pw_dir), *sys.argv[1:])
 
 
 if __name__ == '__main__':

@@ -17,7 +17,7 @@ function Update-UiHomeAvailability {
 	$script:homeReady = $Ready
 
 	if ( $script:homeRefreshButton ) {
-		$cancel = $script:pendingSshLaunches.Count -gt 0 -and $script:protectionState -eq 'Checking'
+		$cancel = $script:pendingSshLaunches.Count -gt 0 -and ($script:protectionState -eq 'Checking' -or $script:bootScan)
 		$script:homeRefreshButton.CancelPending = $cancel
 		$script:homeRefreshButton.Enabled       = $cancel -or -not $script:homeProbe
 	}
@@ -160,6 +160,9 @@ function Update-UiHomeAvailability {
 	} elseif ( $script:protectionState -in @('Checking', 'Failed') ) {
 		$message = $script:protectionMessage
 		$kind    = if ( $script:protectionState -eq 'Failed' ) { 'Error' } else { 'Busy' }
+	} elseif ( $script:bootScan -and $script:protectionMessage ) {
+		$message = $script:protectionMessage
+		$kind    = 'Busy'
 	} elseif ( $script:homeProbe ) {
 		$kind = 'Busy'
 	} elseif ( $script:homeCheckFailed ) {
@@ -438,6 +441,23 @@ function Show-UiWorkspaceDialog {
 			$choices[$client.Key] = $box
 			Add-UiLine $fields $box
 		}
+
+		$localFiles                       = [AgentsWSL.ResourceCheckBox]::new()
+		$localFiles.Name                  = 'OpenCodexFilesLocally'
+		$localFiles.Text                  = 'Open Codex file links in Windows VS Code'
+		$localFiles.AutoSize              = $true
+		$localFiles.Dock                  = 'Top'
+		$localFiles.Margin                = [Windows.Forms.Padding]::new(0, 8, 0, 4)
+		$localFiles.Checked               = $config['OpenCodexFilesLocally'] -is [bool] -and $config['OpenCodexFilesLocally']
+		$localFiles.Tag                   = $localFiles.Checked
+		$localFiles.AccessibleDescription = 'In Codex, choose Open > VS Code (AgentSubSystem) once. Workspaces still open over SSH.'
+		Add-UiLine $fields $localFiles
+		$fileHint        = New-UiLabel $localFiles.AccessibleDescription
+		$fileHint.Name   = 'CodexFileHint'
+		$fileHint.Dock   = 'Top'
+		$fileHint.Margin = [Windows.Forms.Padding]::new([AgentsWSL.ResourceCheckBox]::CaptionInset, 0, 0, 0)
+		Add-UiLine $fields $fileHint
+
 		# Reserve space for validation. A long error can scroll without moving Save.
 		$errorArea               = [Windows.Forms.Panel]::new()
 		$errorArea.Anchor        = 'Left,Right'
@@ -464,14 +484,14 @@ function Show-UiWorkspaceDialog {
 			$invalidChoice = $null
 
 			try {
-				$next    = @{}
-				$changed = $false
+				$changed = @{}
+				$links   = $fields.LocalFiles
 
 				foreach ( $id in $fields.Choices.Keys ) {
 					$choice = $fields.Choices[$id]
 
 					try {
-						$next[$id] = Get-AgentsWorkspacePath $choice.Text
+						$path = Get-AgentsWorkspacePath $choice.Text
 					} catch {
 						$choice.AccessibleDescription = $_.Exception.Message
 						$invalidChoice                = $choice
@@ -479,18 +499,31 @@ function Show-UiWorkspaceDialog {
 					}
 					$choice.AccessibleDescription = ''
 
-					if ( $next[$id] -cne $choice.Tag ) {
-						$changed = $true
+					if ( $path -cne $choice.Tag ) {
+						$changed[$id] = $path
 					}
 				}
 
-				if ( -not $changed ) {
+				if ( -not $changed.Count -and $links.Checked -eq $links.Tag ) {
 					$owner.DialogResult = 'OK'
 					return
 				}
 
-				$config = $fields.Config
-				$config['EditorWorkspaces'] = $next
+				# Keep unrelated edits made while this dialog was open.
+				$config = Read-UiConfig
+
+				foreach ( $id in $changed.Keys ) {
+					$current = Get-AgentsRemoteWorkspace $config $id
+					if ( $current -cne $fields.Choices[$id].Tag -and $current -cne $changed[$id] ) {
+						throw 'An editor folder changed. Reopen Editor defaults to load the latest settings.'
+					}
+					if ( -not $config['EditorWorkspaces'] ) { $config['EditorWorkspaces'] = @{} }
+					$config['EditorWorkspaces'][$id] = $changed[$id]
+				}
+
+				if ( $links.Checked -ne $links.Tag ) {
+					$config['OpenCodexFilesLocally'] = $links.Checked
+				}
 				Save-SandboxConfig $config $script:configPath -ExpectedHash $config.AgentsUiRevision
 				$script:config = $config
 			} catch {
@@ -515,7 +548,7 @@ function Show-UiWorkspaceDialog {
 		$cancel.TabIndex = 1
 		$actions.Controls.AddRange(@($cancel, $save))
 		Add-UiLine $layout $actions
-		$dialog.Tag   = @{ Choices = $choices; Config = $config; Feedback = $feedback; Fields = $fields }
+		$dialog.Tag   = @{ Choices = $choices; LocalFiles = $localFiles; Feedback = $feedback; Fields = $fields }
 		$fitWorkspace = {
 			param($owner, $eventArgs)
 			$area        = [Windows.Forms.Screen]::GetWorkingArea($owner)
@@ -719,7 +752,7 @@ function Request-UiPermissionSync ($Config, [string[]] $ChangedMounts) {
 }
 
 function Set-UiAgentPermissions {
-	param($Config, [ValidateSet('Application', 'Inherit', 'Custom')] [string] $Mode, [bool] $Network)
+	param($Config, [ValidateSet('Application', 'Inherit')] [string] $Mode, [bool] $Network)
 
 	# Merge concurrent folder edits, but never overwrite an intervening
 	# change to the same settings from another window.
@@ -731,7 +764,7 @@ function Set-UiAgentPermissions {
 		}
 
 		$next.AgentPermissionMode = $Mode
-		$next.AgentNetwork = $Mode -ceq 'Custom' -and $Network
+		$next.AgentNetwork = $Network
 		foreach ( $entry in $next['NamedWorkspaces'] ) {
 			if ( $entry -isnot [Collections.IDictionary] ) { continue }
 			foreach ( $field in 'PermissionMode', 'CodexNetwork', 'CodexWrite', 'AgentNetwork', 'AgentWrite' ) {

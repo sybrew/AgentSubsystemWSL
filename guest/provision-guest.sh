@@ -136,7 +136,7 @@ git-gate-version)
 	[[ -f "$gate" && ! -L "$gate" && $(stat -c %u "$gate") == 0 ]] ||
 		fail 'The Git restriction marker has unexpected ownership or type.'
 	status=0
-	if [[ -u "$gate" || -g "$gate" || -L "$gate.revision" || ! -f "$gate.revision" || $(<"$gate.revision") != 3 ]]; then
+	if [[ -u "$gate" || -g "$gate" || -L "$gate.revision" || ! -f "$gate.revision" || $(<"$gate.revision") != 4 ]]; then
 		status=76
 	fi
 	for entry in /usr/bin/git /usr/lib/git-core/git; do
@@ -272,7 +272,7 @@ After=local-fs.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/agentswsl-hide-secrets
-ExecStopPost=/bin/sh -c 'if [ "$$SERVICE_RESULT" != success ]; then rm -f /run/agentswsl-mask-ready; fi'
+ExecStopPost=/bin/sh -c 'rm -f /run/agentswsl-boot-progress /run/agentswsl-boot-control; if [ "$$SERVICE_RESULT" != success ]; then rm -f /run/agentswsl-mask-ready; fi'
 [Install]
 WantedBy=multi-user.target
 UNIT
@@ -360,6 +360,10 @@ effective)
 	else
 		systemctl stop agentswsl-hide.timer
 	fi
+	# Unlike a workspace launch, an effective policy check needs the entire
+	# mount table. Wait for private staging to finish before examining it.
+	exec 8>/run/agentswsl-mask.lock
+	flock -s 8
 	/usr/local/sbin/agentswsl-hide-secrets --check-ready
 	test "$(id -u agent)" != 0
 

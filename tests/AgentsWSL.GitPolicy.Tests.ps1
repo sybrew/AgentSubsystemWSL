@@ -86,7 +86,7 @@ foreach ( $mode in 'off', 'on', 'preserve' ) {
 	}
 	function Invoke-AgentsSshTool ($Program, $Arguments, $InputText) {
 		Assert-Policy (-not $InputText.Contains($owner.Token)) 'An ownership check disclosed the token.'
-		Assert-Policy ($InputText.Contains('legacy-gate') -and $InputText.Contains('$(<"$gate.revision") != 3')) 'The handshake omitted the current gate revision.'
+		Assert-Policy ($InputText.Contains('legacy-gate') -and $InputText.Contains('$(<"$gate.revision") != 4')) 'The handshake omitted the current gate revision.'
 
 		foreach ( $entry in '/usr/bin/git', '/usr/lib/git-core/git', '"$gate"' ) {
 			Assert-Policy ($InputText.Contains("-u $entry") -and $InputText.Contains("-g $entry")) 'The handshake missed a privileged wrapper.'

@@ -269,10 +269,6 @@ serve|host-key|client-key)
 		*) fail 'Unknown SSH engine.' ;;
 	esac
 	wait_for_access
-
-	if [[ ${2-antigravity} == antigravity ]]; then
-		/usr/bin/python3 -I -B /usr/local/lib/agentswsl-native/antigravity-server.py --check >&2
-	fi
 	exec "$server" -i -e -f "$config"
 	;;
 *) fail 'Unknown action.' ;;

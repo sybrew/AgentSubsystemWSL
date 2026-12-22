@@ -7,6 +7,21 @@ $script:LogDir = Join-Path $fixture 'logs'
 
 function Assert-Diagnostic ($Value, $Message) { if ( -not $Value ) { throw $Message } }
 
+function Invoke-DiagnosticLauncher ([string] $Program, [int] $Expected) {
+
+	$options = [Diagnostics.ProcessStartInfo]::new($Program, '--startup')
+	$options.UseShellExecute = $false
+	$options.CreateNoWindow = $true
+	$options.EnvironmentVariables['LOCALAPPDATA'] = $fixture
+	$process = [Diagnostics.Process]::Start($options)
+
+	try {
+		Assert-Diagnostic ($process.WaitForExit(30000) -and $process.ExitCode -eq $Expected) 'The test launcher did not return the expected exit code.'
+	} finally {
+		$process.Dispose()
+	}
+}
+
 function Get-WorkerStartupError ($Start, $Launcher, $Worker) {
 
 	$Start.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" {1}' -f $Launcher, $Worker
@@ -145,6 +160,47 @@ function Invoke-AgentsMounts {
 	$raw = $entries -join [char]10
 	Assert-Diagnostic (-not $raw.Contains( $secret ) -and -not $raw.Contains( $fixture )) 'A worker saved guest output or a user path in apply.log.'
 	'PASS  Setup and mount workers log only safe failure details.'
+
+	# Run the real Windows launcher against a private UI fixture. No live mutex,
+	# WSL instance, desktop profile or tray window is involved.
+	$bin     = [IO.Directory]::CreateDirectory((Join-Path $fixture 'launcher')).FullName
+	$program = Join-Path $bin 'AgentsWSL.exe'
+	$build   = Join-Path $package 'build\Build-Launcher.ps1'
+
+	if ( [IO.File]::Exists($build) ) {
+		& $build -OutputPath $program
+	} else {
+		[IO.File]::Copy((Join-Path $package 'AgentsWSL.exe'), $program)
+	}
+	Invoke-DiagnosticLauncher $program 1
+	$sample = Join-Path $bin 'AgentsWSL.ps1'
+	$sampleLog = Join-Path $fixture 'AgentsWSL\diagnostics.jsonl'
+	$sampleScript = @'
+param([switch] $Startup)
+$script:LogDir = Join-Path $env:LOCALAPPDATA 'AgentsWSL'
+. (Join-Path $PSScriptRoot '..\app\AgentsWSL.Diagnostics.ps1')
+'@
+	[IO.File]::WriteAllText($sample, $sampleScript + [Environment]::NewLine + '[void](Start-AgentsUiSession -Startup); exit 37')
+	Invoke-DiagnosticLauncher $program 37
+	$initial = [IO.File]::ReadAllText($sampleLog)
+
+	# A second launcher that signals the existing window exits successfully.
+	[IO.File]::WriteAllText($sample, 'exit 0')
+	Invoke-DiagnosticLauncher $program 0
+	Assert-Diagnostic ([IO.File]::ReadAllText($sampleLog) -ceq $initial) 'A secondary launch recorded a false exit.'
+
+	[IO.File]::WriteAllText($sample, $sampleScript + [Environment]::NewLine + 'Stop-AgentsUiSession (Start-AgentsUiSession) "Setup close"')
+	Invoke-DiagnosticLauncher $program 0
+	Invoke-DiagnosticLauncher $program 0
+	$raw = [IO.File]::ReadAllText($sampleLog)
+	$events = @([IO.File]::ReadAllLines($sampleLog) | ForEach-Object { $_ | ConvertFrom-Json })
+	Assert-Diagnostic (($events.operation -join ',') -ceq (
+		'Launcher failed,Tray started,Window process failed,Previous session interrupted,' +
+		'Window started,Setup close,Window started,Setup close'
+	)) 'Failed startup, abrupt exit, or clean restart was recorded incorrectly.'
+	Assert-Diagnostic ($events[0].hresult -cmatch '^0x[0-9A-F]{8}$' -and $events[2].exitCode -ceq '0x00000025' -and
+		$events[1].pid -eq $events[2].pid -and -not $raw.Contains($fixture) -and -not $raw.Contains($secret)) 'The launcher failed to correlate safe diagnostic codes.'
+	'PASS  Launcher failure, interrupted tray detection, secondary launch and clean setup handoff.'
 } finally {
 	$parent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
 

@@ -22,9 +22,9 @@ if ( -not $clients.Count -or @($clients | Select-Object -Unique).Count -ne $clie
 	throw 'Select each SSH launcher once.'
 }
 
-if ( $clients -contains 'antigravity' ) {
+if ( -not $RepairClient -and $clients -contains 'antigravity' ) {
 	. (Join-Path $packageDir 'app\AgentsWSL.NativeIDE.ps1')
-	Assert-AgentsNativeAntigravityBuild (Get-AgentsNativeAntigravityExecutable)
+	[void](Get-AgentsNativeAntigravityBuild)
 }
 
 if ( $clients -contains 'codex' -or $clients -contains 'claude' ) {
@@ -52,18 +52,21 @@ try {
 	}
 	$scriptText = [IO.File]::ReadAllText((Join-Path $packageDir 'guest\native-ssh-guest.sh')).Replace("`r`n", "`n")
 	$scriptBlob = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($scriptText))
-	$install    = @'
+	$transport  = @'
 set -euo pipefail
 umask 077
 stage=$(mktemp /usr/local/sbin/.agentswsl-native-ssh.XXXXXXXX)
 trap 'rm -f -- "$stage"' EXIT
 printf '%s' '__SCRIPT__' | base64 -d > "$stage"
 chmod 0700 "$stage"
-__SERVER_INSTALL__
-(set -- install '__OWNER__' '__KEY__' '__CLIENT__'; source "$stage") >/dev/null
+__ACTION__
 mv -fT -- "$stage" /usr/local/sbin/agentswsl-native-ssh
 '@
-	$install = $install.Replace('__SCRIPT__', $scriptBlob).Replace('__OWNER__', $owner.Token)
+	$transport = $transport.Replace('__SCRIPT__', $scriptBlob)
+	$action = @'
+(set -- install '__OWNER__' '__KEY__' '__CLIENT__'; source "$stage") >/dev/null
+'@
+	$install = $transport.Replace('__ACTION__', $action).Replace('__OWNER__', $owner.Token)
 	$errors  = [Collections.Generic.List[string]]::new()
 
 	foreach ( $client in $clients ) {
@@ -88,25 +91,9 @@ mv -fT -- "$stage" /usr/local/sbin/agentswsl-native-ssh
 			$identity = Initialize-AgentsSshIdentity $client -Existing:$RepairClient
 
 			if ( -not $RepairClient ) {
-				$serverInstall = ''
-
-				if ( $client -eq 'antigravity' ) {
-					$serverBlob    = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $packageDir 'guest\install-native-antigravity-server.py')))
-					$serverInstall = @'
-lib=/usr/local/lib/agentswsl-native
-install -d -o root -g root -m 0755 "$lib"
-server_stage=$(mktemp "$lib/.antigravity-server.XXXXXXXX")
-trap 'rm -f -- "$stage" "$server_stage"' EXIT
-printf '%s' '__SERVER__' | base64 -d > "$server_stage"
-/usr/bin/python3 -I -B "$server_stage"
-chmod 0700 "$server_stage"
-mv -fT -- "$server_stage" "$lib/antigravity-server.py"
-'@
-					$serverInstall = $serverInstall.Replace('__SERVER__', $serverBlob)
-				}
 				$blob = ($identity.PublicKey -split ' ')[1]
-				Invoke-WslRoot ($install.Replace('__SERVER_INSTALL__', $serverInstall).Replace('__KEY__', $blob).Replace('__CLIENT__', $client)) -TimeoutSeconds 900 -RegistrationId $regId
-			} elseif ( $client -ne 'antigravity' ) {
+				Invoke-WslRoot ($install.Replace('__KEY__', $blob).Replace('__CLIENT__', $client)) -TimeoutSeconds 900 -RegistrationId $regId
+			} else {
 				$arguments = '--distribution-id {0:B} -u root --cd / --exec /usr/local/sbin/agentswsl-native-ssh client-key {1}' -f $regId, $client
 				$enrolled  = Invoke-AgentsSshTool $wsl $arguments
 
@@ -121,6 +108,13 @@ mv -fT -- "$server_stage" "$lib/antigravity-server.py"
 				throw 'Could not verify the guest SSH host identity.'
 			}
 			Set-AgentsSshTrust -Identity $identity -HostPublicKey $hostPublicKey
+
+			if ( $RepairClient -and $client -ceq 'antigravity' ) {
+				# Refresh the transport only after matching the SSH key and host pin.
+				# Running sessions and the guest configuration stay in place.
+				$check = 'bash -n "$stage"'
+				Invoke-WslRoot ($transport.Replace('__ACTION__', $check)) -TimeoutSeconds 30 -RegistrationId $regId
+			}
 
 			if ( $client -cin @('codex', 'claude') ) {
 				Register-AgentsDesktopSshAlias -SshConfigPath $identity.ConfigPath -App $client

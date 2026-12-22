@@ -17,12 +17,20 @@ try {
 	[IO.File]::WriteAllText($editor, 'fixture, never executed')
 	$productFile = Join-Path $app 'product.json'
 	$packageFile = Join-Path $app 'package.json'
-	$product     = '{"applicationName":"antigravity-ide","ideVersion":"2.9.0","commit":"021820754b38bd33967f549fa46e3962c493e320","version":"1.107.0"}'
+	$connector   = Join-Path $app 'extensions\antigravity-remote-openssh'
+	[void][IO.Directory]::CreateDirectory((Join-Path $connector 'dist'))
+	[IO.File]::WriteAllText((Join-Path $connector 'package.json'), '{"publisher":"google","name":"antigravity-remote-openssh"}')
+	[IO.File]::WriteAllText((Join-Path $connector 'dist\extension.js'), 'fixture')
+	$product     = '{"applicationName":"antigravity-ide","quality":"stable","serverApplicationName":"antigravity-ide-server","serverDataFolderName":".antigravity-ide-server","ideVersion":"2.10.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":"1.107.0"}'
 	$package     = '{"name":"Antigravity IDE","version":"1.107.0"}'
 
 	foreach ( $case in @(
-		@($product.Replace('2.9.0', '2.10.0'), $package),
-		@($product.Replace('0218207', '0218208'), $package),
+		@($product.Replace('stable', 'insiders'), $package),
+		@($product.Replace('antigravity-ide-server', 'other'), $package),
+		@($product.Replace('2.10.0', '2.10.0/../'), $package),
+		@($product.Replace('2.10.0', '2.10.0\n'), $package),
+		@($product.Replace('aaaa', 'b;id'), $package),
+		@($product.Replace('aaaa', 'aaa'), $package),
 		@($product, $package.Replace('1.107.0', '1.108.0')),
 		@('broken JSON', $package)
 	) ) {
@@ -33,7 +41,7 @@ try {
 		try {
 			[void](New-AgentsNativeAntigravityStartInfo -SshConfigPath $config -ProfileDirectory $profileDir -ExecutablePath $editor)
 		} catch {
-			$blocked = $_.Exception.Message -match 'editor does not match the SSH server|verify the installed Windows Antigravity IDE'
+			$blocked = $_.Exception.Message -match 'stable Windows build|verify Antigravity IDE'
 		}
 
 		if ( -not $blocked -or [IO.Directory]::Exists($profileDir) ) {
@@ -42,6 +50,34 @@ try {
 	}
 	[IO.File]::WriteAllText($productFile, $product)
 	[IO.File]::WriteAllText($packageFile, $package)
+	& {
+		function Get-AgentsAntigravitySshConfigPath { $config }
+		function Get-AgentsWindowsSshTool ($Name) { return $Name }
+		function Invoke-AgentsSshTool ($Executable, $Arguments, $InputText, $TimeoutSeconds) {
+			$expected = '-T -o BatchMode=yes -F "{0}" agentswsl-antigravity /usr/bin/python3 -IB - {1} {2}' -f $config, $expectedVersion, $expectedCommit
+			if ( $Executable -cne 'ssh.exe' -or $Arguments -cne $expected -or $TimeoutSeconds -lt 90 -or
+				-not $InputText.Contains('def install_program(') ) {
+				throw 'Unexpected server preparation command or build.'
+			}
+			++$script:prepared
+		}
+		$script:prepared = 0
+
+		foreach ( $expectedVersion in '2.10.0', '3.12.17' ) {
+			$expectedCommit = if ( $expectedVersion -eq '2.10.0' ) { 'a' * 40 } else { 'f' * 40 }
+			$next = $product.Replace('2.10.0', $expectedVersion).Replace(('a' * 40), $expectedCommit)
+			[IO.File]::WriteAllText($productFile, $next)
+			Initialize-AgentsNativeAntigravityServer $editor $config
+		}
+		if ( $script:prepared -ne 2 ) { throw 'A server build was skipped.' }
+		$denied = $false
+		try {
+			Initialize-AgentsNativeAntigravityServer $editor ($config + '.other')
+		} catch {
+			$denied = $_.Exception.Message -like '*private AgentSubSystem SSH*'
+		}
+		if ( -not $denied -or $script:prepared -ne 2 ) { throw 'A foreign SSH profile reached the installer.' }
+	}
 	$start = New-AgentsNativeAntigravityStartInfo -SshConfigPath $config -ProfileDirectory $profileDir -ExecutablePath $editor
 
 	if ( $start.EnvironmentVariables['AGENTSWSL_SSH_CONFIG'] -cne $config -or
@@ -119,7 +155,7 @@ try {
 			$process.Dispose()
 		}
 	}
-	'PASS Windows build pin, editor preferences, remote IDE URI, profile persistence, private OpenSSH configuration and target checks.'
+	'PASS Windows build detection, server selection, editor preferences, remote IDE URI and private OpenSSH routing.'
 } finally {
 	if ( (Split-Path -Parent $fixture).TrimEnd('\') -eq ([IO.Path]::GetTempPath()).TrimEnd('\') -and
 		(Split-Path -Leaf $fixture) -match '^agentswsl-native-[a-f0-9]{32}$' ) {

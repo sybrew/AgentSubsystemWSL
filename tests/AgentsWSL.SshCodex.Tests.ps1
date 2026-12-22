@@ -84,6 +84,51 @@ function Initialize-AgentsSshIdentity {
 		$expected = if ( $repair ) { 'Fixture verified existing Claude key selection.' } else { 'Install Claude Desktop' }
 		Assert-Codex ($outcome.Contains($expected)) ('Unexpected missing-app enrollment or repair outcome: ' + $outcome)
 	}
+	# Repair the transport even if the Windows IDE is gone. A mismatched
+	# guest key or rejected host pin must stop repair before any write.
+	$repairFixture = @'
+function Initialize-AgentsSshIdentity {
+    param($App, [switch]$Existing)
+    if ($App -cne 'antigravity' -or -not $Existing) { throw 'Unexpected fresh key request.' }
+    return @{ PublicKey = 'existing-key' }
+}
+function Invoke-AgentsSshTool ($Executable, $Arguments) {
+    if ($Arguments.EndsWith('client-key antigravity')) { return $fixtureKey }
+    if ($Arguments.EndsWith('host-key')) { return 'existing-pin' }
+    throw 'Unexpected transport call.'
+}
+function Set-AgentsSshTrust ($Identity, $HostPublicKey) {
+    if ($HostPublicKey -cne $fixturePin) { throw 'Fixture host pin mismatch.' }
+    $script:verifiedPin = $true
+}
+function Invoke-WslRoot ($Bash, $TimeoutSeconds, $RegistrationId) {
+    $writes.Add($Bash)
+    if (-not $script:verifiedPin) { throw 'Unverified host.' }
+}
+'@
+	[IO.File]::WriteAllText((Join-Path $repairApp.FullName 'AgentsWSL.SshKeys.ps1'), $repairFixture, $utf8)
+
+	foreach ( $scenario in 'key', 'pin', 'match' ) {
+		$fixtureKey = if ( $scenario -eq 'key' ) { 'wrong-key' } else { 'existing-key' }
+		$fixturePin = if ( $scenario -eq 'pin' ) { 'wrong-pin' } else { 'existing-pin' }
+		$writes = [Collections.Generic.List[string]]::new()
+		$outcome = ''
+
+		try {
+			$null = & $entry -App antigravity -RepairClient
+		} catch {
+			$outcome = $_.Exception.Message
+		}
+
+		if ( $scenario -ceq 'match' ) {
+			Assert-Codex (-not $outcome -and $writes.Count -eq 1) ('SSH transport repair failed: ' + $outcome)
+			Assert-Codex ($writes[0].Contains('bash -n "$stage"') -and $writes[0].Contains('mv -fT -- "$stage"') -and
+				$writes[0] -notmatch '__ACTION__|set -- install') 'Repair must check and replace only the transport.'
+		} else {
+			$expected = if ( $scenario -ceq 'key' ) { 'different or missing antigravity key' } else { 'Fixture host pin mismatch.' }
+			Assert-Codex ($writes.Count -eq 0 -and $outcome.Contains($expected)) ('Unsafe SSH repair: ' + $outcome)
+		}
+	}
 	$claudeProfile  = Join-Path $claudeDir.FullName 'config'
 	$claudeFragment = Join-Path $claudeDir.FullName 'host.conf'
 	$claudeBlock    = $block.Replace('agentswsl-codex', 'agentswsl-claude').Replace('fixture-id', 'fixture-claude-id')

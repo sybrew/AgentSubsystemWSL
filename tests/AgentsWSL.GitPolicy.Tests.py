@@ -156,6 +156,8 @@ dpkg-divert() {
         revision.write_text('2\n')
         self.assertEqual(self.detect_gate().returncode, 76, 'Previous revision')
         revision.write_text('3\n')
+        self.assertEqual(self.detect_gate().returncode, 76, 'Missing user namespace support')
+        revision.write_text('4\n')
         current = self.detect_gate()
         self.assertEqual(current.returncode, 0, current.stderr)
 
@@ -656,7 +658,7 @@ class GateCredentialTests(unittest.TestCase):
         store = self.store.stat()
         self.assertEqual((store.st_uid, store.st_gid, stat.S_IMODE(store.st_mode)),
                          (0, self.caller['group'], 0o710))
-        self.assertEqual(self.gate.with_suffix('.revision').read_text(), '3\n')
+        self.assertEqual(self.gate.with_suffix('.revision').read_text(), '4\n')
         for path in (self.store / 'git-gate.c', *self.store.glob('git-wrapper-*')):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
@@ -674,7 +676,7 @@ class GateCredentialTests(unittest.TestCase):
         self.assertIn('cannot open the installed Git package', unavailable.stderr)
         self.assertNotIn('refused', unavailable.stderr)
 
-    def test_sandboxed_inspection_keeps_credentials_and_rejects_restricted_operations(self):
+    def require_no_new_privileges(self):
         import ctypes
 
         libc = ctypes.CDLL(None, use_errno=True)
@@ -684,8 +686,50 @@ class GateCredentialTests(unittest.TestCase):
             if libc.prctl(pr_set_no_new_privs, 1, 0, 0, 0) != 0:
                 os._exit(87)
 
-        policy.configure(True, 'unused')
         self.caller['preexec_fn'] = sandbox
+
+    def test_mapped_system_owner_requires_the_same_protected_package_and_single_user(self):
+        # Model the IDs reported by a nested Linux sandbox without depending
+        # on unprivileged user namespaces being available on the test runner.
+        mapped = 65533
+        table = self.root / 'uid_map'
+        system = self.root / 'system'
+        system.mkdir()
+        table.write_text(f"{self.caller['user']} 0 1\n")
+        source = self.source.decode().replace('"/proc/self/uid_map"', f'"{table}"')
+        source = source.replace('"/usr"', f'"{system}"').replace('"/usr/lib/agentswsl"', f'"{self.store}"')
+        policy.configure(True, 'unused', source.encode())
+
+        for file in (system, self.store, self.entry, self.backend):
+            os.chown(file, mapped, -1)
+        self.assertNotEqual(self.invoke(self.entry, 'status').returncode, 0)
+        self.require_no_new_privileges()
+
+        for verb in ('status', 'log', 'diff', 'rev-parse'):
+            check = self.invoke(self.entry, verb)
+            self.assertEqual(check.returncode, 0, check.stderr)
+            self.assertEqual(check.stdout.splitlines()[-1], verb)
+        self.assertIn('refused', self.invoke(self.entry, 'push').stderr)
+
+        table.write_text('0 0 4294967295\n')
+        self.assertNotEqual(self.invoke(self.entry, 'status').returncode, 0)
+        table.write_text(f"{self.caller['user']} 0 1\n1 2 3\n")
+        self.assertNotEqual(self.invoke(self.entry, 'status').returncode, 0)
+        table.write_text(f"{self.caller['user']} 0 1\n")
+
+        for file in (system, self.store, self.entry, self.backend):
+            with self.subTest(file=file):
+                os.chown(file, self.caller['user'], -1)
+                self.assertNotEqual(self.invoke(self.entry, 'diff').returncode, 0)
+                os.chown(file, mapped, -1)
+                mode = stat.S_IMODE(file.stat().st_mode)
+                file.chmod(mode | stat.S_IWGRP)
+                self.assertNotEqual(self.invoke(self.entry, 'status').returncode, 0)
+                file.chmod(mode)
+
+    def test_sandboxed_inspection_keeps_credentials_and_rejects_restricted_operations(self):
+        policy.configure(True, 'unused')
+        self.require_no_new_privileges()
         self.assert_restricted()
         identity = [self.caller['user']] * 3 + [self.caller['group']] * 3 + [0]
         env = {'FIXTURE_REQUIRE_NNP': '1', 'GIT_OPTIONAL_LOCKS': '1'}

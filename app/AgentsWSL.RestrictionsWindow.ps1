@@ -101,15 +101,11 @@ function New-UiRestrictionRow {
 function Update-UiAgentPermissions ($State) {
 
 	$mode = Get-AgentsPermissionMode $State.Config
-	# Older builds offered Customize with an empty network checkbox.
-	# Its effective policy is the same as using the app's own settings.
-	if ( $mode -ceq 'Custom' -and ( $State.Config['AgentNetwork'] -isnot [bool] -or -not $State.Config['AgentNetwork'] ) ) {
-		$mode = 'Application'
-	}
 
 	$State.Updating = $true
 	try {
 		$State.Choices[$mode].Checked = $true
+		$State.Network.Checked = Test-AgentsNetworkOverride $State.Config
 	} finally {
 		$State.Updating = $false
 	}
@@ -127,10 +123,10 @@ function Add-UiAgentPermissions ( $List ) {
 	$scope.Margin = [Windows.Forms.Padding]::new( 0, 0, 0, 12 )
 	Add-UiLine $List $scope
 
-	# Keep all three radio buttons in one native group for arrow-key navigation.
+	# Only the two settings sources are mutually exclusive.
 	$group                = [Windows.Forms.TableLayoutPanel]::new()
 	$group.Name           = 'AgentPermissionMode'
-	$group.AccessibleName = $title.Text
+	$group.AccessibleName = 'Permission source'
 	$group.AccessibleRole = 'Grouping'
 	$group.Dock           = 'Top'
 	$group.AutoSize       = $true
@@ -143,7 +139,6 @@ function Add-UiAgentPermissions ( $List ) {
 	$choices = [ordered]@{
 		Inherit     = @( 'Inherit Windows settings', 'Use compatible network and approval settings from Windows.' )
 		Application = @( 'Use Linux app settings', 'Let each app in WSL handle network access and approvals.' )
-		Custom      = @( 'Allow network access', 'Enable DNS, downloads, uploads and local previews in compatible apps.' )
 	}
 	$state = @{ Config = $script:config; Choices = @{}; Group = $group; Heading = $title; Scope = $scope; Updating = $false }
 
@@ -163,21 +158,32 @@ function Add-UiAgentPermissions ( $List ) {
 		$info        = New-UiLabel $choice.AccessibleDescription
 		$info.Name   = $choice.Name + 'Help'
 		$info.Dock   = 'Top'
-		$gap         = if ( $mode -ceq 'Custom' ) { 0 } else { 12 }
-		$info.Margin = [Windows.Forms.Padding]::new( 16, 2, 0, $gap )
+		$info.Margin = [Windows.Forms.Padding]::new( 16, 2, 0, 12 )
 		Add-UiLine $group $info
 	}
+
+	$network = New-UiRestrictionRow 'AgentNetwork' 'Allow network access' (
+		'Override the selected settings for DNS, downloads, uploads and local previews. Leave unchecked to follow the selected settings.'
+	)
+	Add-UiLine $List $network
+	$state.Network = $network.Tag.Box
+	$state.NetworkHelp = $network.Tag.Feedback
+	$state.Network.AutoCheck = $true
+	$state.Network.CheckState = 'Unchecked'
+	$state.Network.Enabled = $true
 	Update-UiAgentPermissions $state
 
 	$change = {
 		param( $sender, $eventArgs )
 
-		if ( -not $sender.Checked -or -not $script:restrictionsDialog ) { return }
+		if ( -not $script:restrictionsDialog ) { return }
+		if ( $sender -is [Windows.Forms.RadioButton] -and -not $sender.Checked ) { return }
 		$state = $script:restrictionsDialog.Tag.Permissions
 		if ( $state.Updating ) { return }
 
 		try {
-			$state.Config = Set-UiAgentPermissions $state.Config $sender.Tag ( $sender.Tag -ceq 'Custom' )
+			$mode = if ( $state.Choices.Inherit.Checked ) { 'Inherit' } else { 'Application' }
+			$state.Config = Set-UiAgentPermissions $state.Config $mode $state.Network.Checked
 		} catch {
 			Update-UiAgentPermissions $state
 			Show-UiError $_.Exception.Message -Failure $_ -Operation 'Change agent permissions' -Owner $script:restrictionsDialog
@@ -187,6 +193,7 @@ function Add-UiAgentPermissions ( $List ) {
 	foreach ( $choice in $state.Choices.Values ) {
 		$choice.Add_CheckedChanged( $change )
 	}
+	$state.Network.Add_CheckedChanged( $change )
 	return $state
 }
 
@@ -442,7 +449,7 @@ function Show-UiRestrictionsDialog {
 			Editor = $editor; SavedText = $savedText; Save = $save; Permissions = $permissions
 			Fitting = $false; Resized = $false
 			Headings = @( $heading, $permissions.Heading, $title )
-			Descriptions = @( $git.Tag.Commands, $git.Tag.Feedback, $permissions.Scope, $hint ) +
+			Descriptions = @( $git.Tag.Commands, $git.Tag.Feedback, $permissions.Scope, $permissions.NetworkHelp, $hint ) +
 				@( $permissions.Group.Controls | Where-Object { $_ -is [Windows.Forms.Label] } )
 		}
 		Initialize-UiRestrictionState $dialog.Tag
