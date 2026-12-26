@@ -56,34 +56,27 @@ try {
 		}
 	}
 	[void][IO.Directory]::CreateDirectory($assets)
-	# The runner can redirect TEMP itself or one of its ancestors. Project
-	# validation must still reject the original linked paths in both cases.
-	$oldTemp = $env:TEMP
-	$oldTmp  = $env:TMP
 
-	try {
-		foreach ( $redirected in $junction, (Join-Path $junction 'assets') ) {
-			$env:TEMP = $env:TMP = $redirected
-			$resolved = & "$PSScriptRoot\Get-FixtureRoot.ps1"
+	# Model a redirected TEMP and a linked ancestor without letting Add-Type
+	# or other process-wide scratch files land inside the project fixture.
+	foreach ( $redirected in $junction, (Join-Path $junction 'assets') ) {
+		$resolved = & "$PSScriptRoot\Get-FixtureRoot.ps1" -TemporaryDirectory ($redirected + '\')
+		$expected = if ( $redirected -eq $junction ) { $project } else { $assets }
 
-			if ( (Get-RefusedReason $resolved $vhd) -or
-				[AgentsWSL.FolderPath]::VolumeRoot($resolved) -ne [AgentsWSL.FolderPath]::VolumeRoot($redirected) ) {
-				throw 'The fixture parent must resolve to the same ordinary directory.'
-			}
-
-			if ( (Get-RefusedReason $redirected $vhd) -notmatch 'reparse point' ) {
-				throw 'Redirected TEMP weakened the project folder policy.'
-			}
+		if ( $resolved -ne ($expected + '\') -or (Get-RefusedReason $resolved $vhd) -or
+			[AgentsWSL.FolderPath]::VolumeRoot($resolved) -ne [AgentsWSL.FolderPath]::VolumeRoot($redirected) ) {
+			throw 'The fixture parent must resolve to the same ordinary directory.'
 		}
-	} finally {
-		$env:TEMP = $oldTemp
-		$env:TMP  = $oldTmp
+
+		if ( (Get-RefusedReason $redirected $vhd) -notmatch 'reparse point' ) {
+			throw 'Redirected TEMP weakened the project folder policy.'
+		}
 	}
+
 	[void](New-Item -ItemType Junction -Path $shortcut -Target $assets)
 	if ( Get-RefusedReason $project $vhd ) {
 		throw 'Selecting a project containing an internal junction should not require a tree scan.'
 	}
-	'PASS  Ordinary folders, Cloud Files, unsupported links and redirected temp directories, including a linked ancestor.'
 } finally {
 	if ( [IO.Directory]::Exists($shortcut) ) {
 		[IO.Directory]::Delete($shortcut)
@@ -105,3 +98,5 @@ try {
 		[IO.Directory]::Delete($fixture)
 	}
 }
+
+'PASS  Ordinary folders, Cloud Files, unsupported links and redirected temp directories, including a linked ancestor.'

@@ -73,7 +73,26 @@ function Set-UiAboutTheme ([bool]$Dark) {
 
 function New-UiAboutPage {
 
-	$page    = New-UiPage 'About'
+	# A scrolling table can keep the height measured while the tab was hidden.
+	# Let the tab scroll a content-sized table, including its bottom padding.
+	$page              = New-UiPage 'About'
+	$tab               = $page.Parent
+	$page.Padding      = $tab.Padding
+	$tab.Padding       = [Windows.Forms.Padding]::Empty
+	$tab.AutoScroll    = $true
+	$page.AutoScroll   = $false
+	$page.AutoSize     = $true
+	$page.AutoSizeMode = 'GrowAndShrink'
+	$page.Dock         = 'Top'
+	$tab.Add_SizeChanged({
+		param($sender, $eventArgs)
+
+		# Adding a scrollbar can wrap a line after WinForms measured the extent.
+		if ( $sender.VerticalScroll.Visible -and $sender.DisplayRectangle.Height -ne $sender.Controls[0].Height ) {
+			$sender.PerformLayout()
+		}
+	})
+
 	$exe     = Join-Path (Split-Path -Parent $PSScriptRoot) 'AgentsWSL.exe'
 	$version = if ( [IO.File]::Exists($exe) ) {
 		[Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductVersion
@@ -128,6 +147,4 @@ function New-UiAboutPage {
 	$updateArt = { Set-UiAboutTheme ($script:uiThemeMode -eq 'Dark') }
 	$script:form.Add_Shown($updateArt)
 	$script:form.Add_MonitorMetricsChanged($updateArt)
-	[void]$page.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent', 100))
-	$page.RowCount = $page.RowStyles.Count
 }

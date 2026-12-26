@@ -4,6 +4,7 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 $windows = Join-Path $PSScriptRoot '..\windows'
 $sources = @(foreach ( $file in 'AgentsWSL.FolderGrid.cs', 'AgentsWSL.Theme.cs' ) { Join-Path $windows $file })
 $sources += Join-Path $PSScriptRoot 'AgentsWSL.TestMonitor.cs'
+$sources += Join-Path $PSScriptRoot 'AgentsWSL.TestForm.cs'
 Add-Type -Path $sources -ReferencedAssemblies 'System.Windows.Forms.dll','System.Drawing.dll','System.dll','Accessibility.dll'
 . (Join-Path $PSScriptRoot '..\app\AgentsWSL.Window.ps1')
 . (Join-Path $PSScriptRoot '..\app\AgentsWSL.GitPolicy.ps1')
@@ -25,7 +26,7 @@ function Set-UiSettingsLayout ( $Dialog, $WorkingArea ) {
 
 $script:uiFont = [Drawing.SystemFonts]::MessageBoxFont
 $script:config = @{ RestrictGitCommands = $true }
-$dialog        = [AgentsWSL.MonitorAwareForm]::new()
+$dialog        = [AgentsTestForm]::new()
 
 try {
 	$dialog.TopLevel = $false
@@ -60,7 +61,7 @@ try {
 			}
 
 			if ( $script:narrowed -or $viewport.VerticalScroll.Visible -or $viewport.HorizontalScroll.Visible ) {
-				throw "The $($rule.Name) disclosure briefly needed a scrollbar at $dpi DPI."
+				throw "The $($rule.Name) disclosure needed a scrollbar at $dpi DPI. Dialog $($dialog.Size), viewport $($viewport.ClientSize), content $($viewport.DisplayRectangle)."
 			}
 		}
 	}

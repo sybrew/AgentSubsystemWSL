@@ -4,6 +4,7 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 $windows = Join-Path $PSScriptRoot '..\windows'
 $sources = @(foreach ( $file in 'AgentsWSL.FolderGrid.cs', 'AgentsWSL.Theme.cs' ) { Join-Path $windows $file })
 $sources += Join-Path $PSScriptRoot 'AgentsWSL.TestMonitor.cs'
+$sources += Join-Path $PSScriptRoot 'AgentsWSL.TestForm.cs'
 Add-Type -Path $sources -ReferencedAssemblies 'System.Windows.Forms.dll','System.Drawing.dll','System.dll','Accessibility.dll'
 . (Join-Path $PSScriptRoot '..\app\AgentsWSL.Window.ps1')
 
@@ -36,7 +37,7 @@ $script:protectionState = 'Ready'
 $script:iconLookups = 0
 $script:tabs = [AgentsWSL.ThemeTabControl]::new()
 $script:tabs.Dock = 'Fill'
-$form = [AgentsWSL.MonitorAwareForm]::new()
+$form = [AgentsTestForm]::new()
 
 function Get-HomeLayout {
 
@@ -66,7 +67,12 @@ try {
 	})
 	$claude = $script:homeAppTiles | Where-Object { $_.Launch.Tag.Command -eq 'ssh:claude' }
 	foreach ( $dpi in 96, 120, 144, 192, 96 ) {
-		[AgentsTestMonitor]::MoveDialog( $form, $form.MonitorDpi, $dpi )
+		$target = [Drawing.Size]::new( 900 * $dpi / 96, 720 * $dpi / 96 )
+		[AgentsTestMonitor]::Change( $form.Handle, $dpi, 0, 0, $target.Width, $target.Height )
+		[Windows.Forms.Application]::DoEvents()
+		if ( $form.ClientSize -ne $target ) {
+			throw "Expected Home to occupy $target at $dpi DPI. Got $($form.ClientSize)."
+		}
 		[AgentsWSL.AppTheme]::Apply( $form, ($dpi -in 120, 192) )
 		[Windows.Forms.Application]::DoEvents()
 		$handle = $claude.Launch.Handle

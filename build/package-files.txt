@@ -122,6 +122,7 @@ Setup.ps1
 setup/Enable-AgentsSSH.ps1
 setup/Enable-AntigravitySSH.ps1
 setup/Install-Task.ps1
+tests/AgentsWSL.AboutLayout.Tests.ps1
 tests/AgentsWSL.AgentPermissions.Tests.ps1
 tests/AgentsWSL.AntigravityServer.Tests.py
 tests/AgentsWSL.Apply.Tests.ps1
@@ -178,6 +179,7 @@ tests/AgentsWSL.StatusRow.Tests.ps1
 tests/AgentsWSL.TabNavigation.Tests.ps1
 tests/AgentsWSL.Telemetry.Tests.ps1
 tests/AgentsWSL.Telemetry.Tests.py
+tests/AgentsWSL.TestForm.cs
 tests/AgentsWSL.TestMonitor.cs
 tests/AgentsWSL.Tests.ps1
 tests/AgentsWSL.UiTests.ps1

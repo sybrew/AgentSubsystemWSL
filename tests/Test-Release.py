@@ -113,7 +113,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(background, suites('-SkipWsl'))
         self.assertIn('AgentsWSL.Updates.Tests.ps1', background)
         self.assertIn('AgentsWSL.ResourceCharts.Tests.ps1', background)
-        self.assertIn('AgentsWSL.InstructionsWindow.Tests.ps1', background)
+        for layout in ('InstructionsWindow', 'HomeLayout', 'AboutLayout'):
+            self.assertIn(f'AgentsWSL.{layout}.Tests.ps1', background)
         self.assertTrue(background.isdisjoint(desktop))
         self.assertEqual(background | desktop, complete)
         workflow = (package.ROOT / '.github/workflows/release.yml').read_text('utf-8')
@@ -253,6 +254,12 @@ class ReleaseTests(unittest.TestCase):
                             self.assertIn(link, archive.namelist())
                 self.assertTrue({'Setup.cmd', 'AgentsWSL.exe', 'windows/Shortcut.cs', 'guest/git-gate.c'} <= files)
                 self.assertTrue({'tests/Test-Release.py', 'tests/offline.py', '.github/workflows/release.yml'} <= sources)
+                for fixture in (
+                    'TestForm.cs', 'TestMonitor.cs', 'InstructionsWindow.Tests.ps1',
+                    'HomeLayout.Tests.ps1', 'AboutLayout.Tests.ps1',
+                ):
+                    self.assertIn(f'tests/AgentsWSL.{fixture}', sources)
+                    self.assertNotIn(f'tests/AgentsWSL.{fixture}', files)
                 self.assertIn('build/install.py', sources)
                 self.assertNotIn('build/install.py', files)
                 self.assertIn('.github/FUNDING.yml', sources)

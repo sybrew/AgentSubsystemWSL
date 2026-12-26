@@ -12,6 +12,7 @@ $engine                = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v
 $failed                = New-Object System.Collections.Generic.List[string]
 $suites                = @(
 	@{ Name = 'Application icons'; Desktop = $false; File = 'AgentsWSL.Icons.Tests.ps1'; Args = @() }
+	@{ Name = 'About layout'; Desktop = $false; File = 'AgentsWSL.AboutLayout.Tests.ps1'; Args = @() }
 	@{ Name = 'Instructions layout'; Desktop = $false; File = 'AgentsWSL.InstructionsWindow.Tests.ps1'; Args = @() }
 	@{ Name = 'Windows Forms'; Desktop = $true; File = '..\AgentsWSL.ps1'; Args = @('-SelfTest') }
 	@{ Name = 'Tab navigation and paint'; Desktop = $true; File = 'AgentsWSL.TabNavigation.Tests.ps1'; Args = @() }

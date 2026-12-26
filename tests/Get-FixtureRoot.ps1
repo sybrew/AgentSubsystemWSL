@@ -1,7 +1,9 @@
 # Tests that create ordinary projects or profiles need a physical parent.
-# Resolve only the runner's temp directory, never a path under test.
+# Resolve the runner's temp directory or an explicit test-owned substitute.
+param( [string] $TemporaryDirectory = [IO.Path]::GetTempPath() )
+
 $ErrorActionPreference = 'Stop'
-$root = [IO.DirectoryInfo]::new( [IO.Path]::GetTempPath() )
+$root = [IO.DirectoryInfo]::new( $TemporaryDirectory )
 
 # Avoid compiling the native helper on the usual, unredirected path.
 for ( $part = $root; $null -ne $part; $part = $part.Parent ) {

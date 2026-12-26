@@ -54,7 +54,9 @@ def build_release(tag, output, explorer_package=None):
     ps_environment = {key: value for key, value in os.environ.items() if key.upper() != 'PSMODULEPATH'}
 
     with tempfile.TemporaryDirectory(prefix='agentswsl-release-') as temp:
-        stage = Path(temp)
+        # Windows Installer can reject an otherwise valid MSI with 1620
+        # when its source is reached through a temporary directory junction.
+        stage = Path(temp).resolve(strict=True)
         downloads = stage / 'release'
         downloads.mkdir()
         stem = f'AgentSubSystem-{version}-windows-x64'
