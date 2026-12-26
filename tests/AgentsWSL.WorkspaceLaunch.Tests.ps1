@@ -116,7 +116,7 @@ try {
 		[IO.File]::Copy((Join-Path $source $file), $copy)
 	}
 	foreach ( $module in 'Portable', 'Policy', 'Volume', 'Apps', 'Workspaces', 'AgentPermissions', 'WorkspacePower', 'EditorWorker', 'AppLauncher', 'Apply',
-		'Wsl', 'Software', 'Updates', 'GitPolicy', 'SshKeys', 'SshEditors', 'NativeIDE', 'SshCodex', 'CodexPreferences' ) {
+		'Wsl', 'Software', 'Updates', 'GitPolicy', 'ExclusionBridge', 'SshKeys', 'SshEditors', 'NativeIDE', 'SshCodex', 'CodexPreferences' ) {
 		$name = "AgentsWSL.$module.ps1"
 		[IO.File]::Copy((Join-Path $source "app\$name"), (Join-Path $appDir $name))
 	}

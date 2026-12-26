@@ -189,10 +189,11 @@ Initialize-AgentsConfig -LegacyConfig $LegacyConfig -RefreshSoftware -UpgradeVol
 if ( $Repair ) {
 	$current = Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)
 
-	# The gate belongs to the registered distro, independently of its latest folder check.
+	# Guest guardrails belong to the registered distro, independently of its latest folder check.
 	if ( [IO.File]::Exists((Get-AgentsOwnerPath)) ) {
 		$owner = Get-AgentsOwner $current
 		Repair-AgentsGitGate $owner -SyncInstructions
+		Install-AgentsCodexThreadPolicy $owner
 	}
 
 	if ( Test-AgentsLaunchPolicy $current ) {
@@ -210,6 +211,7 @@ if ( $Repair ) {
 		try {
 			$registration = [guid]$owner.Id
 			Invoke-AgentsGuest ownership @($owner.Token) -RegistrationId $registration
+			Repair-AgentsExclusions $owner
 			Invoke-WslRoot (New-SoftwareBash $current -RuntimesOnly) -RegistrationId $registration -TimeoutSeconds 900
 		} finally {
 			$worker.ReleaseMutex()

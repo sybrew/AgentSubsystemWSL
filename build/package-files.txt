@@ -21,6 +21,8 @@ app/AgentsWSL.Apps.ps1
 app/AgentsWSL.CodexPreferences.ps1
 app/AgentsWSL.Diagnostics.ps1
 app/AgentsWSL.EditorTarget.ps1
+app/AgentsWSL.ExclusionBridge.ps1
+app/AgentsWSL.Exclusions.ps1
 app/AgentsWSL.EditorWorker.ps1
 app/AgentsWSL.ExplorerLaunch.ps1
 app/AgentsWSL.ExplorerMenu.ps1
@@ -94,6 +96,7 @@ docs/Verification.md
 guest/activate-agent-update.py
 guest/app-inventory.py
 guest/check-folders.py
+guest/codex-thread-policy.py
 guest/clipboard.sh
 guest/desktop-update.py
 guest/git-gate.c
@@ -108,7 +111,9 @@ guest/native-ssh-guest.sh
 guest/provider-settings.py
 guest/provision-guest.sh
 guest/repair-agent-profile.py
+guest/repair-exclusions.py
 guest/resource-telemetry.py
+guest/watch-exclusions.py
 guest/workspace.py
 LICENSE
 README.md
@@ -122,10 +127,19 @@ tests/AgentsWSL.AntigravityServer.Tests.py
 tests/AgentsWSL.Apply.Tests.ps1
 tests/AgentsWSL.Apps.Tests.ps1
 tests/AgentsWSL.ClaudeInstall.Tests.py
+tests/AgentsWSL.ClientAccess.Tests.ps1
 tests/AgentsWSL.DesktopUpdate.Tests.py
 tests/AgentsWSL.CodexPreferences.Tests.ps1
+tests/AgentsWSL.CodexThreadPolicy.Tests.py
 tests/AgentsWSL.Diagnostics.Tests.ps1
 tests/AgentsWSL.EditorTarget.Tests.ps1
+tests/AgentsWSL.ExclusionBridge.Tests.ps1
+tests/AgentsWSL.ExclusionCache.Tests.ps1
+tests/AgentsWSL.ExclusionIndex.Tests.ps1
+tests/AgentsWSL.ExclusionRepair.Tests.py
+tests/AgentsWSL.Exclusions.Tests.ps1
+tests/AgentsWSL.Exclusions.Tests.py
+tests/AgentsWSL.ExclusionWatcher.Tests.ps1
 tests/AgentsWSL.ExplorerLaunch.Tests.ps1
 tests/AgentsWSL.ExplorerMenu.Tests.ps1
 tests/AgentsWSL.ExplorerShareDialog.Tests.ps1
@@ -137,6 +151,7 @@ tests/AgentsWSL.GitPolicy.Tests.ps1
 tests/AgentsWSL.GitPolicy.Tests.py
 tests/AgentsWSL.Headless.Tests.ps1
 tests/AgentsWSL.Headless.Tests.py
+tests/AgentsWSL.HomeLayout.Tests.ps1
 tests/AgentsWSL.HomePowerMenu.Tests.ps1
 tests/AgentsWSL.HomeProfile.Tests.py
 tests/AgentsWSL.HomeVisibility.Tests.ps1
@@ -182,6 +197,8 @@ tests/Get-FixtureRoot.ps1
 tests/offline.py
 tests/policy-recorder.c
 tests/Test-DisposableDistro.ps1
+tests/Test-ExclusionEvents.ps1
+tests/Test-ExclusionEvents.sh
 tests/Test-ExplorerCommands.py
 tests/Test-ExplorerPackage.py
 tests/Test-InstalledAgentInstructions.py
@@ -197,6 +214,9 @@ tests/Test-ReleaseDraft.py
 tests/Test-ReleaseWorkflow.py
 windows/AgentsWSL-OpenSSH.cs
 windows/AgentsWSL.CodexPreferences.cs
+windows/AgentsWSL.ExclusionCache.cs
+windows/AgentsWSL.ExclusionIndex.cs
+windows/AgentsWSL.ExclusionWatcher.cs
 windows/AgentsWSL.ExplorerMenus.cs
 windows/AgentsWSL.ExplorerProgress.cs
 windows/AgentsWSL.FolderDialog.cs

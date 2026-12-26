@@ -7,6 +7,25 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 umask 022
 
+ubuntu_package_spec() {
+
+	# Keep installed security updates within the pinned Ubuntu revision series.
+	# APT needs the same exact version for the offline check and any repair.
+	local spec=$1 name=${1%%=*} pin=${1#*=} status actual
+
+	if [[ "$pin" =~ ubuntu[0-9.]*\.[0-9]+$ ]] &&
+		status=$(dpkg-query -W -f='${Status} ${Version}' "$name" 2>/dev/null) &&
+		[[ "$status" == 'install ok installed '* || "$status" == 'hold ok installed '* ]]; then
+		actual=${status##* }
+
+		if [[ "${actual%.*}" == "${pin%.*}" && "${actual##*.}" =~ ^[0-9]+$ ]] &&
+			dpkg --compare-versions "$actual" gt "$pin"; then
+			spec="$name=$actual"
+		fi
+	fi
+	printf '%s\n' "$spec"
+}
+
 packages_installed() {
 
 	local spec status audit
@@ -79,7 +98,11 @@ EOF
 	# Keep the solver offline by giving it no sources, lists or index caches.
 	local_apt=("${common[@]}" -o "Dir::Etc::sourcelist=$temp/empty.list"
 		-o "Dir::State::lists=$temp/empty" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= --no-remove)
-	local packages=(gcc libc6-dev coreutils systemd util-linux xz-utils "$@")
+	local spec packages=(gcc libc6-dev coreutils systemd util-linux xz-utils)
+
+	for spec in "$@"; do
+		packages+=("$(ubuntu_package_spec "$spec")")
+	done
 
 	if packages_installed "${packages[@]}" && resolves_locally "${packages[@]}"; then
 		echo 'Ubuntu dependencies verified locally.'

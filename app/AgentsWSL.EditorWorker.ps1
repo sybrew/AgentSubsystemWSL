@@ -38,6 +38,7 @@ try {
 		if ( -not $locked ) { throw 'Another app is still opening this workspace. Try again.' }
 	}
 	$config = Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)
+	if ( -not $sync -and -not $Terminal ) { Assert-AgentsSshAllowed $config $App }
 
 	$changed = 'Folder access changed. Check Folder access and try again.'
 	if ( $PolicyHash -ne (Get-AgentsPolicyHash $config) ) { throw $changed }
@@ -74,6 +75,7 @@ try {
 			# Grok reads its sandbox file from a folder root. The sibling
 			# multi-root document opens the original projects instead.
 			$asFolder = $App -ceq 'grok-build' -and $launch.Hint -ceq 'folder'
+			Assert-AgentsSshAllowed (Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)) $App
 			Invoke-AgentsEditorLaunch $App $config $workspace -NamedWorkspace:(-not $asFolder)
 		}
 	} elseif ( $Terminal -or $config['ActiveWorkspace'] ) {
@@ -86,6 +88,7 @@ try {
 				Initialize-AgentsDefaultEditor $config $App $PolicyHash -OpenAnyway:$OpenAnyway
 			}
 		}
+		Assert-AgentsSshAllowed (Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)) $App
 		Invoke-AgentsEditorLaunch $App $config $workspace
 	}
 } catch {

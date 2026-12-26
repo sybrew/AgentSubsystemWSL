@@ -39,6 +39,15 @@ function Update-UiHomeAvailability {
 	foreach ( $tile in $script:homeAppTiles ) {
 		$app                     = $tile.Launch.Tag
 		$profileIssue            = $script:homeProfileIssues[[string]$app.Command]
+
+		if ( $app.Section -ceq 'IDE over SSH' -and -not (Test-AgentsSshAllowed $script:config ($app.Command -creplace '^ssh:', '')) ) {
+			$tile.Launch.Enabled               = $false
+			$tile.Launch.IsLaunching           = $false
+			$tile.Launch.AccessibleDescription = 'SSH access is off in Restrictions.'
+			$tile.Card.SetContent( 'Off in Restrictions', $false )
+			$tile.Card.SetDetail( '' )
+			continue
+		}
 		$waitable                = $idle -or ($Ready -and $app.Section -eq 'IDE over SSH' -and $script:protectionState -eq 'Checking')
 		$available               = $true -eq $app.Available -or ($idle -and $null -eq $app.Available)
 		$pending                 = $script:pendingSshLaunches.ContainsKey([string]$app.Command) -or $script:editorLaunchJobs.ContainsKey([string]$app.Command)
@@ -264,18 +273,28 @@ function New-UiHomeTile {
 function Refresh-UiHomeApps {
 	param([switch]$RefreshIcons)
 
+	$viewport = $script:homeAppGrid.Parent
+	$viewport.BeginUpdate()
+
+	try {
+		$catalog = @(Get-UiHomeApps)
+		Set-UiHomeTiles $catalog -RefreshIcons:$RefreshIcons
+		Update-UiHomeAvailability $script:homeReady
+	} finally {
+		$viewport.EndUpdate()
+	}
+	Update-UiExplorerMenu $catalog
+}
+
+function Set-UiHomeTiles ( $Catalog, [switch] $RefreshIcons ) {
+
 	Update-UiWorkspaceSelector
 	$showMissing                    = $script:config['ShowMissingApps'] -ne $false
 	$script:showMissingApps.Checked = $showMissing
-	$catalog                        = @(Get-UiHomeApps)
 	# The built-in Shell uses an empty command. Keep it last as new launchers are added.
-	$apps = @($catalog | Where-Object { $showMissing -or -not $_.Missing } |
-		Sort-Object { -not $_.Command }, { $_.Name }, { $_.Command })
-	$existing = @{}
-
-	foreach ( $tile in $script:homeAppTiles ) {
-		$existing[[string]$tile.Launch.Tag.Command] = $tile
-	}
+	$apps = @($Catalog | Sort-Object { -not $_.Command }, { $_.Name }, { $_.Command })
+	$existing = $script:homeTileCache.Clone()
+	$next = @{}
 	$groups = @{}
 
 	foreach ( $key in $script:homeSections.Keys ) {
@@ -284,6 +303,7 @@ function Refresh-UiHomeApps {
 	$tiles = @(foreach ( $app in $apps ) {
 		$key  = [string]$app.Command
 		$tile = $existing[$key]
+		$show = $showMissing -or -not $app.Missing
 
 		if ( $tile -and $tile.Launch.Tag.Kind -ceq $app.Kind -and $tile.Launch.Tag.Name -ceq $app.Name ) {
 			$existing.Remove($key)
@@ -291,14 +311,17 @@ function Refresh-UiHomeApps {
 			if ( $RefreshIcons ) {
 				Set-UiHomeIcon $tile.Launch $app
 			}
-		} else {
+		} elseif ( $show ) {
 			$tile = New-UiHomeTile $app
 
 			if ( $script:uiThemeMode ) {
 				[AgentsWSL.AppTheme]::Apply($tile.Container, ($script:uiThemeMode -eq 'Dark'))
 			}
-		}
+		} else { continue }
 		$tile.Launch.Tag = $app
+		$next[$key] = $tile
+		if ( -not $show ) { continue }
+
 		$groups[$app.Section].Add($tile.Container)
 		$tile
 	})
@@ -330,40 +353,26 @@ function Refresh-UiHomeApps {
 				}
 			}
 		}
-		$script:homeAppGrid.SuspendLayout()
 
 		foreach ( $key in $changed ) {
-			$script:homeSections[$key].SuspendLayout()
-		}
-
-		try {
-			foreach ( $key in $changed ) {
-				$section = $script:homeSections[$key]
-				$section.SetTiles($groups[$key].ToArray())
-				$section.Visible = $groups[$key].Count -gt 0
-			}
-
-			foreach ( $old in $existing.Values ) {
-				$old.Container.Dispose()
-			}
-		} finally {
-			foreach ( $key in $changed ) {
-				$script:homeSections[$key].ResumeLayout($true)
-			}
-			$script:homeAppGrid.ResumeLayout($true)
+			$section = $script:homeSections[$key]
+			$section.SetTiles($groups[$key].ToArray())
+			$section.Visible = $groups[$key].Count -gt 0
 		}
 
 		if ( $focused -and -not $focused.Focused ) {
-			if ( $focused.IsDisposed ) {
+			if ( -not $focused.CanFocus ) {
 				[void]$script:showMissingApps.Focus()
 			} else {
 				[void]$focused.Focus()
 			}
 		}
 	}
+	# Only retire a control if its app actually left the catalog. Filtered
+	# launchers stay in the viewport, hidden and excluded from layout.
+	foreach ( $old in $existing.Values ) { $old.Container.Dispose() }
+	$script:homeTileCache = $next
 	$script:homeAppTiles = $tiles
-	Update-UiExplorerMenu $catalog
-	Update-UiHomeAvailability $script:homeReady
 }
 
 function Set-UiHomeDialogTheme ([bool]$Dark) {
@@ -961,10 +970,9 @@ function New-UiHomePage {
 	$page = New-UiPage 'Home'
 	Add-UiLine $page (New-UiHomeToolbar)
 	Add-UiLine $page (New-UiWorkspaceSelector)
-	$scroll              = New-Object Windows.Forms.Panel
+	$scroll              = New-Object AgentsWSL.HomeLauncherViewport
 	$scroll.Dock         = 'Fill'
-	$scroll.AutoScroll   = $true
-	$grid                = New-Object AgentsWSL.HomeLauncherGrid
+	$grid                = $scroll.Grid
 	$grid.ColumnCount    = 1
 	$grid.Dock           = 'Top'
 	$grid.AutoSize       = $true
@@ -997,9 +1005,9 @@ function New-UiHomePage {
 		Add-UiLine $grid $section
 		$script:homeSections[$kind] = $section
 	}
-	$scroll.Controls.Add($grid)
 	Add-UiLine $page $scroll -Fill
 	$script:homeAppGrid  = $grid
 	$script:homeAppTiles = @()
+	$script:homeTileCache = @{}
 	Refresh-UiHomeApps
 }

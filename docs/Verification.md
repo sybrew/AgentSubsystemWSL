@@ -20,6 +20,12 @@ powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\tests\AgentsWSL.T
 
 The default run leaves tests that can take keyboard focus **pending**. Append `-ListOnly` to preview the selection, `-MaxParallel 2` to leave more resources available, or `-MaxParallel 1` to troubleshoot sequentially.
 
+The Home fixture counts layout passes when switching tabs, showing missing apps and repainting. Check that repeated toggles reuse unchanged tiles and icons, and that narrow windows still scroll.
+
+The Windows client fixtures use temporary settings, fake editor paths and an off-screen panel. Check that disabling a connection stops a queued launch, Explorer sharing, remote editor handoff and a reconnect during verification. Ordinary Windows links and the Linux CLI should still work. Editor tests check profile settings and launch arguments without opening signed-in clients. Verify that both editor restrictions start off, work independently and preserve user preferences when turned off again.
+
+Test Codex tool coverage with an isolated home, a disposable guest policy and a local mock server. Use invented thread IDs and a stub desktop tool that records dispatch. Exercise direct and Code Mode calls. A blocked request must never reach the stub, while an unrelated tool must still work. Turn on chat reads and request `includeOutputs=true`. The stub must receive `false`. Check that listing and changes remain blocked and that turning off reads works on the next call. Do not query personal chat history. Repeat this check when updating the client or its remote server.
+
 With Python 3.11 or later on Windows, the driver retries skipped Python checks in the verified `agents` distribution. This can start WSL. Use `-SkipWsl` to keep the run on Windows. If the managed distribution is absent, Linux checks stay pending. A failed ownership check, a failed Linux test or another skip in WSL fails the run.
 
 The driver streams only the required test files and dependencies into temporary Linux directories. Ordinary tests run as `agent`. Only the credential and mountpoint ownership fixtures run as Linux root, in a separate copy. They use inert executables and temporary directories. The driver never selects another distribution or installs dependencies.
@@ -36,7 +42,7 @@ To check the classic menu on an installed copy, enable an app in **Home → Fold
 
 On a disposable installation, enable **Shell** and an enrolled SSH editor. Right-click a new test folder, choose the Shell command, and cancel. Check that the folder list is unchanged. Repeat and accept **Read-only**. In the shell, check the working directory with `pwd` and confirm that `touch example.txt` reports a read-only file system. For a second test folder, choose the SSH editor and **Read-write**, then save a new file and check that it appears in Explorer. Reopen either folder from its context menu and confirm it opens directly with the same access.
 
-On Linux, run `python3 -IB tests/AgentsWSL.Installer.Tests.py` to exercise cached setup, package repair and download failures. The tests use temporary files and stand-ins for the package manager and network.
+The offline driver includes the Linux installer fixtures. To run them separately on Linux, use `python3 -IB tests/AgentsWSL.Installer.Tests.py`. They exercise cached setup, newer Ubuntu patches, package repair and download failures with temporary files and stand-ins for the package manager and network.
 
 Run `python3 -IB tests/AgentsWSL.GitPolicy.Tests.py` as an ordinary Linux user, then run `sudo python3 -IB tests/AgentsWSL.GitPolicy.Tests.py GateCredentialTests`. The latter uses a temporary directory on a Linux filesystem with set-ID support. An inert executable reports the credentials it receives when the restriction is enabled and after a simulated package upgrade. Neither test runs Git or changes the system installation.
 
@@ -58,6 +64,16 @@ In [the UI tests](../tests/AgentsWSL.UiTests.ps1), call `Assert-UiDialogLayout $
 Review the changed screen visually as well. If it appears in the README, follow the [screenshot refresh steps](#offline-checks).
 
 ## Live folder changes
+
+The background tests cover native filename discovery, NTFS journal replay, offline and replaced folders, corrupt indexes, the Windows request checks, and guest upgrade rollback. Journal replay uses synthetic records even on drives without an accessible journal.
+
+To test filename notifications, run `.\tests\Test-ExclusionEvents.ps1` with the managed distro already running. The test uses a temporary Windows directory and a private Linux mount namespace. It checks Windows and Linux creates and renames, moved directories, read-only shares and recovery after missed notifications. The fixture substitutes the top-level mount inventory and counts actual tree walks. Five healthy timer checks should call `find` zero times. Add `-MeasureIdle` to include one 70-second interval and measure the listener process alone.
+
+The same test replays a batch of file and directory exclusions. It checks that Linux keeps one read-only mask per target, the agent can still use ordinary files, and Windows retains the original contents. On kernels with detached mount support, applying the batch should start no external mount commands.
+
+The fixture then adds a directory while the listener is disconnected. On reconnect, Windows can use the NTFS journal to discover the new name. The guest must cover it before returning to idle. The test advances the audit deadline in its private namespace and checks that Windows performs a full scan even with a valid index.
+
+The same fixture mounts the test folder three times in private staging. It verifies the masks as `agent` after the initial scan, after an unchanged remount and after a file is created in Linux. Each pass checks a Windows junction and a WSL symbolic link without following either target. On NTFS with a readable change journal, expect `scan`, `cache` and `journal` in order. A fresh scan is valid when the journal cannot establish continuity.
 
 On Windows, run `.\tests\Test-DisposableDistro.ps1 -FixtureParent <local-NTFS-folder> -LateDrive` using a folder on the Windows system drive. The test assigns a free drive letter to two temporary directories in turn. It verifies that the replacement cannot inherit either share or the inbox and that the original folders return in the same Linux session. It also checks a normal WSL launch before and after a managed launch using a harmless test variable. A second boot checks saved paths with the other folder offline. The test removes its drive mapping and disposable distro. To reuse a downloaded Ubuntu image, pass `-CachedRootfs <archive>`. Setup checks the image against the release's pinned digest.
 

@@ -8,12 +8,21 @@ trap 'status=$?; printf "Secret masking failed at line %s (exit %s).\n" "$LINENO
 umask 077
 state=/var/lib/agentswsl
 receipt=/run/agentswsl-mask-ready
+watch=/usr/local/sbin/agentswsl-watch-exclusions
+epoch=-
 reader=(find)
 tick=(-true)
 stage_limit=
+index_mode=
 
 policy_signature() {
-	sha256sum /etc/fstab /etc/agentswsl-hide-roots /etc/agentswsl-hidden-globs /usr/local/sbin/agentswsl-hide-secrets /usr/local/sbin/agentswsl-check-folders | sha256sum | cut -d' ' -f1
+
+	local -a files=(/etc/fstab /etc/agentswsl-hide-roots /etc/agentswsl-hidden-globs
+		/usr/local/sbin/agentswsl-hide-secrets /usr/local/sbin/agentswsl-check-folders)
+
+	# Live folder upgrades can precede installation of the watch helper.
+	if [[ -f "$watch" ]]; then files+=("$watch"); fi
+	sha256sum "${files[@]}" | sha256sum | cut -d' ' -f1
 }
 
 if [[ $# -eq 1 && "$1" == --signature ]]; then
@@ -28,6 +37,8 @@ fi
 
 if [[ $# -eq 0 ]]; then
 	ready=$receipt
+	# Force a full audit unless a live listener can cover journal replay.
+	index_mode=--index-fresh
 	exec 8>/run/agentswsl-refresh.lock
 	flock -x 8
 	exec 6>/run/agentswsl-scoped-refresh.lock
@@ -41,12 +52,14 @@ elif [[ $# -eq 2 && "$1" == --stage && "$2" =~ ^/run/agentswsl-add\.[a-zA-Z0-9_-
 	   $(stat -c '%u:%a' -- "${parent%/*}") == 0:700 ]]
 	ready=
 	roots=("$2")
+	index_mode=--index
 	mapfile -t globs < /etc/agentswsl-hidden-globs
 	stage_limit=${AGENTSWSL_BOOT_READERS:-}
 
 	# Only private staging opts into numeric progress. No entry names cross
 	# this pipe, and every reader writes its matches to a separate file.
 	if [[ ${AGENTSWSL_SCAN_PROGRESS:-} == 1 ]]; then
+		index_mode=--index-progress
 		stage_limit=${stage_limit:-${AGENTSWSL_SCAN_READERS:-}}
 		# Flush small batches on slow shares without a write per file.
 		reader=(stdbuf -o256 find)
@@ -83,6 +96,15 @@ if [[ -n "$ready" ]]; then
 	prechecked=
 
 	if [[ ! -s "$ready" || $(cat "$ready") != "$signature" ]]; then rm -f -- "$ready"; fi
+	if [[ ! -s "$ready" ]]; then index_mode=--index; fi
+
+	# Record coverage before private staging starts. A listener that joins
+	# mid-scan needs a catch-up pass for changes made before it attached.
+	if [[ ! -s "$ready" && -f "$watch" && -s /etc/agentswsl-hidden-globs ]]; then
+		epoch=$(/usr/bin/python3 -IB "$watch" --begin "$signature" </dev/null) || epoch=-
+		epoch=${epoch#replay:}
+	fi
+
 	if [[ ! -s "$ready" ]] && grep -q ',noauto 0 0$' /etc/fstab; then
 		# The helper inherits the publication lock. It scans available shares
 		# before exposing them, and returns their names for this pass only.
@@ -101,7 +123,22 @@ if [[ -n "$ready" ]]; then
 	mapfile -t globs < /etc/agentswsl-hidden-globs
 	# A refresh of a verified policy can run alongside staging an additional
 	# share. Its roots are fixed above; it must not replace the new receipt.
-	if [[ -s "$ready" ]]; then flock -u 9; fi
+	if [[ -s "$ready" ]]; then
+		flock -u 9
+
+		# The timer still verifies the actual mounts. Skip tree enumeration
+		# only with an uninterrupted, reconciled Windows listener.
+		if [[ -f "$watch" && -z "$prechecked" ]]; then
+			epoch=$(/usr/bin/python3 -IB "$watch" --begin "$signature" <<<"$pending") || epoch=-
+			if [[ "$epoch" == current ]]; then exit 0; fi
+			# Each index must still prove continuity, including after a
+			# listener change. A bare epoch requires fresh enumeration.
+			if [[ "$epoch" =~ ^replay:[0-9a-f]{32}$ ]]; then
+				epoch=${epoch#replay:}
+				index_mode=--index
+			fi
+		fi
+	fi
 fi
 
 if [[ ! -e "$state/empty" ]]; then install -m 000 /dev/null "$state/empty"; fi
@@ -140,9 +177,13 @@ collect_matches() {
 	local root=$1 readers
 	local -a selection=('(' "${patterns[@]}" ')' -prune)
 	# A protected root itself is covered as one entry.
+	root_match=
 	"${reader[@]}" "$root" -maxdepth 0 "${selection[@]}" -fprint0 "$matches" "${tick[@]}"
 
-	if [[ -s "$matches" ]]; then return; fi
+	if [[ -s "$matches" ]]; then
+		root_match=1
+		return
+	fi
 
 	readers=$(reader_limit)
 
@@ -234,7 +275,34 @@ for root in "${roots[@]}"; do
 	mountpoint -q -- "$root" || { echo "An approved host folder failed to mount." >&2; exit 1; }
 
 	(( ${#patterns[@]} )) || continue
+	# Probes always run their own synthetic policy. A missing broker, stale
+	# reply or unsupported mount falls back to the existing Linux walk.
+	if [[ -n "$index_mode" && -f "$watch" ]]; then
+		if /usr/bin/python3 -IB "$watch" "$index_mode" "$root" "${stage_limit:-0}" 2>/dev/null; then
+			if [[ -n "$ready" ]]; then exec 7>&-; fi
+			continue
+		elif [[ $? == 78 ]]; then
+			echo "Could not verify the exclusion masks." >&2
+			exit 1
+		fi
+	fi
 	collect_matches "$root"
+
+	# Reuse descriptor-based masking after guest discovery. A previous watch
+	# helper returns 2 for unknown modes. Never retry a failed mask by path.
+	if [[ -n "$index_mode" && -f "$watch" && -s "$matches" && -z "$root_match" ]]; then
+		if /usr/bin/python3 -IB "$watch" --mask-list "$root" "${stage_limit:-0}" < "$matches"; then
+			if [[ -n "$ready" ]]; then exec 7>&-; fi
+			continue
+		elif [[ $? != 2 ]]; then
+			exit 1
+		fi
+	fi
+
+	if [[ -n "$ready" ]]; then
+		exec 5>/run/agentswsl-cover.lock
+		flock -x 5
+	fi
 
 	while IFS= read -r -d '' target; do
 		if [[ -L "$target" ]]; then echo "A protected name resolves to a symbolic link." >&2; exit 1; fi
@@ -248,7 +316,7 @@ for root in "${roots[@]}"; do
 		fi
 		mount -o remount,bind,ro,nosuid,nodev,noexec -- "$target"
 	done < "$matches"
-	if [[ -n "$ready" ]]; then exec 7>&-; fi
+	if [[ -n "$ready" ]]; then exec 5>&- 7>&-; fi
 done
 
 if [[ -n "$ready" ]]; then
@@ -256,4 +324,8 @@ if [[ -n "$ready" ]]; then
 	if [[ $(policy_signature) != "$signature" ]]; then exit 0; fi
 	printf '%s\n' "$signature" >"$scratch/receipt"
 	mv -fT -- "$scratch/receipt" "$ready"
+
+	if [[ "$epoch" =~ ^[0-9a-f]{32}$ ]]; then
+		/usr/bin/python3 -IB "$watch" --finish "$signature" "$epoch" "$index_mode" <<<"$pending" || :
+	fi
 fi

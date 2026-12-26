@@ -7,6 +7,7 @@ Set-StrictMode -Version 2.0
 . (Join-Path $PSScriptRoot 'AgentsWSL.Policy.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.Software.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.GitPolicy.ps1')
+. (Join-Path $PSScriptRoot 'AgentsWSL.ExclusionBridge.ps1')
 $script:mountProgressChanged = $null
 $script:mountRestarted       = $false
 
@@ -32,6 +33,8 @@ $script:applyMessages = @{
 	Installing          = 'Setting up software in the managed distro.'
 	InstallingSoftware  = 'Installing verified software. First installation can take several minutes.'
 	TestingIsolation    = 'Testing read and write isolation with temporary files.'
+	CodexPolicy         = 'Verified the guest policy file for Codex desktop chat tools. Reconnect Codex and start a new chat.'
+	CodexPolicyConflict = 'Codex desktop chat guard not installed. Existing Linux policy preserved. Ask an administrator to review /etc/codex/requirements.toml or use the Codex CLI in agents.'
 	Verified            = 'Sandbox folder permissions verified.'
 	Paused              = 'Paused a folder update for a newer request.'
 	PauseFailed         = 'Could not pause private staging. The next request will wait for this folder check.'
@@ -124,7 +127,11 @@ function Update-AgentsAdditionProgress ( $Addition, [string] $Line ) {
 }
 
 function Invoke-WslRoot {
-	param([string] $Bash, [int] $TimeoutSeconds = 1800, [guid] $RegistrationId = [guid]::Empty, [string] $YieldOwner, [string] $YieldPolicyHash, [switch] $YieldToExplorer, [switch] $PassThru, [switch] $ForwardDownloadProgress, $Addition)
+	param([string] $Bash, [int] $TimeoutSeconds = 1800, [guid] $RegistrationId = [guid]::Empty, [string] $YieldOwner,
+		[string] $YieldPolicyHash, [switch] $YieldToExplorer, [switch] $PassThru, [switch] $ForwardDownloadProgress, $Addition,
+		[Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None)
+
+	$CancellationToken.ThrowIfCancellationRequested()
 
 	if ( $script:DistroName -notmatch '^[A-Za-z0-9._-]+$' ) {
 		throw 'Invalid distribution name.'
@@ -132,7 +139,7 @@ function Invoke-WslRoot {
 	$start           = New-AgentsProcessStartInfo
 	$start.Arguments = if ( $RegistrationId -ne [guid]::Empty ) {
 		'--distribution-id ' + $RegistrationId.ToString('B') + ' -u root --cd / --exec /bin/bash -s'
-	} else { '-d ' + $script:DistroName + ' -u root -- /bin/bash -s' }
+	} else { '-d ' + $script:DistroName + ' -u root --cd / --exec /bin/bash -s' }
 	$start.RedirectStandardOutput = $true
 	$start.RedirectStandardError  = $true
 	$start.StandardOutputEncoding = $start.StandardErrorEncoding = (New-Object Text.UTF8Encoding $false)
@@ -149,7 +156,7 @@ function Invoke-WslRoot {
 		$timer  = [Diagnostics.Stopwatch]::StartNew()
 		$send   = $proc.StandardInput.BaseStream.WriteAsync($bytes, 0, $bytes.Length)
 		# A stalled boot may never open the guest end of the pipe.
-		if ( -not $send.Wait($TimeoutSeconds * 1000) ) {
+		if ( -not $send.Wait( $TimeoutSeconds * 1000, $CancellationToken ) ) {
 			$proc.Kill()
 			throw 'The WSL operation timed out.'
 		}
@@ -218,6 +225,14 @@ function Invoke-WslRoot {
 				}
 			}
 		}
+
+		# Windows PowerShell waits for its background runspaces at process
+		# exit. Cancel only the watcher's own WSL client during tray shutdown.
+		if ( $CancellationToken.CanBeCanceled ) {
+			while ( $timer.Elapsed.TotalSeconds -lt $TimeoutSeconds -and -not $proc.WaitForExit( 100 ) ) {
+				$CancellationToken.ThrowIfCancellationRequested()
+			}
+		}
 		$remaining = [Math]::Max(0, $TimeoutSeconds * 1000 - [int]$timer.ElapsedMilliseconds)
 		if ( -not $proc.WaitForExit($remaining) ) {
 			$proc.Kill()
@@ -233,6 +248,11 @@ function Invoke-WslRoot {
 			throw $failure
 		}
 		if ( $PassThru ) { return $output.Trim() }
+	} catch [OperationCanceledException] {
+		if ( $CancellationToken.IsCancellationRequested ) {
+			try { $proc.Kill() } catch [InvalidOperationException] { }
+		}
+		throw
 	} finally {
 		$proc.Dispose()
 	}
@@ -245,7 +265,8 @@ function ConvertTo-AgentsShellWord {
 
 function Invoke-AgentsGuest {
 	param([string] $Action, [string[]] $Values = @(), [guid] $RegistrationId = [guid]::Empty, [switch] $YieldToExplorer, [string] $YieldPolicyHash,
-		[ValidateRange(1, 14400)][int] $TimeoutSeconds, [switch] $PassThru, $Addition)
+		[ValidateRange(1, 14400)][int] $TimeoutSeconds, [switch] $PassThru, $Addition,
+		[Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None)
 
 	$helper = switch ( $Action ) {
 		'display-mode'   { 'guest\gui-mode.py' }
@@ -253,6 +274,8 @@ function Invoke-AgentsGuest {
 		'agent-rules'    { 'guest\git-policy.py' }
 		'effective'      { 'guest\check-folders.py' }
 		'repair-profile' { 'guest\repair-agent-profile.py' }
+		'repair-exclusions' { 'guest\repair-exclusions.py' }
+		'codex-thread-policy' { 'guest\codex-thread-policy.py' }
 		'live-add'       { 'guest\live-folders.py' }
 		'live-remove'    { 'guest\live-folders.py' }
 		'live-access'    { 'guest\live-folders.py' }
@@ -267,6 +290,7 @@ function Invoke-AgentsGuest {
 	# A full protected-name scan on a large Windows volume can take over 30 minutes.
 	$timeout = if ( $Action -in @('effective', 'probe', 'live-add', 'live-access') ) { 14400 } else { 1800 }
 	$options = @{}
+	if ( $Action -eq 'watch' ) { $options.CancellationToken = $CancellationToken }
 	if ( $PassThru ) { $options.PassThru = $true }
 	if ( $Action -eq 'live-add' -and $Addition ) { $options.Addition = $Addition }
 	if ( $Action -eq 'live-add' -and ($YieldToExplorer -or $YieldPolicyHash) ) {
@@ -278,6 +302,89 @@ function Invoke-AgentsGuest {
 	if ( $Action -eq 'display-mode' ) { $timeout = 45 }
 	if ( $PSBoundParameters.ContainsKey('TimeoutSeconds') ) { $timeout = $TimeoutSeconds }
 	Invoke-WslRoot ("set -- " + $argsText + "; " + $program) -TimeoutSeconds $timeout -RegistrationId $RegistrationId @options
+}
+
+function Repair-AgentsExclusions ( $Owner ) {
+
+	$guest = Join-Path (Split-Path -Parent $PSScriptRoot) 'guest'
+	$programs = foreach ( $name in 'watch-exclusions.py', 'hide-secrets.sh' ) {
+		$text = [IO.File]::ReadAllText( (Join-Path $guest $name) ).Replace( [string] [char]13, '' )
+		[Convert]::ToBase64String( [Text.Encoding]::UTF8.GetBytes( $text ) )
+	}
+
+	try {
+		Invoke-AgentsGuest repair-exclusions (@($Owner.Token) + $programs) -RegistrationId ([guid]$Owner.Id) -TimeoutSeconds 45
+	} catch {
+		switch ( $_.Exception.Data['WslExitCode'] ) {
+			75 { Write-Output 'Folder checks are busy. Run Setup.cmd -Repair again after they finish.' }
+			76 { Write-Output 'The current scanner needs full setup to upgrade. Setup.cmd restarts agents and closes its sessions.' }
+			default { throw }
+		}
+	}
+}
+
+function Get-AgentsCodexPolicyPath {
+	return Join-Path ([IO.Path]::GetDirectoryName( (Get-AgentsConfigPath) )) 'codex-chat-policy.json'
+}
+
+# This snapshot is for display only. Linux owns the setting. Opening the
+# dialog must not wake a stopped distro or trust another installation.
+function Get-AgentsCodexPolicyState ( $Config ) {
+
+	try {
+		$path = Get-AgentsCodexPolicyPath
+		if ( -not [IO.File]::Exists( $path ) ) { return }
+		$record = [IO.File]::ReadAllText( $path ) | ConvertFrom-Json -ErrorAction Stop
+		if ( $record.State -cin 'managed', 'allowed', 'preserved' -and
+			[guid]$record.Owner -eq [guid](Get-AgentsOwner $Config).Id ) { return $record }
+	} catch {
+		# Setup or repair can recheck an incomplete observation.
+	}
+}
+
+function Install-AgentsCodexThreadPolicy {
+	param( $Owner, [ValidateSet('allow', 'block')] [string] $Change )
+
+	$path = Get-AgentsCodexPolicyPath
+	[IO.File]::Delete( $path )
+	if ( $Change ) {
+		$result = Invoke-AgentsGuest codex-thread-policy @($Owner.Token, $Change) -RegistrationId ([guid]$Owner.Id) -PassThru
+	} else {
+		$result = Invoke-AgentsGuest codex-thread-policy @($Owner.Token) -RegistrationId ([guid]$Owner.Id) -PassThru
+	}
+
+	if ( $result -cnotin 'managed', 'allowed', 'preserved' ) {
+		throw 'Could not verify the Codex desktop chat guard in agents.'
+	}
+	$record = @{ Owner = [guid]$Owner.Id; State = $result }
+	Write-AgentsAtomicText $path (ConvertTo-Json $record -Compress)
+
+	if ( $Change ) {
+		if ( $result -ceq 'preserved' ) { throw 'Codex has a separate administrator policy. It was left unchanged.' }
+		if ( ($result -ceq 'allowed') -ne ($Change -ceq 'allow') ) { throw 'Codex did not confirm the requested chat setting.' }
+		return
+	}
+
+	if ( $result -ceq 'preserved' ) {
+		Write-AgentsLog CodexPolicyConflict
+	} else {
+		Write-AgentsLog CodexPolicy
+	}
+}
+
+function Set-AgentsCodexChatAccess ( [guid] $Registration, [bool] $Allow ) {
+
+	$worker = Enter-AgentsWorker
+	try {
+		$config = Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)
+		$owner  = Get-AgentsOwner $config
+		if ( [guid]$owner.Id -ne $Registration ) { throw 'The workspace changed. Reopen Restrictions and try again.' }
+		$change = if ( $Allow ) { 'allow' } else { 'block' }
+		Install-AgentsCodexThreadPolicy $owner -Change $change
+	} finally {
+		$worker.ReleaseMutex()
+		$worker.Dispose()
+	}
 }
 
 function Write-AgentsGuestFileCommand {
@@ -516,7 +623,8 @@ function Stop-AgentsDistro {
 
 function Get-AgentsDefaultUser {
 
-	Invoke-AgentsWslText "-d $script:DistroName -- /usr/bin/id -un" 'WSL could not verify its default account.'
+	# The Windows working directory may still be a private staging mount during boot.
+	Invoke-AgentsWslText "-d $script:DistroName --cd / --exec /usr/bin/id -un" 'WSL could not verify its default account.'
 }
 
 function Get-AgentsGuestPolicyArguments {
@@ -532,6 +640,17 @@ function Get-AgentsGuestPolicyArguments {
 }
 
 function Confirm-AgentsEffectivePolicy {
+	param($Owner, $Config, [switch]$ReportProgress, [switch]$AllowLegacy)
+
+	$bridge = if ( $Config['HiddenGlobs'] ) { Start-AgentsIndexBridge $Owner.Id -Starting }
+	try {
+		Confirm-AgentsGuestMounts @PSBoundParameters
+	} finally {
+		Stop-AgentsIndexBridge $bridge
+	}
+}
+
+function Confirm-AgentsGuestMounts {
 	param($Owner, $Config, [switch]$ReportProgress, [switch]$AllowLegacy)
 
 	# This first guest response confirms the distro has booted. The permission
@@ -601,6 +720,7 @@ function Set-AgentsGuestPolicy {
 		(Write-AgentsGuestFileCommand '/etc/agentswsl-hide-roots' (($roots -join "`n") + "`n"))
 		(Write-AgentsGuestFileCommand '/usr/local/sbin/agentswsl-check-folders' ([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) 'guest\check-folders.py'))) '0755')
 		(Write-AgentsGuestFileCommand '/usr/local/sbin/agentswsl-hide-secrets' ([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) 'guest\hide-secrets.sh'))) '0755')
+		(Write-AgentsGuestFileCommand '/usr/local/sbin/agentswsl-watch-exclusions' ([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) 'guest\watch-exclusions.py'))) '0700')
 		(Write-AgentsGuestFileCommand '/usr/local/sbin/agentswsl-live-folders' ([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) 'guest\live-folders.py'))) '0755')
 	)
 	Invoke-WslRoot ($commands -join "`n") -RegistrationId ([guid]$Owner.Id)
@@ -828,7 +948,14 @@ function Update-AgentsLiveFolders {
 		}
 	}
 	$values = @($Owner.Token, $old.Fstab, $new.Fstab, $old.Roots, $new.Roots, $new.Globs) + $programs
-	Invoke-AgentsGuest $action $values -RegistrationId ([guid]$Owner.Id) -YieldToExplorer:$YieldToExplorer -YieldPolicyHash $YieldPolicyHash -Addition $Addition
+	$bridge = if ( $Config['HiddenGlobs'] -and $Phase -ne 'Removing' ) {
+		Start-AgentsIndexBridge $Owner.Id -Starting
+	}
+	try {
+		Invoke-AgentsGuest $action $values -RegistrationId ([guid]$Owner.Id) -YieldToExplorer:$YieldToExplorer -YieldPolicyHash $YieldPolicyHash -Addition $Addition
+	} finally {
+		Stop-AgentsIndexBridge $bridge
+	}
 }
 
 function Invoke-AgentsChecks {
@@ -1285,6 +1412,7 @@ function Invoke-AgentsUpdate {
 				Write-AgentsLog TestingIsolation
 				Set-AgentsMountPhase Checking
 				Invoke-AgentsChecks $config $owner
+				Install-AgentsCodexThreadPolicy $owner
 			}
 			Write-AgentIdentity $config
 			Write-AgentsAtomicText $pending (@{ Owner = $owner.Id; Phase = 'Verified'; Config = (ConvertTo-AgentsDataLiteral $config) } | ConvertTo-Json)

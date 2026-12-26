@@ -20,11 +20,18 @@ $suites                = @(
 	@{ Name = 'Native folder picker'; Desktop = $true; File = 'AgentsWSL.FolderDialog.Tests.ps1'; Args = @() }
 	@{ Name = 'Windows folder path policy'; Desktop = $false; File = 'AgentsWSL.FolderPath.Tests.ps1'; Args = @() }
 	@{ Name = 'Volume-bound shares and inbox'; Desktop = $false; File = 'AgentsWSL.Volume.Tests.ps1'; Args = @() }
+	@{ Name = 'Exclusion notifications'; Desktop = $false; File = 'AgentsWSL.ExclusionWatcher.Tests.ps1'; Args = @() }
+	@{ Name = 'Native exclusion index'; Desktop = $false; File = 'AgentsWSL.ExclusionIndex.Tests.ps1'; Args = @() }
+	@{ Name = 'Exclusion journal'; Desktop = $false; File = 'AgentsWSL.ExclusionCache.Tests.ps1'; Args = @() }
+	@{ Name = 'Exclusion bridge'; Desktop = $false; File = 'AgentsWSL.ExclusionBridge.Tests.ps1'; Args = @() }
+	@{ Name = 'Exclusion monitor'; Desktop = $false; File = 'AgentsWSL.Exclusions.Tests.ps1'; Args = @() }
 	@{ Name = 'WSL environment isolation'; Desktop = $false; File = 'AgentsWSL.WslEnvironment.Tests.ps1'; Args = @() }
 	@{ Name = 'Native window placement'; Desktop = $true; File = 'AgentsWSL.WindowPlacement.Tests.ps1'; Args = @() }
 	@{ Name = 'Window status row'; Desktop = $true; File = 'AgentsWSL.StatusRow.Tests.ps1'; Args = @() }
 	@{ Name = 'Error diagnostics'; Desktop = $false; File = 'AgentsWSL.Diagnostics.Tests.ps1'; Args = @() }
 	@{ Name = 'Home app shortcuts'; Desktop = $false; File = 'AgentsWSL.Apps.Tests.ps1'; Args = @() }
+	@{ Name = 'Home layout'; Desktop = $false; File = 'AgentsWSL.HomeLayout.Tests.ps1'; Args = @() }
+	@{ Name = 'Desktop connection restrictions'; Desktop = $false; File = 'AgentsWSL.ClientAccess.Tests.ps1'; Args = @() }
 	@{ Name = 'Codex editor preferences'; Desktop = $false; File = 'AgentsWSL.CodexPreferences.Tests.ps1'; Args = @() }
 	@{ Name = 'VS Code links'; Desktop = $false; File = 'AgentsWSL.EditorTarget.Tests.ps1'; Args = @() }
 	@{ Name = 'Named workspace settings'; Desktop = $false; File = 'AgentsWSL.Workspaces.Tests.ps1'; Args = @() }

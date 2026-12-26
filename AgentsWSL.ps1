@@ -106,7 +106,7 @@ Initialize-AgentsForms
 $script:uiFont = [System.Drawing.SystemFonts]::MessageBoxFont
 $references    = @('System.Windows.Forms.dll', 'System.Drawing.dll', 'System.dll', 'Accessibility.dll')
 $nativeFiles   = 'AgentsWSL.FolderDialog.cs', 'AgentsWSL.FolderGrid.cs', 'AgentsWSL.Theme.cs', 'AgentsWSL.ResourceCharts.cs',
-	'AgentsWSL.StatusRow.cs', 'AgentsWSL.TelemetryReader.cs', 'AgentsWSL.WindowPlacement.cs', 'Shortcut.cs'
+	'AgentsWSL.StatusRow.cs', 'AgentsWSL.TelemetryReader.cs', 'AgentsWSL.WindowPlacement.cs', 'AgentsWSL.ExclusionWatcher.cs', 'Shortcut.cs'
 Add-Type -Path @($nativeFiles | ForEach-Object { Join-Path (Join-Path $PSScriptRoot 'windows') $_ }) -ReferencedAssemblies $references
 $script:configPath = $null
 

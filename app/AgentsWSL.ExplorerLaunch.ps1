@@ -293,6 +293,7 @@ function Invoke-AgentsExplorerLaunch( [string] $App, [string] $Folder ) {
 	$path          = Get-AgentsConfigPath
 	$script:LogDir = [IO.Path]::GetDirectoryName( $path )
 	$config        = Import-PowerShellDataFile -LiteralPath $path
+	if ( $ssh ) { Assert-AgentsSshAllowed $config $App.Substring( 4 ) }
 	$Folder        = Get-FullPathSafe $Folder
 	$folderPath    = Get-AgentsExplorerWorkspace $config $Folder -AllowUnshared
 
@@ -331,6 +332,7 @@ function Invoke-AgentsExplorerLaunch( [string] $App, [string] $Folder ) {
 					$script:mountProgressChanged = [Action[string]]{ param($message) [void]$progress.SetStatus( $message ) }.GetNewClosure()
 				}
 				if ( $access ) {
+					if ( $ssh ) { Assert-AgentsSshAllowed (Import-PowerShellDataFile -LiteralPath $path) $editor }
 					$config = Add-AgentsExplorerShare $path $Folder $access $owner $approvedConfig
 				} else {
 					$current = Import-PowerShellDataFile -LiteralPath $path
@@ -431,6 +433,7 @@ function Invoke-AgentsExplorerApp( [string] $App, [string] $Folder, [string] $Fo
 	}
 
 	if ( $ssh ) {
+		Assert-AgentsSshAllowed $requested $App.Substring( 4 )
 		Invoke-AgentsEditorLaunch $App.Substring( 4 ) $config $folderPath
 		return
 	}

@@ -169,6 +169,43 @@ try {
 	$script:mockReg.Id = $ownerFixture.Id
 
 	& {
+		function Invoke-WslRoot ( $Bash, $TimeoutSeconds, $RegistrationId, [switch] $PassThru ) {
+			Check ($PassThru -and [guid]$RegistrationId -eq $ownerFixture.Id) 'Codex policy lost the owned guest identity.'
+			$prefix = "set -- 'codex-thread-policy' '$($ownerFixture.Token)' '"
+			Check ($Bash.StartsWith($prefix)) 'Codex policy did not send the owner token.'
+			if ( $mode ) { Check ($Bash.StartsWith($prefix + $mode + "' '")) 'Wrong Codex chat policy action.' }
+			return $reply
+		}
+
+		function Write-AgentsLog ( $EventName ) { return $EventName }
+
+		$mode = ''
+		$reply = 'managed'
+		Check ((Install-AgentsCodexThreadPolicy $ownerFixture) -ceq 'CodexPolicy') 'Missing guest policy status.'
+		Check ((Get-AgentsCodexPolicyState $config).State -eq 'managed') 'Initial chat policy was not recorded.'
+		$reply = 'allowed'
+		$mode = 'allow'
+		Set-AgentsCodexChatAccess $ownerFixture.Id $true
+		Check ((Get-AgentsCodexPolicyState $config).State -eq 'allowed') 'Chat permission was not confirmed.'
+		$mode = ''
+		Check ((Install-AgentsCodexThreadPolicy $ownerFixture) -ceq 'CodexPolicy') 'Repair rejected the existing permission.'
+		Check ((Get-AgentsCodexPolicyState $config).State -eq 'allowed') 'Repair reset the existing permission.'
+		ExpectError { Set-AgentsCodexChatAccess ([guid]::NewGuid()) $false } 'workspace changed'
+		$mode = 'block'
+		ExpectError { Set-AgentsCodexChatAccess $ownerFixture.Id $false } 'did not confirm'
+		$reply = 'managed'
+		Set-AgentsCodexChatAccess $ownerFixture.Id $false
+		Check ((Get-AgentsCodexPolicyState $config).State -eq 'managed') 'Chat block was not confirmed.'
+		$reply = 'preserved'
+		ExpectError { Set-AgentsCodexChatAccess $ownerFixture.Id $false } 'administrator policy'
+		$mode = ''
+		Check ((Install-AgentsCodexThreadPolicy $ownerFixture) -ceq 'CodexPolicyConflict') 'Missing administrator policy warning.'
+		$reply = ''
+		ExpectError { Install-AgentsCodexThreadPolicy $ownerFixture } 'Could not verify'
+		Check (-not (Get-AgentsCodexPolicyState $config)) 'An interrupted change left an outdated chat status.'
+	}
+
+	& {
 		$prior             = $config.Clone()
 		$prior.HiddenGlobs = @('*.key')
 		$request           = $prior.Clone()
@@ -211,6 +248,13 @@ try {
 		# stays incomplete until the next process poll, then the remaining lines
 		# arrive together at exit, including a final line without a newline.
 		$script:DistroName = 'fixture'
+		& {
+			function Invoke-AgentsWslText ( $Arguments ) { return $Arguments }
+			function Start-AgentsPipeProcess ( $StartInfo ) { throw $StartInfo.Arguments }
+
+			Check ((Get-AgentsDefaultUser) -ceq '-d fixture --cd / --exec /usr/bin/id -un') 'The boot probe inherited a staging mount.'
+			ExpectError { Invoke-WslRoot 'fixture' } '-d fixture -u root --cd / --exec /bin/bash -s'
+		}
 		$addition = New-AgentsAdditionProgress $prior $request $ownerFixture $hash $revision
 		$lines    = [IO.StringReader]::new("folder 1 Scanning 8`nfolder 0 Offline`nnoise`nfolder 1 Verifying`nfolder 1 Staged`nfolder 1 Publishing")
 		$pending  = [pscustomobject]@{ IsCompleted = $false; Lines = $lines }

@@ -191,6 +191,7 @@ function New-AgentsNativeAntigravityStartInfo {
 	$start.EnvironmentVariables['PATH'] = $packageDir + ';' + $start.EnvironmentVariables['PATH']
 	$start.EnvironmentVariables['AGENTSWSL_SSH_CONFIG'] = $config
 	[void]$start.EnvironmentVariables.Remove('ELECTRON_RUN_AS_NODE')
+	Clear-AgentsEditorOverrides $start
 
 	return $start
 }

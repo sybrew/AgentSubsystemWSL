@@ -33,6 +33,8 @@ On **Folder access**, select **+ Add folder** and choose one or more projects. N
 
 **Who can access a shared folder?** Every remote editor session and CLI runs as the same Linux user, `agent`. They can all read the folders you share. Read-only access prevents changes through that share. Tools with network access can still send what they read to a provider. The Windows editor and extensions running locally keep your usual Windows permissions.
 
+**Desktop tools and chat history.** In [Home → Restrictions](docs/Guide.md#limit-windows-client-access), choose which Windows clients can connect. You can also limit Grok Build automation or VS Code history and tool discovery. Both restrictions start off. Codex has a separate option to read other chats by ID, including Windows chats. For sensitive work, use a Linux CLI.
+
 ![Folder access shows a read-only reference folder and a read-write website, each with a Linux path](.github/assets/folder-access.png)
 
 If a drive comes online late, its folders keep their WSL paths and reconnect automatically. You can already work in the other verified folders.

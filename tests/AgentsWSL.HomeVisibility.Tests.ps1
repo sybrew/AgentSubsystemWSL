@@ -113,7 +113,7 @@ function Invoke-UiHomeVisibilityChecks {
 		Assert-Ui ($grok.Focus()) 'a newly installed launcher can take keyboard focus'
 		[void]$script:homeAvailable.Remove('grok')
 		Refresh-UiHomeApps
-		Assert-Ui ($toggle.Focused -and $grok.IsDisposed) 'focus returns to the checkbox if a refreshed launcher disappears'
+		Assert-Ui ($toggle.Focused -and -not $grok.IsDisposed -and -not $grok.CanFocus -and -not $grok.Visible) 'focus returns to the checkbox if a refreshed launcher disappears'
 
 		foreach ( $desktop in 'Unknown', 'Incompatible', 'Installed' ) {
 			$script:claudeDesktopState = $desktop
@@ -133,7 +133,7 @@ function Invoke-UiHomeVisibilityChecks {
 			((Get-VisibleHomeCommands) -join '|') -ceq $displayOrder) 'checking the checkbox restores the complete catalog and persists the choice'
 		[Windows.Forms.Application]::DoEvents()
 
-		# The shell survived the filter. Recreated cards must use its scaled margins.
+		# The shell survived the filter. Restored cards must use its scaled margins.
 		foreach ( $tile in $script:homeAppTiles ) {
 			$card = $tile.Card
 			Assert-Ui ( $card.Margin -eq $shellCard.Margin -and $card.Height -eq $shellCard.Height ) "Restoring $($card.AccessibleName) preserves the launcher spacing"

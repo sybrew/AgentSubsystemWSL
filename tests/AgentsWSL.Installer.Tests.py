@@ -14,6 +14,7 @@ FIXTURES = r"""
 dpkg() {
 	case "$1" in
 		--print-architecture) echo amd64 ;;
+		--compare-versions) /usr/bin/dpkg "$@" ;;
 		--audit)
 			if [ ! -f repaired ]; then
 				case "$scenario" in
@@ -29,6 +30,11 @@ dpkg-query() {
 
 	local name=${!#}
 	echo "query $name" >> events
+
+	if [[ "$name" == patched ]]; then
+		echo "$patch_status $patch_version"
+		return
+	fi
 
 	if [ ! -f repaired ] || [ "$scenario" = failed-repair ]; then
 		case "$scenario:$name" in
@@ -114,7 +120,8 @@ install_artifact lighthouse https://example.invalid/lighthouse "$digest" 13.9.1
             self.assertEqual(result.stdout.splitlines(), ['node 22.24.0', 'lighthouse 13.9.1'])
             self.assertFalse(list((root / 'tools').glob('.install.*')))
 
-    def run_setup(self, scenario='warm', algorithms=(), cached=b'valid', download='valid', success=True):
+    def run_setup(self, scenario='warm', algorithms=(), cached=b'valid', download='valid', success=True,
+                  patch_version='', patch_status='install ok installed'):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -126,7 +133,10 @@ install_artifact lighthouse https://example.invalid/lighthouse "$digest" 13.9.1
         script = script.replace('/opt/agentswsl-tools', '$PWD/tools')
         script = script.replace('/var/cache/agentswsl-artifacts', '$PWD/cache')
         script = script.replace('/usr/bin/grok-build', '$PWD/tool')
-        script += FIXTURES + "\ninstall_ubuntu 20260101T000000Z 'example=2:1.0-1'\n"
+        script += FIXTURES + "\ninstall_ubuntu 20260101T000000Z 'example=2:1.0-1'"
+        if patch_version:
+            script += " 'patched=1:2.0-0ubuntu0.24.04.9'"
+        script += "\n"
 
         for algorithm in algorithms:
             digest = hashlib.new(algorithm, b'valid').hexdigest()
@@ -143,7 +153,8 @@ install_artifact lighthouse https://example.invalid/lighthouse "$digest" 13.9.1
             (tools / name).symlink_to(Path('/usr/bin') / name)
         result = subprocess.run(
             ['/bin/bash', '--noprofile', '--norc', '-s'], input=script, text=True,
-            env={'PATH': str(tools), 'scenario': scenario, 'download': download},
+            env={'PATH': str(tools), 'scenario': scenario, 'download': download,
+                 'patch_version': patch_version, 'patch_status': patch_status},
             cwd=root, capture_output=True, timeout=15,
         )
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
@@ -169,6 +180,31 @@ install_artifact lighthouse https://example.invalid/lighthouse "$digest" 13.9.1
             for key, leaf in (('Etc::sourceparts', 'empty'), ('Etc::sourcelist', 'empty.list'),
                               ('State::lists', 'empty')):
                 self.assertRegex(call, rf'Dir::{key}=/\S+/\.install\.\w+/{leaf} ')
+
+    def test_newer_ubuntu_patch_resolves_offline_and_survives_other_repairs(self):
+        version = '1:2.0-0ubuntu0.24.04.10'
+
+        for scenario, status in (('warm', 'hold ok installed'), ('missing', 'install ok installed')):
+            with self.subTest(scenario=scenario):
+                self.run_setup(scenario, patch_version=version, patch_status=status)
+                self.assertEqual(len(self.updates), int(scenario == 'missing'))
+                self.assertEqual(len(self.installs), int(scenario == 'missing'))
+                self.assertIn('patched=' + version, self.apt[-1].split())
+                self.assertEqual(self.events[-1], 'query patched' if self.installs else self.apt[-1])
+
+    def test_only_healthy_later_patches_in_the_pinned_series_are_reused(self):
+        for version, status in (
+            ('1:2.0-0ubuntu0.24.04.8', 'install ok installed'),
+            ('1:2.0-0ubuntu0.24.04.10', 'install ok unpacked'),
+            ('1:2.0-0ubuntu0.24.04.10+ppa1', 'install ok installed'),
+            ('1:2.0-0ubuntu0.24.10.10', 'install ok installed'),
+            ('1:2.1-0ubuntu0.24.04.10', 'install ok installed'),
+            ('2:2.0-0ubuntu0.24.04.10', 'install ok installed'),
+        ):
+            with self.subTest(version=version, status=status):
+                self.run_setup(patch_version=version, patch_status=status, success=False)
+                self.assertEqual(len(self.installs), 1)
+                self.assertIn('patched=1:2.0-0ubuntu0.24.04.9', self.installs[0].split())
 
     def test_first_local_deb_install_preserves_the_verified_absolute_path(self):
         root = self.run_setup(algorithms=('sha256',), cached=None)

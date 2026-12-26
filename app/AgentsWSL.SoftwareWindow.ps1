@@ -439,6 +439,8 @@ function Start-UiSoftwareWorker {
 		if ( $Entry.PSObject.Properties['IsPublisherTrustRequired'] -and $Entry.IsPublisherTrustRequired ) {
 			$arguments += ' -AllowPublisherTrust'
 		}
+	} elseif ( $Action -in 'AllowCodexReads', 'BlockCodexReads' ) {
+		$arguments += ' -Id ' + ([guid]$Entry).ToString('D')
 	} elseif ( $Action -in 'Inventory', 'Check' -and (Test-UiSoftwareGuestBusy) ) {
 		$arguments += ' -SkipGuest'
 	}
@@ -1008,7 +1010,7 @@ function Update-UiSoftwareJob {
 		$script:softwareJob = $null
 	}
 
-	if ( $job.Action -in 'GitOn', 'GitOff', 'GitStatus', 'Instructions' ) {
+	if ( $job.Action -in 'GitOn', 'GitOff', 'GitStatus', 'Instructions', 'AllowCodexReads', 'BlockCodexReads' ) {
 		Complete-UiRestrictionWorker $job.Action $report $failure $job.Entry
 		Set-UiUpdateSelection
 		# Software may have opened while the shared worker was still occupied.

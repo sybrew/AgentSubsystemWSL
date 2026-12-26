@@ -38,7 +38,10 @@ $fixture = @{
 
 function Get-AgentsConfigPath { return Join-Path $dir 'sandbox.psd1' }
 
+$appDataOverride = $env:VSCODE_APPDATA
+
 try {
+	$env:VSCODE_APPDATA = 'fixture-override'
 	$source = Join-Path $fixture.VendorExtensions 'ms-vscode-remote.remote-ssh-1.0.0'
 	[void] [IO.Directory]::CreateDirectory( $source )
 	[IO.File]::WriteAllText( ( Join-Path $source 'package.json' ), '{"publisher":"ms-vscode-remote","name":"remote-ssh","version":"1.0.0"}' )
@@ -60,6 +63,7 @@ try {
 		location            = $line
 	}
 	$info = Get-TestTarget $local
+	Assert-EditorTarget ( $info.EnvironmentVariables['VSCODE_APPDATA'] -ceq 'fixture-override' ) 'A Windows link lost its ordinary editor profile.'
 	Assert-EditorTarget ( $info.FileName -ceq $fixture.ExecutablePath -and -not $info.UseShellExecute ) 'Wrong editor process.'
 	Assert-EditorTarget ( $info.Arguments -ceq ( '--goto "{0}:73:2"' -f $path ) ) 'Local source location changed.'
 	$local.hostConfig = $null
@@ -91,6 +95,8 @@ try {
 		location            = $line
 	}
 
+	Assert-EditorRefused $remote 'The remote target needs the current policy.'
+	$fixture.Config = @{}
 	# A standalone URI before the other options makes Code.exe exit before it even contacts SSH.
 	$authority = 'ssh-remote+agentswsl-vscode'
 	$profile   = $fixture.ProfileDirectory
@@ -101,11 +107,24 @@ try {
 	Assert-EditorRefused $remote 'An unenrolled SSH profile was used.'
 	[IO.File]::WriteAllText( ( Join-Path $ssh '.ready' ), 'fixture' )
 	$info = Get-TestTarget $remote
+	Assert-EditorTarget ( -not $info.EnvironmentVariables.ContainsKey( 'VSCODE_APPDATA' ) ) 'A remote file inherited the ordinary Windows profile.'
 	Assert-EditorTarget ( $info.Arguments -ceq ( $prefix + $folder + $go ) ) 'Remote source link lost its arguments.'
 	Assert-EditorTarget ( $info.WorkingDirectory -ceq $profile -and -not $info.UseShellExecute ) 'Wrong editor isolation.'
 	$settings = [IO.File]::ReadAllText( ( Join-Path $profile 'Data\User\settings.json' ) ) | ConvertFrom-Json
 	Assert-EditorTarget ( $settings.'remote.SSH.configFile' -ceq $config ) 'Wrong SSH profile.'
 	Assert-EditorTarget ( $settings.'remote.SSH.remotePlatform'.'agentswsl-vscode' -ceq 'linux' ) 'Wrong remote platform.'
+	$settingsFile = Join-Path $profile 'Data\User\settings.json'
+	$originalText = [IO.File]::ReadAllText( $settingsFile )
+	Assert-EditorTarget ( -not $settings.PSObject.Properties['chat.sessionSync.enabled'] ) 'The editor handoff opted in by default.'
+	$fixture.Config.RestrictVSCodeHistory = $true
+	[void] ( Get-TestTarget $remote )
+	$secured = ConvertFrom-AgentsEditorSettings ( [IO.File]::ReadAllText( $settingsFile ) )
+	Assert-EditorTarget ( $false -eq $secured.'chat.sessionSync.enabled' -and
+		$false -eq $secured.'github.copilot.chat.localIndex.enabled' -and
+		$false -eq $secured.'chat.mcp.discovery.enabled'.copilot ) 'Editor handoff ignored VS Code restrictions.'
+	$fixture.Config.Remove( 'RestrictVSCodeHistory' )
+	[void] ( Get-TestTarget $remote )
+	Assert-EditorTarget ( [IO.File]::ReadAllText( $settingsFile ) -ceq $originalText ) 'Editor handoff left restrictions after opting out.'
 
 	$remote.location = $null
 	$info = Get-TestTarget $remote
@@ -209,7 +228,7 @@ try {
 	Assert-EditorTarget ( ( Get-TestTarget $remote ).Arguments.StartsWith( $prefix ) ) 'A replacement drive was used.'
 	$resolved = $null
 	Assert-EditorTarget ( ( Get-TestTarget $remote ).Arguments.StartsWith( $prefix ) ) 'An unavailable file did not fall back to SSH.'
-	$fixture.Remove( 'Config' )
+	$fixture.Config = @{}
 	'PASS Optional local file links, verified mappings, guest-only files and SSH fallback.'
 
 	[IO.File]::Delete( ( Join-Path $ssh '.ready' ) )
@@ -218,6 +237,7 @@ try {
 	Assert-EditorRefused $remote 'An already initialized profile silently changed SSH config.'
 	'PASS Codex editor handoff for local paths, SSH files, workspaces, source locations and invalid requests.'
 } finally {
+	$env:VSCODE_APPDATA = $appDataOverride
 	if ( [IO.Path]::GetDirectoryName( [IO.Path]::GetFullPath( $dir ) ) -eq $base -and
 		[IO.Path]::GetFileName( $dir ) -cmatch '^agentswsl-editor-target-[a-f0-9]{32}$' -and [IO.Directory]::Exists( $dir ) ) {
 		[IO.Directory]::Delete( $dir, $true )

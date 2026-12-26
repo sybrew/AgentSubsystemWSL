@@ -78,9 +78,17 @@ try {
 		}
 		if ( -not $denied -or $script:prepared -ne 2 ) { throw 'A foreign SSH profile reached the installer.' }
 	}
-	$start = New-AgentsNativeAntigravityStartInfo -SshConfigPath $config -ProfileDirectory $profileDir -ExecutablePath $editor
+	$portable = $env:VSCODE_PORTABLE
+
+	try {
+		$env:VSCODE_PORTABLE = 'fixture-override'
+		$start = New-AgentsNativeAntigravityStartInfo -SshConfigPath $config -ProfileDirectory $profileDir -ExecutablePath $editor
+	} finally {
+		$env:VSCODE_PORTABLE = $portable
+	}
 
 	if ( $start.EnvironmentVariables['AGENTSWSL_SSH_CONFIG'] -cne $config -or
+		$start.EnvironmentVariables.ContainsKey('VSCODE_PORTABLE') -or
 		$start.EnvironmentVariables['PATH'].Split(';')[0] -cne (Split-Path -Parent $PSScriptRoot) -or
 		$start.Arguments -match '--disable-updates|--disable-extension' -or
 		$start.Arguments -notmatch '--folder-uri "vscode-remote://ssh-remote\+([0-9a-f]+)/home/agent/Antigravity"' ) {

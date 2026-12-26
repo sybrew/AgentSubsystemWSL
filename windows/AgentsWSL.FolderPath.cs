@@ -101,7 +101,16 @@ namespace AgentsWSL {
 				}
 			}
 
+			VerifyJunction( link, expected );
+		}
+
+		public static void VerifyJunction( string link, string target ) {
+			VerifyJunction( link, JunctionData( target ) );
+		}
+
+		private static void VerifyJunction( string link, byte[] expected ) {
 			// Inspect the link itself, even while the target volume is unplugged.
+			int returned;
 			byte[] actual = new byte[16384];
 
 			using ( SafeFileHandle file = OpenDirectory( link, 0, OpenReparse ) ) {

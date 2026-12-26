@@ -56,6 +56,10 @@ SCOPED_SCANNER = '83863d154d44835308f37bc16b5217cc3720ee2f5813710ea41a04bb9b269a
 # The previous progress scanner uses the same receipts and per-root locks.
 PROGRESS_SCANNER = 'f5f98c40b8ea004d74c7be826003e3f6ce82248e6275254043b3d1791095e918'
 PARTITION_SCANNER = '89487360e01a05326b95aedca5ae1b1eba2a220babea8dc96ecc20966ea5823e'
+TIMER_SCANNER = '70ab68e920da08d9b497b4442aed62191ad472c8b85f92071d4dd1fea24d5633'
+WATCH_SCANNER = '1b2e26754b745ce7491ebd5c4d6fe50e233c0ca262b7cc423d046e5e4569dbcb'
+INDEX_SCANNER = 'f47f09568a50459704b5a261ce202f7c87554ec4d0618a557b17cc9b3827ab79'
+BATCH_SCANNER = '44cf6d1c7dd0db82b619eb598e461fa2fc2017d1565a00af8b354fee3ba3b176'
 
 
 class RestartRequired(Exception):
@@ -676,7 +680,8 @@ def verify_previous(old_table, old_roots, globs, scanner, verifier, *, changing=
             raise LiveChangeNeedsRestart('The previous mounts are unavailable or have no current boot receipt.') from None
         raise
     installed = SCANNER.read_bytes()
-    compatible = (PREVIOUS_SCANNER, ADD_ONLY_SCANNER, SCOPED_SCANNER, PROGRESS_SCANNER, PARTITION_SCANNER)
+    compatible = (PREVIOUS_SCANNER, ADD_ONLY_SCANNER, SCOPED_SCANNER, PROGRESS_SCANNER, PARTITION_SCANNER,
+                  TIMER_SCANNER, WATCH_SCANNER, INDEX_SCANNER, BATCH_SCANNER)
     if ((installed != scanner and hashlib.sha256(installed).hexdigest() not in compatible)
             or VERIFIER.read_bytes() != verifier):
         raise HelperUpdateRequired()
@@ -1051,7 +1056,8 @@ def lock_scans(stack, changed, installed, scanner):
     try:
         stack.enter_context(publication_lock('/run/agentswsl-refresh.lock', wait=False))
     except BlockingIOError:
-        scoped = (SCOPED_SCANNER, PROGRESS_SCANNER, PARTITION_SCANNER)
+        scoped = (SCOPED_SCANNER, PROGRESS_SCANNER, PARTITION_SCANNER, TIMER_SCANNER, WATCH_SCANNER,
+                  INDEX_SCANNER, BATCH_SCANNER)
         if installed != scanner and hashlib.sha256(installed).hexdigest() not in scoped:
             raise LiveChangeNeedsRestart('An earlier exclusion scanner is active.') from None
         try:

@@ -25,7 +25,7 @@ try {
 
 	if ( $request.target -cne 'custom:agentswsl_vscode' ) { throw 'Unknown editor target.' }
 	$config = $null
-	if ( $request.remotePath -and $request.hostConfig.kind -ceq 'ssh' ) {
+	if ( $request.hostConfig -and $request.hostConfig.kind -ceq 'ssh' ) {
 		$config = Import-PowerShellDataFile -LiteralPath ( Get-AgentsConfigPath )
 	}
 	$start  = New-AgentsCodexEditorStartInfo -Request $request -Config $config

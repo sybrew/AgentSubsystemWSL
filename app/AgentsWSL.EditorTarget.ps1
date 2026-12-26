@@ -104,6 +104,7 @@ function Resolve-AgentsLocalEditorFile ( [string] $File, $Config ) {
 }
 
 function Set-AgentsNativeEditorFile ( $Info, [string] $File, [string] $Position ) {
+	[void] $Info.EnvironmentVariables.Remove( 'VSCODE_IPC_HOOK_CLI' )
 	$Info.WorkingDirectory = [IO.Path]::GetDirectoryName( $Info.FileName )
 	if ( $Position ) {
 		$Info.Arguments = '--goto "{0}{1}"' -f $File, $Position
@@ -136,7 +137,6 @@ function New-AgentsCodexEditorStartInfo {
 	$info.FileName         = $ExecutablePath
 	$info.UseShellExecute  = $false
 	[void] $info.EnvironmentVariables.Remove( 'ELECTRON_RUN_AS_NODE' )
-	[void] $info.EnvironmentVariables.Remove( 'VSCODE_IPC_HOOK_CLI' )
 
 	# An explicitly selected custom editor may also receive ordinary Windows links.
 	if ( $null -eq $connection -or $connection.kind -ceq 'local' ) {
@@ -153,6 +153,9 @@ function New-AgentsCodexEditorStartInfo {
 		$connection.terminal_command[-1] -cne 'agentswsl-codex' ) {
 		throw 'This editor connection requires the AgentSubSystem Codex SSH host.'
 	}
+	# Check both ends before resolving even an opt-in Windows file mapping.
+	Assert-AgentsSshAllowed $Config 'codex'
+	Assert-AgentsSshAllowed $Config 'vscode'
 
 	foreach ( $path in $root, $file ) {
 		if ( $null -ne $path -and ( $path -isnot [string] -or $path.Contains( '"' ) ) ) {
@@ -206,8 +209,10 @@ function New-AgentsCodexEditorStartInfo {
 		ProfileDirectory = $profile
 		ExecutablePath   = $ExecutablePath
 		VendorExtensions = $VendorExtensions
+		Preferences      = $Config
 	}
 	Initialize-AgentsSshEditor @settings
+	Clear-AgentsEditorOverrides $info
 	$info.WorkingDirectory = $profile
 	$info.Arguments        = '--user-data-dir "{0}\Data" --extensions-dir "{0}\Extensions"' -f $profile.TrimEnd( '\' )
 	$info.Arguments       += $target

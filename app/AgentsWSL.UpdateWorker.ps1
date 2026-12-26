@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 
 # Private stdout protocol used by Software and Restrictions. All network and guest I/O happens off the UI thread.
-param([ValidateSet('Inventory', 'Check', 'Install', 'GitOn', 'GitOff', 'GitStatus', 'Instructions')] [string] $Action = 'Check', [string] $Id, [string] $Version,
+param([ValidateSet('Inventory', 'Check', 'Install', 'GitOn', 'GitOff', 'GitStatus', 'Instructions', 'AllowCodexReads', 'BlockCodexReads')]
+	  [string] $Action = 'Check', [string] $Id, [string] $Version,
 	  [string] $ExpectedRelease, [switch] $AllowRecent, [switch] $AllowPublisherTrust, [switch] $SkipGuest, [switch] $Background)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
@@ -17,6 +18,9 @@ try {
 	if ( $Action -in 'GitOn', 'GitOff' ) {
 		Set-AgentsGitRestriction ($Action -eq 'GitOn')
 		$result = @{ Message = 'Git preference applied.'; Rows = @() }
+	} elseif ( $Action -in 'AllowCodexReads', 'BlockCodexReads' ) {
+		Set-AgentsCodexChatAccess ([guid]$Id) ($Action -eq 'AllowCodexReads')
+		$result = @{ Message = 'Codex chat preference applied.'; Rows = @() }
 	} elseif ( $Action -eq 'Instructions' ) {
 		$line = [Console]::ReadLine()
 		if ( $null -eq $line ) { throw 'The worker did not receive agent instructions.' }

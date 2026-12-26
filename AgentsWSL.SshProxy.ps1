@@ -76,7 +76,7 @@ function Invoke-AgentsSshByteStream {
 }
 
 function Get-AgentsSshLaunchConfig {
-	param($Owner, [int] $TimeoutSeconds = 14400)
+	param($Owner, [int] $TimeoutSeconds = 14400, [string] $Client)
 
 	$path = Get-AgentsConfigPath
 	$directory = [IO.Path]::GetDirectoryName($path)
@@ -87,6 +87,7 @@ function Get-AgentsSshLaunchConfig {
 
 	do {
 		$request = Import-PowerShellDataFile -LiteralPath $path
+		if ( $Client ) { Assert-AgentsSshAllowed $request $Client }
 		$currentOwner = Get-AgentsOwner $request
 		if ( $currentOwner.Id -ne $Owner.Id -or $currentOwner.Token -cne $Owner.Token ) {
 			throw 'Distro ownership changed during the SSH connection.'
@@ -142,10 +143,11 @@ function Start-AgentsSshProxy {
 	. (Join-Path $PSScriptRoot 'app\AgentsWSL.Apply.ps1')
 	. (Join-Path $PSScriptRoot 'app\AgentsWSL.SshKeys.ps1')
 	$request = Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)
+	Assert-AgentsSshAllowed $request $App
 	$owner = Get-AgentsOwner $request
 	$priority = New-AgentsSshPriority $request
 	try {
-		$config = Get-AgentsSshLaunchConfig $owner
+		$config = Get-AgentsSshLaunchConfig $owner -Client $App
 		if ( -not $config ) {
 			throw 'Open Folder access in AgentSubSystem and review the verification status before connecting.'
 		}
@@ -155,7 +157,7 @@ function Start-AgentsSshProxy {
 		if ( -not (Test-AgentsSshGuestOwner $wsl $registrationId $owner.Token -UpgradeGitGate) ) {
 			throw 'The guest ownership record could not be verified.'
 		}
-		if ( -not (Get-AgentsSshLaunchConfig $owner) ) {
+		if ( -not (Get-AgentsSshLaunchConfig $owner -Client $App) ) {
 			throw 'The current folder settings could not be verified during the SSH connection.'
 		}
 	} finally {

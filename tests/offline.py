@@ -17,7 +17,13 @@ ROOT = Path(__file__).resolve().parents[1]
 # Include only fixture inputs. Neither the source tree nor a Windows drive
 # needs to be mounted in the guest.
 INPUTS = {
+    'CodexThreadPolicy': (
+        'guest/codex-thread-policy.py', 'guest/provision-guest.sh', 'app/AgentsWSL.Apply.ps1', 'Setup.ps1',
+    ),
     'Workspaces': ('guest/workspace.py',),
+    'Exclusions': ('guest/watch-exclusions.py', 'guest/hide-secrets.sh', 'guest/provision-guest.sh'),
+    'ExclusionRepair': ('guest/repair-exclusions.py', 'guest/hide-secrets.sh', 'guest/watch-exclusions.py'),
+    'Installer': ('guest/install-software.sh',),
     'GitPolicy': (
         'guest/git-policy.py', 'guest/git-gate.c', 'guest/provision-guest.sh',
         'config/instructions.json', 'tests/policy-recorder.c',

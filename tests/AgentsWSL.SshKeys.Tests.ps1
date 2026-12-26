@@ -36,6 +36,7 @@ function Assert-PrivateSshProfile ($Identity) {
 try {
 	& {
 		. (Join-Path $PSScriptRoot '..\app\AgentsWSL.Apply.ps1')
+		. (Join-Path $PSScriptRoot '..\app\AgentsWSL.Apps.ps1')
 		function Get-AgentsConfigPath { Join-Path $testRoot 'fixture.psd1' }
 		function Get-AgentsOwner { return $fixtureOwner }
 		function Test-AgentsWorkerActive { return $workerActive }
@@ -52,7 +53,6 @@ try {
 		[void](Set-AgentsQueuedPolicy (Get-AgentsConfigPath) (Get-AgentsPolicyHash $request))
 		Set-AgentsMountState Pending 'Private staging.' $null 'Adding'
 		$waits = [Collections.Generic.List[int]]::new()
-		$afterWait = { Set-AgentsMountState Verified 'Previous settings verified.' $old }
 
 		function Start-Sleep ([int] $Milliseconds) {
 			$waits.Add($Milliseconds)
@@ -60,7 +60,24 @@ try {
 			& $afterWait
 		}
 
-		$effective = Get-AgentsSshLaunchConfig $fixtureOwner
+		# A restriction saved during a wait must take precedence even when a
+		# usable, older folder receipt is about to become available.
+		$afterWait = {
+			$restricted = $request.Clone()
+			$restricted.BlockedSshClients = @('codex')
+			Save-SandboxConfig $restricted (Get-AgentsConfigPath)
+			Set-AgentsMountState Verified 'Previous settings verified.' $old
+		}
+		$denied = $false
+		try { Get-AgentsSshLaunchConfig $fixtureOwner -Client codex } catch {
+			$denied = $_.Exception.Message -like 'SSH access for Codex desktop is off*'
+		}
+		Assert ($denied -and $waits.Count -eq 1) 'A reconnect missed a restriction change while waiting.'
+		Save-SandboxConfig $request (Get-AgentsConfigPath)
+		Set-AgentsMountState Pending 'Private staging.' $null 'Adding'
+		$waits.Clear()
+		$afterWait = { Set-AgentsMountState Verified 'Previous settings verified.' $old }
+		$effective = Get-AgentsSshLaunchConfig $fixtureOwner -Client codex
 		Assert ($waits.Count -eq 1 -and $effective -and (Get-AgentsPolicyHash $effective) -ceq (Get-AgentsPolicyHash $old)) 'The SSH transport did not wait for the strictly additive update to yield its verified subset.'
 		# A Home launch may reuse the verified subset only while this worker
 		# owns an add-only transaction. Existing SSH transports must not wait.

@@ -201,13 +201,63 @@ function Add-UiAgentPermissions ( $List ) {
 	return $state
 }
 
+function Update-UiCodexChatAccess ( $Chat, [bool] $Busy ) {
+
+	$record  = $Chat.Record
+	$pending = $script:softwareJob -and $script:softwareJob.Action -in 'AllowCodexReads', 'BlockCodexReads'
+	$known   = $record -and $record.State -cin 'allowed', 'managed'
+	$Chat.Box.Enabled = $known -and -not $Busy -and -not $script:softwareJob
+	$Chat.Box.CheckState = if ( -not $known ) { 'Indeterminate' } elseif ( $record.State -ceq 'allowed' ) { 'Checked' } else { 'Unchecked' }
+	$message = if ( $pending ) {
+		'Changing Codex chat access...'
+	} elseif ( -not $record ) {
+		'Run Setup.cmd -Repair to verify the Codex setting.'
+	} elseif ( -not $known ) {
+		'An administrator policy controls Codex in agents.'
+	} elseif ( $Busy -or $script:softwareJob ) {
+		'Waiting for the current operation to finish.'
+	} else {
+		'Excludes tool output. Listing, sharing and editing chats stay blocked.'
+	}
+	if ( $Chat.Feedback.Text -cne $message ) { $Chat.Feedback.Text = $message }
+}
+
+function Add-UiCodexChatAccess ( $List ) {
+
+	$row = New-UiRestrictionRow 'AllowCodexReads' 'Allow Codex to read other chats' '' (
+		'Allow reads by ID across workspaces, including Windows chats, without asking each time.'
+	)
+	$row.Margin = [Windows.Forms.Padding]::new( 0, 16, 0, 0 )
+	Add-UiLine $List $row
+	$chat = $row.Tag
+	$chat.Record = Get-AgentsCodexPolicyState $script:config
+	Update-UiCodexChatAccess $chat $false
+	$chat.Box.Add_Click({
+		param( $sender, $eventArgs )
+
+		$chat = $sender.Parent.Tag
+		Update-UiCodexChatAccess $chat (Test-UiSoftwareGuestBusy)
+		if ( -not $sender.Enabled ) { return }
+
+		try {
+			$action = if ( $sender.Checked ) { 'BlockCodexReads' } else { 'AllowCodexReads' }
+			Start-UiSoftwareWorker $action $chat.Record.Owner
+			Update-UiSoftwareExitAction
+			Update-UiRestrictionsDialog
+		} catch {
+			Show-UiError $_.Exception.Message -Failure $_ -Operation 'Change Codex chat access' -Owner $script:restrictionsDialog
+		}
+	})
+	return $chat
+}
+
 function Update-UiRestrictionsDialog {
 
 	if ( -not $script:restrictionsDialog ) { return }
 	$state  = $script:restrictionsDialog.Tag
 	$action = if ( $script:softwareJob ) { $script:softwareJob.Action }
 	$queued = $script:softwareJob -and $script:softwareJob['QueuedRestriction']
-	$busy   = $queued -or $action -in 'Install', 'GitOn', 'GitOff', 'GitStatus', 'Instructions' -or
+	$busy   = $queued -or $action -in 'Install', 'GitOn', 'GitOff', 'GitStatus', 'Instructions', 'AllowCodexReads', 'BlockCodexReads' -or
 		$script:softwareBatch -or (Test-UiSoftwareGuestBusy)
 
 	if ( $state.NeedsRead -and -not $busy -and -not $action ) {
@@ -221,6 +271,7 @@ function Update-UiRestrictionsDialog {
 			$state.Message = 'Could not check the setting. Reopen Restrictions to retry.'
 		}
 	}
+	if ( $state['Chat'] ) { Update-UiCodexChatAccess $state.Chat $busy }
 	$state.Box.Enabled = -not ($busy -or $state.NeedsRead) -and $state.Value -is [bool]
 	$state.Box.CheckState = if ( $state.Value -isnot [bool] ) { 'Indeterminate' } elseif ( $state.Value ) { 'Checked' } else { 'Unchecked' }
 	$message = if ( $action -in 'GitOn', 'GitOff' ) {
@@ -245,6 +296,20 @@ function Complete-UiRestrictionWorker ($Action, $Report, [string]$Failure, [stri
 	# A write belongs to the launcher. Its dialog may have been closed or reopened.
 	$dialog = $script:restrictionsDialog
 	$state  = if ( $dialog ) { $dialog.Tag }
+
+	if ( $Action -in 'AllowCodexReads', 'BlockCodexReads' ) {
+		if ( $state -and $state['Chat'] ) {
+			$state.Chat.Record = Get-AgentsCodexPolicyState $script:config
+			Update-UiCodexChatAccess $state.Chat $false
+		}
+		if ( $Failure ) {
+			$owner = if ( $dialog ) { $dialog } else { $script:form }
+			Show-UiError -Message $Failure -Operation 'Change Codex chat access' -Owner $owner
+		} else {
+			Set-UiStatus 'Codex chat preference saved.' 'Ready'
+		}
+		return
+	}
 
 	if ( $Action -eq 'Instructions' ) {
 		Complete-UiInstructionWorker $Failure $SubmittedText
@@ -323,6 +388,150 @@ function Set-UiRestrictionStatusSize ( $State ) {
 	$label.MinimumSize = [Drawing.Size]::new( 0, $size.Height )
 }
 
+function Save-UiClientPreference ( [scriptblock] $Update ) {
+
+	$guard = Enter-AgentsSettingsLock $script:configPath
+
+	try {
+		# A Windows-only choice needs no WSL worker or remount. Merge it
+		# with the latest settings in case a folder changed in another window.
+		$next = Read-UiConfig
+		& $Update $next
+		$revision = Save-SandboxConfig $next $script:configPath -ExpectedHash $next.AgentsUiRevision -PassThru
+
+		if ( $script:settingsRevision -ceq $next.AgentsUiRevision ) {
+			$script:settingsRevision = $revision
+		}
+		$next.AgentsUiRevision = $revision
+		$script:config = $next
+	} finally {
+		$guard.ReleaseMutex()
+		$guard.Dispose()
+	}
+}
+
+function Set-UiSshClientAccess ( [string] $App, [bool] $Allowed ) {
+
+	if ( -not (Get-AgentsSshClients).Contains( $App ) ) { throw 'Unknown SSH client.' }
+
+	Save-UiClientPreference {
+		param( $next )
+		$blocked = $next['BlockedSshClients']
+
+		if ( $next.Contains( 'BlockedSshClients' ) -and
+			($blocked -isnot [array] -or @($blocked | Where-Object { $_ -isnot [string] }).Count) ) {
+			throw 'The saved SSH client list is invalid. Check your settings before allowing connections.'
+		}
+
+		$remaining = @( $blocked | Where-Object { $_ -and $_ -ne $App } )
+		if ( -not $Allowed ) { $remaining += $App }
+
+		if ( $remaining.Count ) {
+			$next.BlockedSshClients = $remaining
+		} else {
+			$next.Remove( 'BlockedSshClients' )
+		}
+	}
+}
+
+function Add-UiEditorRestrictions ( $List ) {
+
+	$title        = [AgentsWSL.SectionHeading]::new()
+	$title.Text   = 'Desktop tools'
+	$title.Margin = [Windows.Forms.Padding]::new( 0, 24, 0, 8 )
+	Add-UiLine $List $title
+	$options = [ordered]@{
+		RestrictGrokAutomation = @(
+			'Block Grok Build automation'
+			'Disable the computer and browser automation extensions in new Grok Build windows opened here.'
+		)
+		RestrictVSCodeHistory = @(
+			'Limit VS Code history and tools'
+			'Turn off Copilot chat indexing, chat sync and automatic MCP discovery in the managed VS Code profile on next launch.'
+		)
+	}
+	$rows = @()
+
+	foreach ( $entry in $options.GetEnumerator() ) {
+		$row = New-UiRestrictionRow $entry.Key $entry.Value[0] $entry.Value[1]
+		if ( $rows.Count ) { $row.Margin = [Windows.Forms.Padding]::new( 0, 12, 0, 0 ) }
+		Add-UiLine $List $row
+		$box            = $row.Tag.Box
+		$box.Enabled    = $true
+		$box.CheckState = if ( Test-AgentsEditorRestriction $script:config $entry.Key ) { 'Checked' } else { 'Unchecked' }
+		$box.Add_Click({
+			param( $sender, $eventArgs )
+
+			$name    = $sender.Name
+			$enabled = -not $sender.Checked
+			try {
+				Save-UiClientPreference {
+					param( $next )
+					if ( $enabled ) { $next[$name] = $true } else { $next.Remove( $name ) }
+				}
+				$sender.Checked = $enabled
+			} catch {
+				Show-UiError $_.Exception.Message -Failure $_ -Operation 'Change desktop tools' -Owner $script:restrictionsDialog
+			}
+		})
+		$rows += $row.Tag
+	}
+	return @{ Heading = $title; Rows = $rows }
+}
+
+function Add-UiSshClientPermissions ( $List ) {
+
+	$title        = [AgentsWSL.SectionHeading]::new()
+	$title.Text   = 'Windows clients over SSH'
+	$title.Margin = [Windows.Forms.Padding]::new( 0, 24, 0, 4 )
+	Add-UiLine $List $title
+	$risk = New-UiLabel 'Windows tools and extensions can access local files and chat history. Use a Linux CLI to avoid desktop tools.'
+	$risk.Name   = 'WindowsClientAccess'
+	$risk.Dock   = 'Top'
+	$risk.Margin = [Windows.Forms.Padding]::new( 0, 0, 0, 8 )
+	Add-UiLine $List $risk
+	$scope = New-UiLabel 'Allow new connections and reconnects. Existing sessions stay open.'
+	$scope.Dock   = 'Top'
+	$scope.Margin = [Windows.Forms.Padding]::new( 0, 0, 0, 8 )
+	Add-UiLine $List $scope
+	$group              = [Windows.Forms.FlowLayoutPanel]::new()
+	$group.Dock         = 'Top'
+	$group.AutoSize     = $true
+	$group.AutoSizeMode = 'GrowAndShrink'
+	$group.Margin       = [Windows.Forms.Padding]::Empty
+	Add-UiLine $List $group
+
+	foreach ( $entry in (Get-AgentsSshClients).GetEnumerator() ) {
+		$box                       = [AgentsWSL.ThemeCheckBox]::new()
+		$box.Name                  = 'AllowSsh_' + $entry.Key
+		$box.Tag                   = $entry.Key
+		$box.Text                  = $entry.Value
+		$box.AccessibleName        = 'Allow ' + $entry.Value + ' over SSH'
+		$box.AccessibleDescription = $scope.Text
+		$box.AutoSize              = $true
+		$box.AutoCheck             = $false
+		$box.Checked               = Test-AgentsSshAllowed $script:config $entry.Key
+		$box.Margin                = [Windows.Forms.Padding]::new( 0, 4, 20, 6 )
+		$box.Add_Click({
+			param( $sender, $eventArgs )
+
+			try {
+				Set-UiSshClientAccess $sender.Tag (-not $sender.Checked)
+
+				foreach ( $choice in $sender.Parent.Controls ) {
+					$choice.Checked = Test-AgentsSshAllowed $script:config $choice.Tag
+				}
+				Set-UiLaunchAvailability $script:homeReady
+			} catch {
+				Show-UiError $_.Exception.Message -Failure $_ -Operation 'Change SSH access' -Owner $script:restrictionsDialog
+			}
+		})
+		$group.Controls.Add( $box )
+	}
+
+	return @{ Heading = $title; Risk = $risk; Scope = $scope; Group = $group }
+}
+
 function Show-UiRestrictionsDialog {
 
 	$dialog = [AgentsWSL.MonitorAwareForm]::new()
@@ -349,6 +558,9 @@ function Show-UiRestrictionsDialog {
 		$git.Tag.Feedback.AccessibleName = 'Git restriction status'
 		$git.Tag.Commands.Name           = 'RestrictedCommands'
 		$permissions = Add-UiAgentPermissions $list
+		$clients     = Add-UiSshClientPermissions $list
+		$editors     = Add-UiEditorRestrictions $list
+		$chat        = Add-UiCodexChatAccess $list
 		$actions                         = New-UiHomeDialogActions
 		$actions.Margin                  = [Windows.Forms.Padding]::new( 0, 16, 0, 0 )
 		$close                           = New-UiButton 'Close' 'CloseRestrictions'
@@ -361,9 +573,11 @@ function Show-UiRestrictionsDialog {
 			Purpose = $purpose; List = $list; Box = $box; Feedback = $git.Tag.Feedback; Commands = $git.Tag.Commands
 			NeedsRead = $true; Value = $null; Owner = [guid]::Empty; Message = ''
 			Permissions = $permissions
+			Chat = $chat
 			Fitting = $false; Resized = $false
-			Headings = @( $heading, $permissions.Heading )
-			Descriptions = @( $git.Tag.Commands, $git.Tag.Feedback, $permissions.Scope, $permissions.NetworkHelp ) +
+			Headings = @( $heading, $permissions.Heading, $clients.Heading, $editors.Heading )
+			Descriptions = @( $git.Tag.Commands, $git.Tag.Feedback, $permissions.Scope, $permissions.NetworkHelp, $clients.Risk, $clients.Scope ) +
+				@( $editors.Rows.Feedback ) + @( $chat.Commands, $chat.Feedback ) +
 				@( $permissions.Group.Controls | Where-Object { $_ -is [Windows.Forms.Label] } )
 		}
 		Initialize-UiRestrictionState $dialog.Tag

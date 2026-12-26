@@ -143,6 +143,10 @@ namespace AgentsWSL {
 				button.FlatAppearance.MouseOverBackColor = dark ? Hover : Color.Empty;
 				button.FlatAppearance.MouseDownBackColor = dark ? Selection : Color.Empty;
 				button.UseVisualStyleBackColor = !dark;
+				var launch = button as HomeAppButton;
+
+				if ( launch != null )
+					launch.UpdateIconLayout();
 			}
 
 			if ( control is NumericUpDown ) {
@@ -780,6 +784,7 @@ namespace AgentsWSL {
 		private Color imageSurface, imageInk;
 		private Timer animation;
 		private bool isLaunching;
+		private bool preparingIcon;
 
 		internal Rectangle InlineTitle { get; set; }
 
@@ -822,6 +827,7 @@ namespace AgentsWSL {
 				if ( isLaunching == value ) return;
 
 				isLaunching = value;
+				UpdateIconLayout();
 				UpdateAnimation();
 				Invalidate();
 
@@ -896,7 +902,28 @@ namespace AgentsWSL {
 		protected override void OnHandleCreated( EventArgs e ) {
 
 			base.OnHandleCreated( e );
+			UpdateIconLayout();
 			UpdateAnimation();
+		}
+
+		protected override void OnEnabledChanged( EventArgs e ) {
+			base.OnEnabledChanged( e );
+			UpdateIconLayout();
+		}
+
+		protected override void OnFontChanged( EventArgs e ) {
+			base.OnFontChanged( e );
+			UpdateIconLayout();
+		}
+
+		protected override void OnDpiChangedAfterParent( EventArgs e ) {
+			base.OnDpiChangedAfterParent( e );
+			UpdateIconLayout();
+		}
+
+		protected override void OnSizeChanged( EventArgs e ) {
+			base.OnSizeChanged( e );
+			UpdateIconLayout();
 		}
 
 		protected override void OnHandleDestroyed( EventArgs e ) {
@@ -990,7 +1017,21 @@ namespace AgentsWSL {
 			return preferred;
 		}
 
-		private void UpdateIconLayout() {
+		// Padding and Image both ask WinForms to lay out the parent. Prepare
+		// them when their inputs change, never while rendering a frame.
+		internal void UpdateIconLayout() {
+
+			if ( preparingIcon || Disposing || IsDisposed ) return;
+			preparingIcon = true;
+
+			try {
+				PrepareIcon();
+			} finally {
+				preparingIcon = false;
+			}
+		}
+
+		private void PrepareIcon() {
 
 			int dpi  = LayoutDpi;
 			int size = IconSize( dpi );
@@ -1019,12 +1060,33 @@ namespace AgentsWSL {
 
 			bool lightSurface = !String.IsNullOrEmpty( packageLogo ) && TileSurface.GetBrightness() > 0.5f;
 
-			if ( cachedSize == size && cachedLightSurface == lightSurface ) return;
+			if ( cachedSize != size || cachedLightSurface != lightSurface ) {
+				ReleaseImages();
+				cachedSize         = size;
+				cachedLightSurface = lightSurface;
+				installedIcon      = LoadPackageLogo( packageLogo, size, lightSurface ) ?? LoadInstalledIcon( iconSource, size );
+			}
 
-			ReleaseImages();
-			cachedSize         = size;
-			cachedLightSurface = lightSurface;
-			installedIcon      = LoadPackageLogo( packageLogo, size, lightSurface ) ?? LoadInstalledIcon( iconSource, size );
+			if ( !CanLaunch ) {
+				if ( installedIcon != null && disabledIcon == null )
+					disabledIcon = ToolStripRenderer.CreateDisabledImage( installedIcon );
+				return;
+			}
+
+			if ( Image != null && Image.Width == size + gap && imageSurface == BackColor && imageInk == ForeColor )
+				return;
+			var display = new Bitmap( size + gap, size );
+
+			using ( Graphics graphics = Graphics.FromImage( display ) ) {
+				DrawIcon( graphics, new Rectangle( 0, 0, size, size ) );
+			}
+			var previous = Image;
+			Image        = display;
+			imageSurface = BackColor;
+			imageInk     = ForeColor;
+
+			if ( previous != null )
+				previous.Dispose();
 		}
 
 		private static Bitmap LoadPackageLogo( string logo, int size, bool lightSurface ) {
@@ -1176,24 +1238,7 @@ namespace AgentsWSL {
 
 		protected override void OnPaint( PaintEventArgs e ) {
 
-			UpdateIconLayout();
-
 			if ( CanLaunch ) {
-				if ( Image == null || imageSurface != BackColor || imageInk != ForeColor ) {
-					int gap = IconTextGap( LayoutDpi );
-					var display = new Bitmap( cachedSize + gap, cachedSize );
-
-					using ( Graphics graphics = Graphics.FromImage( display ) ) {
-						DrawIcon( graphics, new Rectangle( 0, 0, cachedSize, cachedSize ) );
-					}
-					var previous = Image;
-					Image        = display;
-					imageSurface = BackColor;
-					imageInk     = ForeColor;
-
-					if ( previous != null )
-						previous.Dispose();
-				}
 				base.OnPaint( e );
 			} else {
 				// Only mute the launch surface. Setup and Info are siblings.
@@ -1249,10 +1294,7 @@ namespace AgentsWSL {
 				DrawAppIcon( graphics, icon );
 			} else if ( CanLaunch ) {
 				graphics.DrawImage( installedIcon, icon );
-			} else {
-				if ( disabledIcon == null )
-					disabledIcon = ToolStripRenderer.CreateDisabledImage( installedIcon );
-
+			} else if ( disabledIcon != null ) {
 				graphics.DrawImage( disabledIcon, icon );
 			}
 		}
@@ -1514,12 +1556,17 @@ namespace AgentsWSL {
 			int titleY      = Status.Text.Length == 0 ? ( height - line ) / 2 : ( height - 2 * line ) / 2;
 			Rectangle title = new Rectangle( left, titleY, textWidth, line );
 
-			if ( launch.InlineTitle != title ) {
+			bool titleChanged = launch.InlineTitle != title;
+
+			if ( titleChanged ) {
 				launch.InlineTitle = title;
 				launch.Invalidate();
 			}
 			Status.SetBounds( left, ( height - 2 * line ) / 2 + line, textWidth, line );
 			launch.SetBounds( 0, 0, width, height );
+
+			if ( titleChanged )
+				launch.UpdateIconLayout();
 		}
 	}
 
@@ -1674,33 +1721,85 @@ namespace AgentsWSL {
 
 	// Keep the sections aligned and switch the whole catalog to one column
 	// when an app's icon, title and actions no longer fit side by side.
+	public sealed class HomeLauncherViewport : Panel {
+		public readonly HomeLauncherGrid Grid = new HomeLauncherGrid();
+		internal readonly Panel Filtered = new Panel { Visible = false, Size = Size.Empty };
+
+		public HomeLauncherViewport() {
+			AutoScroll = true;
+			Controls.Add( Grid );
+			Controls.Add( Filtered );
+		}
+
+		// Visibility cascades through every button when the tab reappears.
+		// The viewport needs only the final sizes to decide whether to scroll.
+		protected override void OnVisibleChanged( EventArgs e ) {
+
+			BeginUpdate();
+
+			try {
+				base.OnVisibleChanged( e );
+			} finally {
+				EndUpdate();
+			}
+		}
+
+		public void BeginUpdate() {
+
+			SuspendLayout();
+			Grid.SuspendLayout();
+
+			foreach ( HomeLauncherSection section in Grid.Controls )
+				section.SuspendLayout();
+		}
+
+		public void EndUpdate() {
+
+			try {
+				foreach ( HomeLauncherSection section in Grid.Controls )
+					section.ResumeLayout( true );
+			} finally {
+				try {
+					Grid.ResumeLayout( true );
+				} finally {
+					ResumeLayout( true );
+				}
+			}
+		}
+	}
+
 	public sealed class HomeLauncherGrid : TableLayoutPanel {
-		private void FitColumns( int width ) {
+		private int ColumnsFor( int width ) {
 
 			int halfWidth = Math.Max( 0, width - Padding.Horizontal ) / 2;
-			int columns   = 2;
 
 			foreach ( HomeLauncherSection section in Controls )
-				if ( section.MinimumColumnWidth > halfWidth ) {
-					columns = 1;
-					break;
-				}
+				if ( section.MinimumColumnWidth > halfWidth )
+					return 1;
 
-			foreach ( HomeLauncherSection section in Controls )
-				section.SetLayoutColumns( columns );
+			return 2;
 		}
 
 		public override Size GetPreferredSize( Size proposedSize ) {
 
-			// The scrolling panel measures the docked grid before resizing it.
-			// Its height must already reflect the rows needed at this width.
-			if ( proposedSize.Width > 1 )
-				FitColumns( proposedSize.Width );
-			return base.GetPreferredSize( proposedSize );
+			// AutoScroll can try multiple widths. Measure the possible wrap
+			// without moving controls until the actual width is known.
+			int width = proposedSize.Width > 1 ? proposedSize.Width : ClientSize.Width;
+			int columns = ColumnsFor( width );
+			int height = Padding.Vertical;
+
+			foreach ( HomeLauncherSection section in Controls )
+				height += section.MeasureHeight( width, columns );
+
+			return new Size( 1, height );
 		}
 
 		protected override void OnLayout( LayoutEventArgs e ) {
-			FitColumns( ClientSize.Width );
+
+			int columns = ColumnsFor( ClientSize.Width );
+
+			foreach ( HomeLauncherSection section in Controls )
+				section.SetLayoutColumns( columns );
 			base.OnLayout( e );
 		}
 	}
@@ -1732,9 +1831,15 @@ namespace AgentsWSL {
 
 		public void SetTiles( HomeActionTile[] next ) {
 
+			// Even invisible controls keep their cell in GetControlFromPosition.
+			// Park them outside the table while retaining their handles and DPI.
+			var viewport = Parent.Parent as HomeLauncherViewport;
+
 			foreach ( HomeActionTile old in tiles )
-				if ( old.Parent == this && Array.IndexOf( next, old ) < 0 )
-					Controls.Remove( old );
+				if ( old.Parent == this && Array.IndexOf( next, old ) < 0 ) {
+					old.Visible = false;
+					viewport.Filtered.Controls.Add( old );
+				}
 			tiles = next;
 
 			foreach ( HomeActionTile tile in tiles )
@@ -1743,6 +1848,9 @@ namespace AgentsWSL {
 			UpdateTileMargins();
 			UpdateMinimumWidth();
 			PositionTiles();
+
+			foreach ( HomeActionTile tile in tiles )
+				tile.Visible = true;
 		}
 
 		private void UpdateTileMargins() {
@@ -1774,6 +1882,10 @@ namespace AgentsWSL {
 		protected override void OnFontChanged( EventArgs e ) {
 
 			base.OnFontChanged( e );
+			// A host with managed DPI scaling disabled changes the font
+			// after scaling. Recalculate from 96 DPI to avoid rounding drift.
+			if ( tiles != null )
+				UpdateTileMargins();
 			UpdateMinimumWidth();
 		}
 
@@ -1837,30 +1949,27 @@ namespace AgentsWSL {
 				1,
 				Parent.ClientSize.Width - Parent.Padding.Horizontal - Margin.Horizontal - Padding.Horizontal
 			);
-			int[] heights = new int[RowCount];
+			return new Size( 1, MeasureHeight( width, layoutColumns ) );
+		}
 
-			foreach ( Control child in Controls ) {
-				int row = GetRow( child );
+		internal int MeasureHeight( int width, int columns ) {
 
-				if ( row < 0 || row >= heights.Length ) continue;
+			if ( tiles.Length == 0 ) return 0;
+			Control heading = Controls[0];
+			int height = Padding.Vertical + heading.Margin.Vertical + heading.GetPreferredSize(
+				new Size( Math.Max( 1, width - heading.Margin.Horizontal ), 0 )
+			).Height;
 
-				int cell = GetColumnSpan( child ) == 2 ? width : GetColumn( child ) == 0 ? width / 2
-																							   : width - width / 2;
-				Size available = new Size(
-					Math.Max( 1, cell - child.Margin.Horizontal ),
-					0
-				);
-				heights[row] = Math.Max(
-					heights[row],
-					child.GetPreferredSize( available ).Height + child.Margin.Vertical
-				);
+			// A tile reserves its full height even without a second line.
+			for ( int i = 0; i < tiles.Length; i += columns ) {
+				int row = 0;
+
+				for ( int j = i; j < Math.Min( i + columns, tiles.Length ); j++ )
+					row = Math.Max( row, tiles[j].GetPreferredSize( Size.Empty ).Height + tiles[j].Margin.Vertical );
+				height += row;
 			}
-			int height = Padding.Vertical;
 
-			foreach ( int rowHeight in heights )
-				height += rowHeight;
-
-			return new Size( 1, height );
+			return height;
 		}
 	}
 

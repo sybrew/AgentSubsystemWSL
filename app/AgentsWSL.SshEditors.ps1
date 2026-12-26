@@ -120,6 +120,20 @@ function Copy-AgentsEditorExtension {
 	}
 }
 
+function New-AgentsSshResolverStartInfo ( $ExecutablePath, $Cli, $Data, $Extensions, $Id ) {
+	$info                        = [Diagnostics.ProcessStartInfo]::new()
+	$info.FileName               = $ExecutablePath
+	$info.WorkingDirectory       = $Data
+	$info.UseShellExecute        = $false
+	$info.CreateNoWindow         = $true
+	$info.RedirectStandardOutput = $info.RedirectStandardError = $true
+	$info.EnvironmentVariables['ELECTRON_RUN_AS_NODE'] = '1'
+	Clear-AgentsEditorOverrides $info
+	$info.Arguments = '"{0}" --user-data-dir "{1}" --extensions-dir "{2}" --install-extension {3}' -f $Cli, $Data, $Extensions, $Id
+
+	return $info
+}
+
 function Install-AgentsSshEditorResolver {
 	param($Definition, [string]$ExecutablePath, [string]$Data, [string]$Extensions, [string]$VendorExtensions)
 
@@ -172,16 +186,8 @@ function Install-AgentsSshEditorResolver {
 	if ( -not [IO.File]::Exists($cli) ) {
 		throw "Cannot find the $($Definition.Name) extension installer."
 	}
-	$info                        = [Diagnostics.ProcessStartInfo]::new()
-	$info.FileName               = $ExecutablePath
-	$info.WorkingDirectory       = $Data
-	$info.UseShellExecute        = $false
-	$info.CreateNoWindow         = $true
-	$info.RedirectStandardOutput = $info.RedirectStandardError = $true
-	$info.EnvironmentVariables['ELECTRON_RUN_AS_NODE'] = '1'
-	[void]$info.EnvironmentVariables.Remove('VSCODE_IPC_HOOK_CLI')
-	$info.Arguments = '"{0}" --user-data-dir "{1}" --extensions-dir "{2}" --install-extension {3}' -f $cli, $Data, $Extensions, $id
-	$process        = [Diagnostics.Process]::Start($info)
+	$info    = New-AgentsSshResolverStartInfo $ExecutablePath $cli $Data $Extensions $id
+	$process = [Diagnostics.Process]::Start($info)
 
 	try {
 		$out = $process.StandardOutput.ReadToEndAsync()
@@ -201,12 +207,77 @@ function Install-AgentsSshEditorResolver {
 	}
 }
 
+function Test-AgentsEditorRestriction ( $Preferences, [string] $Name ) {
+	if ( -not $Preferences.Contains( $Name ) ) { return $false }
+	if ( $Preferences[$Name] -isnot [bool] ) { throw "Expected a Boolean for $Name." }
+	return $Preferences[$Name]
+}
+
+function ConvertFrom-AgentsEditorSettings ( [string] $Text ) {
+	$strings = '"(?:\\.|[^"\\])*"'
+	$json    = [regex]::Replace($Text, $strings+'|//[^\r\n]*|/\*[\s\S]*?\*/|,(?=\s*[}\]])', {
+		param($match)
+		if ( $match.Value[0] -eq '"' ) { return $match.Value }
+		return ' '
+	})
+	return $json | ConvertFrom-Json -ErrorAction Stop
+}
+
+# JSONC markers identify only the properties we added. Existing preferences,
+# including identical values, belong to the operator. Ignore indentation changes
+# when matching our values, but keep edits to the values or comments inside them.
+function Remove-AgentsEditorRestrictions ( [string] $Text, $Privacy, [string] $Marker ) {
+	if ( -not $Text.Contains( $Marker ) ) { return $Text }
+
+	$tokens  = [regex]::Matches($Text, '"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/|[{}\[\],:]|[^\s{}\[\],:"/]+')
+	$updated = [Text.StringBuilder]::new( $Text )
+	$depth   = 0
+
+	# Work backwards so that each original token offset stays valid.
+	for ( $i = $tokens.Count - 1; $i -ge 2; --$i ) {
+		$token = $tokens[$i]
+		if ( $token.Value -in '}', ']' ) { ++$depth; continue }
+		if ( $token.Value -in '{', '[' ) { --$depth; continue }
+		if ( $depth -ne 1 -or $token.Value -cne $Marker ) { continue }
+
+		$key  = $tokens[$i - 2]
+		$name = $key.Value.Trim( '"' )
+
+		if ( $tokens[$i - 1].Value -ceq ':' -and $name -cin $Privacy.Keys ) {
+			$expected = ConvertTo-Json -Compress $Privacy[$name]
+			$actual   = ''
+			$next     = $i + 1
+
+			while ( $next -lt $tokens.Count -and $actual.Length -lt $expected.Length ) {
+				$actual += $tokens[$next].Value
+				++$next
+			}
+
+			if ( $actual -ceq $expected -and $next -lt $tokens.Count -and $tokens[$next].Value -in ',', '}' ) {
+				$last  = if ( $tokens[$next].Value -ceq ',' ) { $tokens[$next] } else { $tokens[$next - 1] }
+				$start = $key.Index
+				$space = [Environment]::NewLine + '  '
+
+				if ( $start -ge $space.Length -and $Text.Substring( $start - $space.Length, $space.Length ) -ceq $space ) {
+					$start -= $space.Length
+				}
+				[void] $updated.Remove( $start, $last.Index + $last.Length - $start )
+				continue
+			}
+		}
+		[void] $updated.Remove( $token.Index, $token.Length )
+	}
+
+	return $updated.ToString()
+}
+
 function Initialize-AgentsSshEditor {
 	param([Parameter(Mandatory)][ValidateSet('vscode', 'grok-build')][string]$App,
 		  [Parameter(Mandatory)][string]$SshConfigPath,
 		  [string]$ProfileDirectory = (Join-Path $env:LOCALAPPDATA ('AgentsWSL\Native-' + $App)),
 		  [string]$ExecutablePath = (Get-AgentsSshEditorExecutable $App),
-		  [string]$VendorExtensions)
+		  [string]$VendorExtensions,
+		  [Collections.IDictionary]$Preferences = (Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)))
 
 	$definition = Get-AgentsSshEditorDefinition $App
 
@@ -282,17 +353,30 @@ function Initialize-AgentsSshEditor {
 		}
 	}
 	$original = [IO.File]::ReadAllText($settingsPath)
-	$json     = $original
-	$strings  = '"(?:\\.|[^"\\])*"'
-	$json     = [regex]::Replace($json, $strings+'|//[^\r\n]*|/\*[\s\S]*?\*/|,(?=\s*[}\]])', {
-		param($match)
-		if ( $match.Value[0] -eq '"' ) {
-			return $match.Value
+	$current  = ConvertFrom-AgentsEditorSettings $original
+	$updated  = $original
+	$privacy  = [ordered]@{}
+	$marker   = '/* AgentSubSystem history restriction */'
+
+	if ( $App -eq 'vscode' ) {
+		$privacy['github.copilot.chat.localIndex.enabled'] = $false
+		$privacy['chat.sessionSync.enabled']               = $false
+		$privacy['chat.mcp.discovery.enabled']             = [ordered]@{
+			'claude-desktop'   = $false
+			'copilot'          = $false
+			'windsurf'         = $false
+			'cursor-global'    = $false
+			'cursor-workspace' = $false
 		}
 
-		return ' '
-	})
-	$current = $json | ConvertFrom-Json -ErrorAction Stop
+		if ( Test-AgentsEditorRestriction $Preferences 'RestrictVSCodeHistory' ) {
+			foreach ( $name in $privacy.Keys ) {
+				$connectionSettings[$name] = $privacy[$name]
+			}
+		} else {
+			$updated = Remove-AgentsEditorRestrictions $original $privacy $marker
+		}
+	}
 
 	foreach ( $name in $settings.Keys ) {
 		$setting = $current.PSObject.Properties[$name]
@@ -307,28 +391,29 @@ function Initialize-AgentsSshEditor {
 		if ( -not $property ) {
 			# Insert newly introduced options without reserializing the
 			# user's JSONC document or dropping its comments.
-			'"' + $name + '": ' + (ConvertTo-Json -Compress $connectionSettings[$name])
-		} else {
-			$expected  = $connectionSettings[$name]
-			$rightType = if ( $expected -is [int] ) { $property.Value -is [int] -or $property.Value -is [long] } else { $property.Value -is [bool] }
-
-			if ( -not $rightType -or $property.Value -ne $expected ) {
-				throw "Check the managed setting '$name' in $settingsPath before launching $($definition.Name)."
-			}
+			$ownership = if ( $privacy.Contains( $name ) ) { $marker + ' ' } else { '' }
+			'"' + $name + '": ' + $ownership + (ConvertTo-Json -Compress $connectionSettings[$name])
+		} elseif ( $property.Name -cne $name -or -not (Test-AgentsEditorSetting $property.Value $connectionSettings[$name]) ) {
+			throw "Check the managed setting '$name' in $settingsPath before launching $($definition.Name)."
 		}
 	})
 
 	if ( $missing.Count ) {
-		$opening = [regex]::Match($original, '\A(?:\s|//[^\r\n]*(?:\r?\n|$)|/\*[\s\S]*?\*/)*\{')
+		$opening = [regex]::Match($updated, '\A(?:\s|//[^\r\n]*(?:\r?\n|$)|/\*[\s\S]*?\*/)*\{')
 
 		if ( -not $opening.Success ) {
 			throw "Cannot extend the isolated editor settings in $settingsPath."
 		}
 		$extra = [Environment]::NewLine + '  ' + ($missing -join (',' + [Environment]::NewLine + '  ')) + ','
-		$temp  = Join-Path $user ('.settings-' + [guid]::NewGuid().ToString('N') + '.tmp')
+		$updated = $updated.Insert( $opening.Length, $extra )
+	}
+
+	if ( $updated -cne $original ) {
+		[void] ( ConvertFrom-AgentsEditorSettings $updated )
+		$temp = Join-Path $user ('.settings-' + [guid]::NewGuid().ToString('N') + '.tmp')
 
 		try {
-			[IO.File]::WriteAllText($temp, $original.Insert($opening.Length, $extra), [Text.UTF8Encoding]::new($false))
+			[IO.File]::WriteAllText($temp, $updated, [Text.UTF8Encoding]::new($false))
 
 			if ( [IO.File]::ReadAllText($settingsPath) -cne $original ) {
 				throw 'Editor settings changed during setup. Try opening the editor again.'
@@ -344,6 +429,31 @@ function Initialize-AgentsSshEditor {
 	Install-AgentsSshEditorResolver $definition $ExecutablePath $data $extensions $VendorExtensions
 }
 
+function Test-AgentsEditorSetting ( $Value, $Expected ) {
+
+	if ( $Expected -is [int] ) {
+		return ($Value -is [int] -or $Value -is [long]) -and $Value -eq $Expected
+	}
+
+	if ( $Expected -is [bool] ) {
+		return $Value -is [bool] -and $Value -eq $Expected
+	}
+
+	# MCP discovery previously used a single switch. Current versions default
+	# to importing Copilot CLI servers unless explicitly disabled.
+	if ( $Value -is [bool] ) { return -not $Value }
+	if ( $Value -isnot [pscustomobject] ) { return $false }
+	$copilot = $Value.PSObject.Properties['copilot']
+
+	if ( -not $copilot -or $copilot.Name -cne 'copilot' ) { return $false }
+
+	foreach ( $source in $Value.PSObject.Properties ) {
+		if ( $source.Value -isnot [bool] -or $source.Value ) { return $false }
+	}
+
+	return $true
+}
+
 function New-AgentsSshEditorStartInfo {
 	param([Parameter(Mandatory)][ValidateSet('vscode', 'grok-build')][string]$App,
 		  [Parameter(Mandatory)][string]$SshConfigPath,
@@ -353,8 +463,20 @@ function New-AgentsSshEditorStartInfo {
 		  [string]$RemoteFolder = '/home/agent/Workspace',
 		  [switch]$NamedWorkspace)
 
+	# Folder verification can use an older receipt while a new share is pending.
+	# Read editor preferences from the current Windows config at handoff.
+	$preferences = Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)
+	Assert-AgentsSshAllowed $preferences $App
 	$uriPath = ConvertTo-AgentsWorkspaceUriPath $RemoteFolder
-	Initialize-AgentsSshEditor -App $App -SshConfigPath $SshConfigPath -ProfileDirectory $ProfileDirectory -ExecutablePath $ExecutablePath -VendorExtensions $VendorExtensions
+	$settings = @{
+		App              = $App
+		SshConfigPath    = $SshConfigPath
+		ProfileDirectory = $ProfileDirectory
+		ExecutablePath   = $ExecutablePath
+		VendorExtensions = $VendorExtensions
+		Preferences      = $preferences
+	}
+	Initialize-AgentsSshEditor @settings
 	$profile               = [IO.Path]::GetFullPath($ProfileDirectory)
 	$info                  = [Diagnostics.ProcessStartInfo]::new()
 	$info.FileName         = $ExecutablePath
@@ -364,6 +486,12 @@ function New-AgentsSshEditorStartInfo {
 
 	if ( $App -eq 'grok-build' ) {
 		$info.Arguments += ' --classic'
+
+		if ( Test-AgentsEditorRestriction $preferences 'RestrictGrokAutomation' ) {
+			# Disable only the two Windows automation providers in this window.
+			$info.Arguments += ' --disable-extension cursor.cursor-computer-use'
+			$info.Arguments += ' --disable-extension cursor.cursor-browser-automation'
+		}
 	}
 	# Only managed workspaces use the sibling file. A directory can also end in .code-workspace.
 	$uri = 'vscode-remote://ssh-remote+agentswsl-' + $App + $uriPath
@@ -373,7 +501,7 @@ function New-AgentsSshEditorStartInfo {
 		$info.Arguments += ' --folder-uri "{0}"' -f $uri
 	}
 	[void]$info.EnvironmentVariables.Remove('ELECTRON_RUN_AS_NODE')
-	[void]$info.EnvironmentVariables.Remove('VSCODE_IPC_HOOK_CLI')
+	Clear-AgentsEditorOverrides $info
 
 	return $info
 }

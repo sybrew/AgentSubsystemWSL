@@ -69,6 +69,38 @@ If a file link still fails, check which editor Codex saved. The built-in **VS Co
 
 **Files missing in Grok Build after a restart?** Restarting the distro ends its editor server and terminal sessions. In the affected editor press **Ctrl+Shift+P** and choose **Developer: Reload Window** to start a fresh workspace session. Your enrolled key survives the restart.
 
+## Limit Windows client access
+
+**Folder access** controls Windows mounts in Linux. A desktop app can supply additional tools. For example, Codex desktop can read a Windows chat from an SSH session by ID. Each editor controls its own chat history.
+
+In **Home → Restrictions → Windows clients over SSH**, clear any connections you do not need. All five start enabled for compatibility. Changes apply immediately to new launches and connections through AgentSubSystem, including Explorer commands and SSH proxy reconnects. Close existing windows and sessions separately. The managed Codex → VS Code file handler needs both connections enabled for remote requests, even if you normally open shared files locally.
+
+Each checkbox controls an SSH profile. A program running under your Windows account could use another enabled profile. The checkboxes cannot revoke a running connection, disable a provider account or limit the files a Windows extension can open.
+
+Under **Desktop tools**, the Grok Build and VS Code restrictions start **off**. Each applies independently to new windows opened through AgentSubSystem. Your regular Windows editor profiles stay unchanged.
+
+| Client | What changes for AgentSubSystem | What to check |
+|---|---|---|
+| Codex desktop | Setup installs a [managed tool hook](https://developers.openai.com/codex/hooks/) in `agents`. Reads of other chats are off by default. | Enable **Allow Codex to read other chats** if you use chat links. The rule covers both Windows and guest chats. |
+| Grok Build | **Block Grok Build automation** disables the bundled computer-use and browser automation extensions in new classic editor windows. | [Past chat references](https://docs.grok.com/build/agents-window/learn/working-with-agents) remain available. This option does not isolate chats. |
+| Antigravity IDE | The managed launcher uses separate settings and extension directories. | Review [permissions](https://antigravity.google/docs/permissions/?app=antigravity-ide). Consider turning off **Conversation History**, **Agent Non-Workspace File Access** and **Enable Browser Tools**. These preferences can affect other sessions. |
+| VS Code | **Limit VS Code history and tools** disables Copilot’s [local session index and sync](https://code.visualstudio.com/docs/agents/run/sessions/session-history) and the editor’s automatic discovery of external MCP servers. | Prior history remains. In the remote Copilot session, use [Chat: Open Customizations → Tools](https://code.visualstudio.com/docs/agents/run/tools) to review extension tools. Other agents can load their own MCP servers. |
+| Claude desktop | You can block its managed SSH connection separately from Claude Code. | No desktop history isolation is assumed. |
+
+If your managed VS Code profile already has a conflicting setting, AgentSubSystem stops and identifies it. Turning the option off removes only unchanged settings marked as added by AgentSubSystem on the next launch or repair. Settings you supplied yourself stay in place.
+
+### Codex chat access
+
+**Allow Codex to read other chats** permits the desktop `read_thread` tool to read a known chat ID without a separate prompt for each read. This applies to every workspace in `agents`. The ID alone does not distinguish a local chat from a remote one. Any ID available to the agent can be used, including one found in a file.
+
+The hook sets `includeOutputs` to `false` to exclude separate command and tool results. The messages themselves can still contain private information, including pasted results. Once the managed policy is installed, changing the setting takes effect on the next tool call. Opening Restrictions reads the last confirmed choice without starting WSL.
+
+The switch only changes reads. The hook still blocks desktop chat listing, changes, sharing, handoffs, side chats, project listing, screen context and page references. Hook errors, new tool names, cloud execution or client paths that skip hooks can leave gaps.
+
+**Upgrading an existing workspace.** Run `.\Setup.cmd -Repair` from the updated installation, reconnect Codex and start a new chat. The policy turns on hook processing for Codex in `agents` even if you previously turned it off. Other trusted hooks can also run. Setup preserves an existing administrator file at `/etc/codex/requirements.toml`. If setup reports a conflict, the new rule is not installed.
+
+**For sensitive work**, close desktop sessions, turn off their connections and choose an app under **Home → CLI**. That avoids the Windows editor and its [local extensions](https://code.visualstudio.com/docs/configure/extensions/extension-runtime-security). The Linux agent still has its shared folders, network access and any tools or accounts you configure there. Agent instructions are guidance only.
+
 ## Group projects in a workspace
 
 1. Open **Home → Workspaces**. Name your first workspace or choose **+ New**.
@@ -120,7 +152,7 @@ Unsupported policies, including domain-specific network rules, stay with the app
 
 Each folder keeps the WSL path assigned when you add it. For example, two Windows folders named `Project` can have the paths `/work/Project` and `/work/Project-2`. Their order and paths survive a reboot.
 
-Watch **Verified access** for each folder’s progress. When filename exclusions are enabled, the counter shows how many entries have been scanned. Hover for the exact count and elapsed time. AgentSubSystem can check up to two new folders at a time and shares them together when the batch is ready.
+Watch **Verified access** for each folder’s progress. Linux reports entries as it scans. Windows reports the total covered by its index when it finishes. Hover for the count and elapsed time. AgentSubSystem can stage up to two new folders at a time and shares them together when the batch is ready.
 
 When Home says **Verifying folders. New folders appear when ready.**, open apps as usual. You can work in verified folders while new ones are checked. Changes to existing permissions still pause launches.
 
@@ -138,9 +170,21 @@ New projects start read-only. Adding a folder gives all agents in the distro acc
 
 You can edit access while verification runs. The latest edit takes priority over queued work. Additions scan the new folder for excluded names. Changing access usually updates the live mount. If a process holds a file open or WSL cannot verify a change, AgentSubSystem may restart `agents` and close its running sessions. If a check fails, choose **Retry folder check**. If the app restored a previous policy, review your edits and choose **Verify changes**.
 
-Use **Filename exclusions** to block matching file and directory names in all shares and the inbox. Patterns such as `*.key` match regardless of case. Names can still appear in listings, and newly created or renamed files can be readable between scans. To share an exact set of files, put only those files in a separate folder. With an empty pattern list the access check verifies mount roots without scanning the directory trees.
+Use **Filename exclusions** to block matching file and directory names in all shares and the inbox. Patterns such as `*.key` match regardless of case. With an empty pattern list, AgentSubSystem checks mount roots without scanning directory trees or starting a file watcher.
 
-Verified shares remain usable during routine rechecks. When the distro stops, its mounts disappear. The next start reapplies exclusions because files may have changed while WSL was offline.
+With exclusions enabled, Linux covers matching names before publishing a share. For supported patterns and folders, Windows finds the names directly. On NTFS, AgentSubSystem saves directory IDs, directory names, matching paths, link paths and a change journal checkpoint under `%LOCALAPPDATA%\AgentsWSL\ExclusionIndex`. This index stays on the PC. Keep the settings directory private.
+
+After a reboot or a tray reconnect, Windows checks each drive, folder, pattern set and journal history. A valid index lets Windows reread only changed directories and new subtrees. The first check of a new share needs a full scan. A change to the patterns, a damaged index or a gap in the journal also requires a fresh scan of the affected shares.
+
+Linux checks mount permissions and reapplies exclusions on every start. It groups matches by directory and uses up to four workers to apply and verify the masks. No Windows administrator access is required.
+
+Keep AgentSubSystem in the tray to monitor new names, renames and moved folders from Windows and Linux. Routine checks verify mounts without walking every tree. A full audit runs in the background every six hours while the workspace stays up. Reconnecting the tray does not reset that deadline.
+
+Windows recognizes standard cloud placeholders. Your sync provider may need to fetch directory listings. For junctions and symbolic links, Linux checks the links without following them, even on a cache hit.
+
+If a link cannot be verified, a folder contains an unsupported entry, or Windows discovery is unavailable, Linux scans that share itself. This can be slow on large shares, particularly if you exit the tray while leaving `agents` running. Verified shares remain usable during rechecks.
+
+**Exclusions take time to apply.** Names can appear in listings, and a new or renamed file can be readable until it is covered. For sensitive data, share a separate folder containing only the files you intend to expose.
 
 The Linux `agent` account has network access and can read anything you grant. Read-only mounts prevent writes. For stronger separation from your Windows account or its network, consider a separate account with its own file permissions or a dedicated VM.
 
@@ -220,7 +264,7 @@ Setup uses pinned downloads. For direct updates AgentSubSystem checks published 
 
 For the versions and downloads pinned by setup, open the [software lock file](../config/AgentsWSL.Software.lock.psd1). It records the Ubuntu snapshot date, package versions, vendor URLs and expected digests. If the bytes at a pinned URL change, setup stops.
 
-On repair or upgrade, setup checks installed Ubuntu packages and reuses cached downloads that match their checksums. It skips the Ubuntu snapshot refresh when all dependencies resolve locally. Missing packages or damaged downloads may still require an internet connection.
+On repair or upgrade, setup keeps newer installed patches in the same Ubuntu revision series and reuses cached downloads that match their checksums. It skips the Ubuntu snapshot refresh when all dependencies resolve locally. Missing packages or damaged downloads may still require an internet connection.
 
 ### JavaScript tools and Lighthouse
 

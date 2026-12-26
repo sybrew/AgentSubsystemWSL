@@ -4,6 +4,156 @@ Set-StrictMode -Version 2
 
 function Assert ([bool]$Value, [string]$Reason) { if ( -not $Value ) { throw $Reason } }
 
+function Get-AgentsConfigPath { return Join-Path $fixture 'sandbox.psd1' }
+
+function Assert-IsolatedEditor ( $Info, $App, [switch] $Restricted ) {
+	Assert ($Info.Arguments.Contains('--user-data-dir "') -and $Info.Arguments.Contains('--extensions-dir "')) 'Missing editor profile arguments.'
+
+	foreach ( $name in 'VSCODE_APPDATA', 'VSCODE_PORTABLE', 'VSCODE_IPC_HOOK_CLI' ) {
+		Assert (-not $Info.EnvironmentVariables.ContainsKey($name)) "$App inherited $name."
+		Assert ([Environment]::GetEnvironmentVariable($name) -ceq 'fixture-override') "The launcher changed the parent process's $name."
+	}
+
+	$options = $Info.Arguments
+
+	if ( $Restricted -and $App -eq 'grok-build' ) {
+		foreach ( $id in 'cursor.cursor-computer-use', 'cursor.cursor-browser-automation' ) {
+			$flag = " --disable-extension $id "
+			Assert ($options.Contains($flag)) "Grok Build can still use $id."
+			$options = $options.Replace($flag, ' ')
+		}
+	}
+	Assert ($options -notmatch '--disable-(?:extension|updates)') "Unexpected extension or update override in $App."
+}
+
+function Assert-EditorPrivacy ( $Settings, $App, [switch] $Restricted ) {
+
+	foreach ( $name in 'github.copilot.chat.localIndex.enabled', 'chat.sessionSync.enabled', 'chat.mcp.discovery.enabled' ) {
+		$property = $Settings.PSObject.Properties[$name]
+
+		if ( -not $Restricted -or $App -ne 'vscode' ) {
+			Assert ($null -eq $property) "Unexpected $name in $App."
+		} elseif ( $name -eq 'chat.mcp.discovery.enabled' ) {
+			foreach ( $source in 'claude-desktop', 'copilot', 'windsurf', 'cursor-global', 'cursor-workspace' ) {
+				$value = $property.Value.PSObject.Properties[$source].Value
+				Assert ($value -is [bool] -and -not $value) "MCP discovery for $source is enabled."
+			}
+		} else {
+			Assert ($property.Value -is [bool] -and -not $property.Value) "Expected $name to be disabled."
+		}
+	}
+}
+
+function Test-EditorPrivacyConflicts ( $Parameters, $SettingsFile, $Settings ) {
+
+	$key = 'chat.mcp.discovery.enabled'
+
+	foreach ( $choice in $false, @{copilot = $false} ) {
+		$Settings.$key = $choice
+		$text = $Settings | ConvertTo-Json -Depth 4
+		[IO.File]::WriteAllText( $SettingsFile, $text )
+		Initialize-AgentsSshEditor @Parameters
+		Assert ([IO.File]::ReadAllText( $SettingsFile ) -ceq $text) 'A safe MCP discovery preference changed.'
+	}
+
+	$cases = [ordered]@{
+		'github.copilot.chat.localIndex.enabled' = @($true, 0)
+		'chat.sessionSync.enabled'               = @($true, 'false')
+		'chat.mcp.discovery.enabled'             = @($true, @{}, @{copilot = $true}, @{copilot = $false; windsurf = $true})
+	}
+
+	foreach ( $name in $cases.Keys ) {
+		$prior = $Settings.$name
+
+		foreach ( $choice in $cases[$name] ) {
+			$Settings.$name = $choice
+			$text = $Settings | ConvertTo-Json -Depth 4
+			[IO.File]::WriteAllText( $SettingsFile, $text )
+			$refused = $false
+
+			try {
+				[void](New-AgentsSshEditorStartInfo @Parameters)
+			} catch {
+				$refused = $_.Exception.Message.Contains( $name )
+			}
+			Assert $refused "A conflicting $name setting passed profile verification."
+			Assert ([IO.File]::ReadAllText( $SettingsFile ) -ceq $text) 'A conflicting preference was silently overwritten.'
+			Initialize-AgentsSshEditor @Parameters -Preferences @{}
+			Assert ([IO.File]::ReadAllText( $SettingsFile ) -ceq $text) 'Opting out overwrote an operator setting.'
+		}
+		$Settings.$name = $prior
+	}
+}
+
+function Test-EditorRestrictionChanges ( $Parameters, $SettingsFile ) {
+	$appId   = $Parameters.App
+	$initial = [IO.File]::ReadAllText( $SettingsFile )
+	$policy  = Get-AgentsConfigPath
+	$both    = '@{ RestrictGrokAutomation = $true; RestrictVSCodeHistory = $true }'
+	$other   = if ( $appId -eq 'vscode' ) { 'RestrictGrokAutomation' } else { 'RestrictVSCodeHistory' }
+	[IO.File]::WriteAllText( $policy, ('@{ ' + $other + ' = $true }') )
+	Assert-IsolatedEditor (New-AgentsSshEditorStartInfo @Parameters) $appId
+	Assert ([IO.File]::ReadAllText( $SettingsFile ) -ceq $initial) 'A restriction for another editor changed this profile.'
+
+	[IO.File]::WriteAllText( $policy, $both )
+	$single = New-AgentsSshEditorStartInfo @Parameters
+	$multi  = New-AgentsSshEditorStartInfo @Parameters -NamedWorkspace -RemoteFolder '/home/agent/Workspaces/Example-0123456789abcdef'
+
+	foreach ( $window in $single, $multi ) {
+		Assert-IsolatedEditor $window $appId -Restricted
+		Assert ($window.Arguments.Contains('--classic') -eq ($appId -eq 'grok-build')) 'The restriction changed editor mode.'
+	}
+	$restricted = [IO.File]::ReadAllText( $SettingsFile )
+	Assert-EditorPrivacy (ConvertFrom-AgentsEditorSettings $restricted) $appId -Restricted
+
+	# SSH enrollment and repair call this directly, without the launcher.
+	Initialize-AgentsSshEditor @Parameters
+	Assert ([IO.File]::ReadAllText( $SettingsFile ) -ceq $restricted) 'Repair changed the enabled restrictions.'
+
+	# A fresh enrollment can be the first consumer of an enabled preference.
+	$fresh = $Parameters.Clone()
+	$fresh.ProfileDirectory += ' new'
+	Initialize-AgentsSshEditor @fresh
+	$freshPath = Join-Path $fresh.ProfileDirectory 'Data\User\settings.json'
+	Assert-EditorPrivacy (ConvertFrom-AgentsEditorSettings ([IO.File]::ReadAllText( $freshPath ))) $appId -Restricted
+
+	[IO.File]::WriteAllText( $policy, ('@{ BlockedSshClients = @("' + $appId + '") }') )
+	$blocked = $false
+
+	try {
+		[void] ( New-AgentsSshEditorStartInfo @Parameters )
+	} catch {
+		$blocked = $_.Exception.Message -like 'SSH access for *'
+	}
+	Assert ($blocked -and [IO.File]::ReadAllText( $SettingsFile ) -ceq $restricted) 'A blocked launch changed the editor profile.'
+	[IO.File]::WriteAllText( $policy, '@{}' )
+	$unrestricted = New-AgentsSshEditorStartInfo @Parameters
+	Assert-IsolatedEditor $unrestricted $appId
+	Assert ([IO.File]::ReadAllText( $SettingsFile ) -ceq $initial) 'Opting out did not restore the original settings.'
+
+	if ( $appId -ne 'vscode' ) { return }
+
+	# A matching unmarked choice belongs to the operator. So do later edits.
+	$existing = $initial.Insert( 1, '/* own settings */ "chat.sessionSync.enabled":false, "nested":{"chat.sessionSync.enabled":true},' )
+	[IO.File]::WriteAllText( $SettingsFile, $existing )
+	[IO.File]::WriteAllText( $policy, $both )
+	Initialize-AgentsSshEditor @Parameters
+	$enabled = [IO.File]::ReadAllText( $SettingsFile )
+	$edited  = $enabled.Insert( 1, '/* keep */ "editor.fontSize":17,' ).Replace( '"copilot":false', '"copilot":true' )
+	[IO.File]::WriteAllText( $SettingsFile, $edited )
+	[IO.File]::WriteAllText( $policy, '@{ RestrictVSCodeHistory = $false }' )
+	Initialize-AgentsSshEditor @Parameters
+	$text  = [IO.File]::ReadAllText( $SettingsFile )
+	$value = ConvertFrom-AgentsEditorSettings $text
+	Assert ($text.Contains('/* keep */') -and $text.Contains('/* own settings */') -and $value.'editor.fontSize' -eq 17) 'A user edit was lost.'
+	Assert ($value.'chat.mcp.discovery.enabled'.copilot -and -not $value.PSObject.Properties['github.copilot.chat.localIndex.enabled']) 'Edited and managed settings were confused.'
+	Assert ($false -eq $value.'chat.sessionSync.enabled' -and $value.nested.'chat.sessionSync.enabled') 'Operator choices were removed.'
+	Assert (-not $text.Contains('AgentSubSystem history restriction')) 'A retained setting was still marked as managed.'
+
+	[IO.File]::WriteAllText( $SettingsFile, $initial )
+	[IO.File]::WriteAllText( $policy, '@{}' )
+}
+
 function Test-NamedWorkspaceRoutes {
 
 	function Get-AgentsSshConfigPath ($App) { return $App }
@@ -48,7 +198,7 @@ function Test-EditorWorker ($FixtureRoot) {
 
 	$appDir = [IO.Directory]::CreateDirectory((Join-Path $FixtureRoot 'Portable app\app')).FullName
 
-	foreach ( $module in 'EditorWorker', 'AppLauncher', 'Apply', 'Policy', 'Volume', 'Wsl', 'GitPolicy', 'SshKeys', 'Apps' ) {
+	foreach ( $module in 'EditorWorker', 'AppLauncher', 'Apply', 'ExclusionBridge', 'Policy', 'Volume', 'Wsl', 'GitPolicy', 'SshKeys', 'Apps' ) {
 		$name = "AgentsWSL.$module.ps1"
 		[IO.File]::Copy((Join-Path $PSScriptRoot "..\app\$name"), (Join-Path $appDir $name))
 	}
@@ -143,6 +293,11 @@ function Invoke-AgentsEditorLaunch ($App,$Config,$RemoteFolder) {
 	Write-AgentsAtomicText (Join-Path $appDir 'mount-state.json') ($pending | ConvertTo-Json)
 	Check-Handoff $requestHash 'Folder access changed'
 	Check-Handoff $hash 'Folder access changed' -OpenAnyway
+	$request.BlockedSshClients = @('vscode')
+	Save-SandboxConfig $request $settings
+	Check-Handoff $requestHash 'SSH access for VS Code is off' -OpenAnyway
+	$request.Remove( 'BlockedSshClients' )
+	Save-SandboxConfig $request $settings
 	Check-Handoff $requestHash '' -OpenAnyway
 	$request.EditorWorkspaces.vscode = '/work/pending-other'
 	Save-SandboxConfig $request $settings
@@ -166,9 +321,16 @@ function Invoke-AgentsEditorLaunch ($App,$Config,$RemoteFolder) {
 $base    = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
 $fixture = Join-Path $base ('agentswsl-editor-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($fixture)
+$inherited = @{}
 
 try {
+	foreach ( $name in 'VSCODE_APPDATA', 'VSCODE_PORTABLE', 'VSCODE_IPC_HOOK_CLI' ) {
+		$inherited[$name] = [Environment]::GetEnvironmentVariable($name)
+		[Environment]::SetEnvironmentVariable($name, 'fixture-override')
+	}
+
 	foreach ( $app in 'vscode', 'grok-build' ) {
+		[IO.File]::WriteAllText( (Get-AgentsConfigPath), '@{}' )
 		$definition = Get-AgentsSshEditorDefinition $app
 		$root       = Join-Path $fixture $app
 		$profile    = Join-Path $root 'Isolated profile'
@@ -186,24 +348,32 @@ try {
 		$info       = New-AgentsSshEditorStartInfo @parameters
 		Assert ($info.FileName -ceq $exe -and -not $info.UseShellExecute) 'Wrong Windows editor process.'
 		Assert ($info.Arguments.Contains(('vscode-remote://ssh-remote+agentswsl-' + $app + '/home/agent/Workspace'))) 'Wrong SSH host or remote workspace.'
-		Assert ($info.Arguments -notmatch '--disable-(?:extension|updates)') 'Launch overrides editor extensions or updates.'
 		$selected = New-AgentsSshEditorStartInfo @parameters -RemoteFolder '/work/App #1'
 		Assert ($selected.Arguments.Contains(('ssh-remote+agentswsl-' + $app + '/work/App%20%231"'))) 'The selected remote workspace was not encoded safely.'
 		$folder = '/home/agent/Workspaces/Example-0123456789abcdef'
 		$multi  = New-AgentsSshEditorStartInfo @parameters -RemoteFolder $folder -NamedWorkspace
 		$target = '--file-uri "vscode-remote://ssh-remote+agentswsl-' + $app + $folder + '.code-workspace"'
-		Assert ($multi.Arguments.EndsWith($target) -and -not $multi.Arguments.Contains('--folder-uri') -and
-			$multi.Arguments.Contains('--classic') -eq ($app -eq 'grok-build')) 'The multi-root SSH file URI or editor mode changed.'
+		Assert ($multi.Arguments.EndsWith($target) -and -not $multi.Arguments.Contains('--folder-uri')) 'The multi-root SSH file URI changed.'
 		$direct = New-AgentsSshEditorStartInfo @parameters -RemoteFolder '/work/project.code-workspace'
 		Assert ($direct.Arguments.Contains('--folder-uri "') -and $direct.Arguments.EndsWith('/work/project.code-workspace"')) 'An ordinary folder was routed as a file.'
-		Assert ($info.Arguments.Contains('--user-data-dir "') -and $info.Arguments.Contains('--extensions-dir "') -and
-			-not $info.EnvironmentVariables.ContainsKey('VSCODE_IPC_HOOK_CLI')) 'Editor profile is not isolated.'
+
+		foreach ( $window in $info, $selected, $multi, $direct ) {
+			Assert-IsolatedEditor $window $app
+			Assert ($window.Arguments.Contains('--new-window') -and $window.Arguments.Contains('--classic') -eq ($app -eq 'grok-build')) 'Wrong editor window mode.'
+			Assert (-not $window.EnvironmentVariables.ContainsKey('ELECTRON_RUN_AS_NODE')) 'Editor window started in Node mode.'
+		}
 		$extensionDir = Join-Path $profile 'Extensions'
+		$installer    = New-AgentsSshResolverStartInfo $exe 'fixture-cli.js' (Join-Path $profile 'Data') $extensionDir $definition.Extension
+		Assert-IsolatedEditor $installer 'resolver'
+		Assert ($installer.EnvironmentVariables['ELECTRON_RUN_AS_NODE'] -ceq '1' -and
+			$installer.Arguments.EndsWith('--install-extension ' + $definition.Extension)) 'Wrong resolver install mode or ID.'
 		Assert (@([IO.Directory]::GetDirectories($extensionDir)).Count -eq 1 -and $null -ne (Find-AgentsEditorExtension $extensionDir $definition.Extension)) 'Isolated editor must contain only its resolver.'
 		$settingsFile = Join-Path $profile 'Data\User\settings.json'
 		$current      = [IO.File]::ReadAllText($settingsFile) | ConvertFrom-Json
 		Assert ($current.'remote.SSH.configFile' -ceq $config -and -not $current.'remote.SSH.enableAgentForwarding') 'Wrong SSH config or forwarded agent.'
 		Assert ($current.'remote.SSH.connectTimeout' -gt 14400) 'The resolver would time out before guest protection.'
+		Assert-EditorPrivacy $current $app
+		Test-EditorRestrictionChanges $parameters $settingsFile
 
 		if ( $app -eq 'vscode' ) {
 			Assert ($true -eq $current.'remote.SSH.useLocalServer') 'VS Code should use a direct SSH process.'
@@ -219,6 +389,9 @@ try {
 
 		if ( $app -eq 'vscode' ) {
 			$current.PSObject.Properties.Remove('remote.SSH.useLocalServer')
+			$current.PSObject.Properties.Remove('github.copilot.chat.localIndex.enabled')
+			$current.PSObject.Properties.Remove('chat.sessionSync.enabled')
+			$current.PSObject.Properties.Remove('chat.mcp.discovery.enabled')
 		}
 		[IO.File]::Delete((Join-Path $profile 'Data\User\.agentswsl-editor-preferences-v2'))
 		$current | Add-Member -NotePropertyName 'git.enabled' -NotePropertyValue $false
@@ -227,10 +400,12 @@ try {
 		$current | Add-Member -NotePropertyName 'nested' -NotePropertyValue @{ 'git.enabled' = $false }
 		$legacy = '/* user comment */' + [Environment]::NewLine + ($current | ConvertTo-Json -Depth 4)
 		[IO.File]::WriteAllText($settingsFile, $legacy)
+		[IO.File]::WriteAllText( (Get-AgentsConfigPath), '@{ RestrictVSCodeHistory = $true }' )
 		Initialize-AgentsSshEditor @parameters
 		$repaired = [IO.File]::ReadAllText($settingsFile)
 		Assert ($repaired.Contains('/* user comment */') -and $repaired.Contains('editor.fontSize') -and $repaired.Contains('14430')) 'Repair lost prior settings or did not extend the timeout.'
-		$prefs = $repaired.Substring($repaired.IndexOf('{')) | ConvertFrom-Json
+		$prefs = ConvertFrom-AgentsEditorSettings $repaired
+		Assert-EditorPrivacy $prefs $app -Restricted
 		Assert (-not $prefs.PSObject.Properties['git.enabled'] -and -not $prefs.PSObject.Properties['update.mode'] -and
 			$prefs.'git.autofetch' -and $false -eq $prefs.nested.'git.enabled') 'Migration damaged operator choices or retained forced defaults.'
 		$operator = $repaired.Insert($repaired.IndexOf('{') + 1, '"git.enabled":false,')
@@ -258,6 +433,7 @@ try {
 				$refused = $_.Exception.Message -like '*remote.SSH.useLocalServer*'
 			}
 			Assert $refused 'Launcher accepted a numeric local server switch.'
+			Test-EditorPrivacyConflicts $parameters $settingsFile $prefs
 		}
 		$current.'remote.SSH.configFile' = 'foreign config'
 		[IO.File]::WriteAllText($settingsFile, ($current | ConvertTo-Json -Depth 4))
@@ -272,8 +448,12 @@ try {
 	}
 	Test-NamedWorkspaceRoutes
 	Test-EditorWorker $fixture
-	'PASS Native editor identity, resolver, workspace, profile repair, worker handoff, failure reporting and cleanup.'
+	'PASS Native editor identity, resolver, workspace, opt-in restrictions, profile repair, worker handoff, failure reporting and cleanup.'
 } finally {
+	foreach ( $name in $inherited.Keys ) {
+		[Environment]::SetEnvironmentVariable($name, $inherited[$name])
+	}
+
 	if ( [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($fixture)) -eq $base -and
 		[IO.Path]::GetFileName($fixture) -cmatch '^agentswsl-editor-[a-f0-9]{32}$' ) {
 		[IO.Directory]::Delete($fixture, $true)

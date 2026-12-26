@@ -10,6 +10,7 @@
 . (Join-Path $PSScriptRoot 'AgentsWSL.About.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.AppLauncher.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.Readiness.ps1')
+. (Join-Path $PSScriptRoot 'AgentsWSL.Exclusions.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.SshKeys.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.NativeIDE.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.SshEditors.ps1')
@@ -417,11 +418,14 @@ function Set-UiLaunchAvailability ([bool]$Ready) {
 			if ( $command -ceq 'ssh:claude' ) {
 				$enrolled = $enrolled -and (Get-UiClaudeDesktopState) -ceq 'Installed'
 			}
+			$allowed        = Test-AgentsSshAllowed $script:config $command.Substring( 4 )
 			$item.Available = $enrolled
-			$item.Enabled   = $Ready -and $enrolled -and $script:protectionState -ne 'Failed' -and
+			$item.Enabled   = $allowed -and $Ready -and $enrolled -and $script:protectionState -ne 'Failed' -and
 				-not ($script:pendingSshLaunches.ContainsKey($command) -or $script:editorLaunchJobs.ContainsKey($command))
 			$item.Text        = $item.Name
-			$item.ToolTipText = $item.AccessibleDescription = if ( $item.Enabled ) { '' } elseif ( -not $enrolled ) {
+			$item.ToolTipText = $item.AccessibleDescription = if ( -not $allowed ) {
+				'SSH access is off in Restrictions.'
+			} elseif ( $item.Enabled ) { '' } elseif ( -not $enrolled ) {
 				'Set up this SSH client on Home.'
 			} elseif ( -not $Ready -or $script:protectionState -eq 'Failed' ) {
 				'See Folder access for the current status.'
@@ -449,6 +453,11 @@ function Set-UiLaunchAvailability ([bool]$Ready) {
 		$knownMissing = $script:homeChecked.Contains($command) -and -not $script:homeAvailable.Contains($command)
 
 		if ( $command -ceq 'antigravity' -and -not $editor ) {
+			if ( -not (Test-AgentsSshAllowed $script:config $command) ) {
+				$item.Enabled = $false
+				$item.ToolTipText = $item.AccessibleDescription = 'SSH access is off in Restrictions.'
+				continue
+			}
 			$item.Enabled = $Ready -and $script:protectionState -ne 'Failed' -and
 				-not ($script:pendingSshLaunches.ContainsKey($command) -or $script:editorLaunchJobs.ContainsKey($command))
 		} else {
@@ -1076,6 +1085,11 @@ function Start-UiAgent {
 	}
 
 	$script:config     = Read-UiConfig
+	if ( ($Command -clike 'ssh:*' -or ($Command -ceq 'antigravity' -and (Test-UiNativeAntigravity))) -and
+		-not (Test-AgentsSshAllowed $script:config ($Command -creplace '^ssh:', '')) ) {
+		Set-UiStatus 'SSH access is off in Restrictions.' 'Info'
+		return
+	}
 	$script:mountState = Get-AgentsMountState
 
 	if ( ($Command -ceq 'grok-build' -or ($Command -ceq 'antigravity' -and -not (Test-UiNativeAntigravity))) -and
@@ -1336,7 +1350,7 @@ function New-AgentsMainForm {
 	})
 	$bar.Controls.Add($script:folderRecovery, 1, 0)
 	$exclusions = New-UiButton 'Filename exclusions...' 'EditExclusions'
-	Set-UiSettingHelp $exclusions 'Block agents from opening matching files and folders in all shared folders and the inbox. New matches are blocked on the next scan.'
+	Set-UiSettingHelp $exclusions 'Block matching files and folders in shared folders and the inbox. New names may be readable until the check finishes.'
 	$exclusions.Add_Click({ try { Edit-UiFilenameExclusions } catch { Show-UiError $_.Exception.Message -Failure $_ } })
 	$bar.Controls.Add($exclusions, 2, 0)
 	$script:addFolder                       = New-UiButton '+ Add folder' 'AddFolder'
@@ -1469,7 +1483,7 @@ function Show-UiMainWindow {
 function Test-UiInstallInProgress {
 	# Live inventory can also be applying an upgrade to an older guest.
 	return ($script:claudeCliInstall -or $script:softwareBatch -or ($script:softwareJob -and
-		($script:softwareJob['QueuedRestriction'] -or $script:softwareJob.Action -in 'GitOn', 'GitOff', 'Instructions' -or
+		($script:softwareJob['QueuedRestriction'] -or $script:softwareJob.Action -in 'GitOn', 'GitOff', 'Instructions', 'AllowCodexReads', 'BlockCodexReads' -or
 		($script:softwareJob.Action -eq 'Check' -and ($script:softwareOutcome -or
 		($script:softwareJob['Background'] -and -not $script:softwareJob['PublishersOnly']))))))
 }
@@ -1796,6 +1810,7 @@ function Start-AgentsWindow {
 				Update-UiInstructionsDialog
 				Update-UiWslShutdown
 				Update-UiVmStatus
+				Update-UiExclusionMonitor
 				Update-UiScheduledSoftwareCheck
 			})
 			$script:timer.Start()
@@ -1827,6 +1842,7 @@ function Start-AgentsWindow {
 			Stop-AgentsTelemetry
 			Stop-UiAppProbe
 			Stop-UiProtectionMonitor
+			Stop-UiExclusionMonitor -Exiting
 
 			foreach ( $job in $script:editorLaunchJobs.Values ) {
 				Close-UiEditorLaunchJob $job

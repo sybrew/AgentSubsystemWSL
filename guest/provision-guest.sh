@@ -12,6 +12,7 @@ umask 077
 state=/var/lib/agentswsl
 txn=$state/mount-transaction
 files=(/etc/fstab /etc/wsl.conf /etc/agentswsl-hidden-globs /etc/agentswsl-hide-roots
+	   /usr/local/sbin/agentswsl-watch-exclusions
 	   /usr/local/sbin/agentswsl-hide-secrets /usr/local/sbin/agentswsl-check-folders /usr/local/bin/agentswsl-launch
    /usr/local/sbin/agentswsl-live-folders /etc/systemd/system/agentswsl-folders-retry.service
    /etc/systemd/system/agentswsl-folders-retry.timer /etc/systemd/system/agentswsl-hide.service
@@ -54,6 +55,24 @@ validate_owner() {
 }
 
 case "$1" in
+repair-exclusions)
+	validate_owner "$@"
+	[[ $# == 5 ]]
+	printf '%s' "$5" | base64 -d | /usr/bin/python3 -IB - "$3" "$4"
+	;;
+watch)
+	validate_owner "$@"
+	[[ $# == 6 ]]
+	[[ -f /usr/local/sbin/agentswsl-watch-exclusions ]] || exit 76
+	# Bind the Windows paths to their exact declared Linux destinations.
+	# Keep event names in the input stream, never in a command line.
+	printf '%s' "$3" | base64 -d | sed "s/@UID@/$(id -u agent)/g;s/@GID@/$(id -g agent)/g" | cmp -s - /etc/fstab
+	[[ "$(cat /etc/agentswsl-hidden-globs)" == "$(printf '%s' "$4" | base64 -d)" ]]
+	[[ "$(cat /etc/agentswsl-hide-roots)" == "$(printf '%s' "$5" | base64 -d)" ]]
+	# Bound the guest worker as well as the Windows client. A stalled move
+	# must release the locks so the watchdog can reconcile the entire tree.
+	printf '%s' "$6" | base64 -d | timeout -k 5s 75s /usr/bin/python3 -IB /usr/local/sbin/agentswsl-watch-exclusions
+	;;
 display-mode)
 	validate_owner "$@"
 	[[ $# == 4 && ( $3 == true || $3 == false ) ]]
@@ -70,10 +89,14 @@ live-add|live-remove|live-access|rollback-live)
 	if [[ $action == rollback-live && ! -e $txn && ! -L $txn ]]; then exit 0; fi
 	printf '%s' "${!#}" | base64 -d | /usr/bin/python3 -I -B - "$action" "${@:3:$#-3}"
 	;;
-repair-profile)
+codex-thread-policy|repair-profile)
 	validate_owner "$@"
-	[[ $# -eq 3 ]]
-	printf '%s' "$3" | base64 -d | /usr/bin/python3 -I -B -
+	if [[ $action == codex-thread-policy && $# -eq 4 && ( $3 == allow || $3 == block ) ]]; then
+		printf '%s' "$4" | base64 -d | /usr/bin/python3 -I -B - "$3"
+	else
+		[[ $# -eq 3 ]]
+		printf '%s' "$3" | base64 -d | /usr/bin/python3 -I -B -
+	fi
 	;;
 adopt)
 	# Positively identify the legacy AgentsWSL distribution before granting ownership.
@@ -295,7 +318,7 @@ AccuracySec=1
 UNIT
 	cat > /etc/systemd/system/agentswsl-hide.timer <<'UNIT'
 [Unit]
-Description=Refresh configured filename exclusions
+Description=Check filename notifications and recover missing coverage
 ConditionFileNotEmpty=/etc/agentswsl-hidden-globs
 [Timer]
 OnBootSec=20

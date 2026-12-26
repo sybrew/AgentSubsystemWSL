@@ -1,6 +1,42 @@
 # SPDX-FileCopyrightText: 2026 Sybre Waaijer, CyberWire B.V.
 # SPDX-License-Identifier: MIT
 
+function Get-AgentsSshClients {
+	return [ordered]@{
+		antigravity  = 'Antigravity'
+		claude       = 'Claude desktop'
+		codex        = 'Codex desktop'
+		'grok-build' = 'Grok Build'
+		vscode       = 'VS Code'
+	}
+}
+
+# This policy belongs to Windows. Never infer it from an earlier guest mount
+# receipt, which can still be valid while a new client restriction is active.
+function Test-AgentsSshAllowed ( $Config, [string] $App ) {
+
+	if ( -not (Get-AgentsSshClients).Contains( $App ) ) { return $false }
+	if ( $Config -isnot [Collections.IDictionary] ) { return $false }
+	if ( -not $Config.Contains( 'BlockedSshClients' ) ) { return $true }
+	$blocked = $Config['BlockedSshClients']
+
+	if ( $blocked -isnot [array] ) { return $false }
+
+	foreach ( $entry in $blocked ) {
+		if ( $entry -isnot [string] -or $entry -eq $App ) { return $false }
+	}
+
+	return $true
+}
+
+function Assert-AgentsSshAllowed ( $Config, [string] $App ) {
+
+	if ( -not (Test-AgentsSshAllowed $Config $App) ) {
+		$name = (Get-AgentsSshClients)[$App]
+		throw "SSH access for $name is off in Home > Restrictions. Use a Linux CLI or allow this connection."
+	}
+}
+
 # Home shortcuts are Linux executable names. They never supply shell fragments or host commands.
 function Get-AgentsBuiltInApps {
 	@(
@@ -75,6 +111,15 @@ function ConvertTo-AgentsWorkspaceUriPath {
 	$path = Get-AgentsWorkspacePath $RemoteFolder
 
 	return (($path.Split('/') | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/')
+}
+
+# These inherited overrides can redirect a managed editor to the Windows
+# profile or an existing process despite an explicit --user-data-dir.
+function Clear-AgentsEditorOverrides ( [Diagnostics.ProcessStartInfo] $StartInfo ) {
+
+	foreach ( $name in 'VSCODE_APPDATA', 'VSCODE_PORTABLE', 'VSCODE_IPC_HOOK_CLI' ) {
+		[void] $StartInfo.EnvironmentVariables.Remove( $name )
+	}
 }
 
 function Update-AgentsLegacyEditorPreferences {
