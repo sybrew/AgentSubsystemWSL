@@ -28,6 +28,7 @@ app/AgentsWSL.ExplorerShareDialog.ps1
 app/AgentsWSL.FirstRun.ps1
 app/AgentsWSL.GitPolicy.ps1
 app/AgentsWSL.HomeWindow.ps1
+app/AgentsWSL.InstructionsWindow.ps1
 app/AgentsWSL.ModernMenu.ps1
 app/AgentsWSL.NativeIDE.ps1
 app/AgentsWSL.OpenEditor.ps1
@@ -82,6 +83,7 @@ build/release.py
 build/SetupLauncher.cs
 config/AgentsWSL.Software.lock.psd1
 config/reusable-settings.json
+config/instructions.json
 config/sandbox.psd1
 CONTRIBUTING.md
 docs/Clean-machine-tests.md
@@ -140,6 +142,7 @@ tests/AgentsWSL.HomeProfile.Tests.py
 tests/AgentsWSL.HomeVisibility.Tests.ps1
 tests/AgentsWSL.HomeWindow.Tests.ps1
 tests/AgentsWSL.Icons.Tests.ps1
+tests/AgentsWSL.InstructionsWindow.Tests.ps1
 tests/AgentsWSL.Installer.Tests.py
 tests/AgentsWSL.ModernMenu.Tests.ps1
 tests/AgentsWSL.NativeIDE.Tests.ps1
@@ -175,6 +178,8 @@ tests/AgentsWSL.WorkspacePowerWindow.Tests.ps1
 tests/AgentsWSL.Workspaces.Tests.ps1
 tests/AgentsWSL.Workspaces.Tests.py
 tests/AgentsWSL.WslEnvironment.Tests.ps1
+tests/Get-FixtureRoot.ps1
+tests/offline.py
 tests/policy-recorder.c
 tests/Test-DisposableDistro.ps1
 tests/Test-ExplorerCommands.py

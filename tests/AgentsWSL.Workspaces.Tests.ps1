@@ -18,7 +18,8 @@ function Assert-GroupError ($Action, $Expected) {
 	throw "Expected workspace error containing '$Expected'."
 }
 
-$fixture = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('workspace-' + [guid]::NewGuid().ToString('N'))))
+$parent  = & "$PSScriptRoot\Get-FixtureRoot.ps1"
+$fixture = [IO.Directory]::CreateDirectory((Join-Path $parent ('workspace-' + [guid]::NewGuid().ToString('N'))))
 $path = Join-Path $fixture.FullName 'settings.psd1'
 $base = Join-Path $fixture.FullName 'Projects'
 $other = Join-Path $fixture.FullName 'Other'

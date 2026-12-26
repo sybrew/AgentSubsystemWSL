@@ -21,7 +21,7 @@ try {
 		$line = [Console]::ReadLine()
 		if ( $null -eq $line ) { throw 'The worker did not receive agent instructions.' }
 		$bytes = [Convert]::FromBase64String($line)
-		Set-AgentsInstructionText ([Text.UTF8Encoding]::new($false, $true).GetString($bytes))
+		Set-AgentsInstructionSettings ([Text.UTF8Encoding]::new($false, $true).GetString($bytes))
 		$result = @{ Message = 'Agent instructions saved.'; Rows = @() }
 	} elseif ( $Action -eq 'Install' ) {
 		Install-AgentsSoftwareUpdate -Id $Id -Version $Version -ExpectedRelease $ExpectedRelease -AllowRecent:$AllowRecent -AllowPublisherTrust:$AllowPublisherTrust -ReportProgress 6>$null
@@ -45,7 +45,7 @@ try {
 		$offline = $inventory.Cached -and $inventory.GuestState -in 'Stopped', 'Unavailable'
 
 		if ( $Action -eq 'Check' -and ($inventory.GuestState -eq 'Running' -or $offline) ) {
-			$ids = @($inventory.Installed | Where-Object { $_ -cin @('codex', 'grok', 'grok-build', 'agy', 'antigravity') })
+			$ids = @($inventory.Installed | Where-Object { $_ -cin @('codex', 'grok', 'grok-build', 'agy', 'antigravity', 'node', 'bun', 'lighthouse') })
 
 			if ( $ids.Count ) {
 				$result.Rows = @(Get-AgentsSoftwareUpdates -Id $ids -Offline:$offline -ReportPublisherPhase:$Background 6>$null)

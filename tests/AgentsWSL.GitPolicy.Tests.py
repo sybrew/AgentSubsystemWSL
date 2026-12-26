@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('git_policy', ROOT / 'guest' / 'git-policy.py')
 policy = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(policy)
+DEFAULTS = json.loads((ROOT / 'config/instructions.json').read_text(encoding='utf-8'))
+GIT_INSTRUCTION = DEFAULTS['Git']
 
 
 @unittest.skipUnless(os.name == 'posix' and Path('/proc').is_dir(), 'Linux guest dispatch')
@@ -108,7 +110,8 @@ if (action, fault) in (("rules off", "rules"), ("off", "apply")):
         home = self.root / 'agent home'
         home.mkdir()
         def apply(text, token):
-            payload = base64.b64encode(text.encode()).decode('ascii')
+            document = {'custom': text, 'git': GIT_INSTRUCTION, 'dependency': DEFAULTS['Dependency']}
+            payload = base64.b64encode(json.dumps(document).encode()).decode('ascii')
             return subprocess.run(['bash', '-s', '--', 'agent-rules', token, payload, helper],
                                   input=self.script, text=True, capture_output=True, timeout=5,
                                   env={**os.environ, 'HOME': str(home)})
@@ -118,12 +121,12 @@ if (action, fault) in (("rules off", "rules"), ("off", "apply")):
         self.assertFalse(path.exists())
         result = apply(custom, self.token)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(policy.GIT_INSTRUCTION, path.read_text())
+        self.assertIn(GIT_INSTRUCTION, path.read_text())
         self.assertIn(custom, path.read_text())
         (self.root / 'gate').unlink()
         result = apply(custom, self.token)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn(policy.GIT_INSTRUCTION, path.read_text())
+        self.assertNotIn(GIT_INSTRUCTION, path.read_text())
         self.assertIn(custom, path.read_text())
 
     def detect_gate(self, token=None, owner='LOCAL', target=None):
@@ -448,7 +451,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(list(elsewhere.iterdir()), [])
 
     def test_git_guidance_limits_a_refusal_to_the_blocked_operation(self):
-        policy.sync_rules(self.root, True)
+        policy.sync_rules(self.root, True, git=GIT_INSTRUCTION)
         rule = (self.root / '.codex/AGENTS.md').read_text(encoding='utf-8')
         self.assertIn('permits read-only Git checks', rule)
         self.assertIn('git status', rule)
@@ -459,17 +462,41 @@ class PolicyTests(unittest.TestCase):
         self.assertIn('Continue independent authorized work unless', rule)
         self.assertNotIn('If a command is refused, stop', rule)
 
+    def test_independent_instruction_choices_and_effective_restriction(self):
+        path = self.root / '.codex/AGENTS.md'
+        self.assertIn('at most once per session', DEFAULTS['Dependency'])
+
+        for restricted in (True, False):
+            for dependency in ('', 'isolation guidance'):
+                for git in ('', 'custom rule'):
+                    policy.sync_rules(self.root, restricted, 'operator text', dependency=dependency, git=git)
+                    text = path.read_text()
+                    self.assertEqual('isolation guidance' in text, bool(dependency))
+                    self.assertEqual('custom rule' in text, restricted and bool(git))
+                    self.assertIn('operator text', text)
+                    self.assertNotIn(GIT_INSTRUCTION, text)
+
+        policy.sync_rules(self.root, True, dependency='x' * 8192, git='y' * 8192, custom='z' * 8192)
+        before = path.read_bytes()
+
+        for invalid in (policy.BEGIN, policy.END, 'x' * 8193, False):
+            with self.assertRaises(ValueError):
+                policy.sync_rules(self.root, True, git=invalid)
+            with self.assertRaises(ValueError):
+                policy.sync_rules(self.root, False, dependency=invalid)
+            self.assertEqual(path.read_bytes(), before)
+
     def test_rule_changes_are_idempotent_and_preserve_user_text(self):
         directory = self.root / '.codex'
         directory.mkdir()
         file = directory / 'AGENTS.md'
         outside = 'operator guidance\n<!-- AgentsWSL begin -->\nfolder notes\n<!-- AgentsWSL end -->\n'
         file.write_text(outside + policy.BEGIN + '\noutdated fixture text\n' + policy.END + '\n')
-        policy.sync_rules(self.root, True)
+        policy.sync_rules(self.root, True, git=GIT_INSTRUCTION)
         first = file.stat()
-        policy.sync_rules(self.root, True)
+        policy.sync_rules(self.root, True, git=GIT_INSTRUCTION)
         self.assertEqual(file.stat().st_mtime_ns, first.st_mtime_ns)
-        self.assertEqual(file.read_text().count(policy.GIT_INSTRUCTION), 1)
+        self.assertEqual(file.read_text().count(GIT_INSTRUCTION), 1)
         self.assertTrue(file.read_text().endswith(outside))
         self.assertNotIn('outdated fixture text', file.read_text())
         policy.sync_rules(self.root, False)
@@ -488,16 +515,16 @@ class PolicyTests(unittest.TestCase):
                  ('.codex/AGENTS.md', '.grok/AGENTS.md', '.claude/CLAUDE.md',
                   '.gemini/GEMINI.md', '.copilot/copilot-instructions.md'))]
         for enabled in (True, False, True):
-            policy.sync_rules(self.root, enabled, custom)
+            policy.sync_rules(self.root, enabled, custom, git=GIT_INSTRUCTION)
             for path in paths:
                 body = path.read_text(encoding='utf-8')
                 self.assertEqual(body.count(custom), 1, path)
-                self.assertEqual(body.count(policy.GIT_INSTRUCTION), int(enabled), path)
+                self.assertEqual(body.count(GIT_INSTRUCTION), int(enabled), path)
             self.assertTrue(cursor.read_bytes().startswith(header))
-        policy.sync_rules(self.root, True, '')
+        policy.sync_rules(self.root, True, '', git=GIT_INSTRUCTION)
         for path in paths:
             self.assertNotIn(custom, path.read_text(encoding='utf-8'))
-            self.assertIn(policy.GIT_INSTRUCTION, path.read_text(encoding='utf-8'))
+            self.assertIn(GIT_INSTRUCTION, path.read_text(encoding='utf-8'))
         policy.sync_rules(self.root, False, '')
         self.assertEqual(cursor.read_bytes(), header + b'workspace guidance')
         self.assertEqual(override.read_bytes(), b'\xef\xbb\xbfkeep this override')
@@ -520,7 +547,7 @@ class PolicyTests(unittest.TestCase):
         summary = '<!-- AgentsWSL begin -->\n/old  read-only\n<!-- AgentsWSL end -->\n'
         cursor.write_text('---\nalwaysApply: true\n---\n' + summary + 'manual Cursor guidance\n')
         for _ in range(2):
-            policy.sync_rules(self.root, True, 'my instructions', 'Current inbox and shares')
+            policy.sync_rules(self.root, True, 'my instructions', 'Current inbox and shares', git=GIT_INSTRUCTION)
         content = cursor.read_text()
         self.assertIn('manual Cursor guidance', content)
         self.assertTrue(content.startswith('---\nalwaysApply: true\n---\n'))
@@ -530,7 +557,7 @@ class PolicyTests(unittest.TestCase):
         normal = self.root / '.codex/AGENTS.md'
         self.assertEqual(normal.read_text().count('Current inbox and shares'), 1)
         policy.sync_rules(self.root, False, 'my instructions')
-        self.assertNotIn(policy.GIT_INSTRUCTION, cursor.read_text())
+        self.assertNotIn(GIT_INSTRUCTION, cursor.read_text())
         self.assertIn('Current inbox and shares', normal.read_text())
 
     def test_malformed_markers_or_invalid_input_never_publish_partial_rules(self):
@@ -572,7 +599,7 @@ class PolicyTests(unittest.TestCase):
                 raise OSError('fixture write failed')
             replace(source, target)
         with patch.object(policy.os, 'replace', fail_second), self.assertRaisesRegex(OSError, 'fixture write'):
-            policy.sync_rules(self.root, True)
+            policy.sync_rules(self.root, True, git=GIT_INSTRUCTION)
         self.assertEqual(codex.read_bytes(), b'original')
         self.assertFalse((self.root / '.grok/AGENTS.md').exists())
 

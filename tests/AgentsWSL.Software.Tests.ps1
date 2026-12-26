@@ -46,15 +46,29 @@ try {
 	$config = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot '..\config\sandbox.psd1')
 	$lock   = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot '..\config\AgentsWSL.Software.lock.psd1')
 	$bash   = New-SoftwareBash $config
+	$repair = New-SoftwareBash $config -RuntimesOnly
+	$tools  = [regex]::Matches($repair, "(?m)^install_artifact '([^']+)'")
+	Assert (($tools | ForEach-Object { $_.Groups[1].Value }) -join ',' -ceq 'node,bun,lighthouse') 'Runtime repair must install Node before Lighthouse and leave unrelated tools alone.'
+	Assert ($repair -cmatch '(?m)^initialize_artifact_cache$' -and $repair -cnotmatch '(?m)^install_ubuntu ') 'Runtime repair must initialize the cache without reinstalling Ubuntu packages.'
+	$helper = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\guest\activate-agent-update.py')).TrimEnd() -replace '\r\n', "`n"
+
+	foreach ( $scriptText in $bash, $repair ) {
+		Assert ($scriptText.Contains('cat > "$temp/activate-agent-update.py"') -and $scriptText.Contains($helper)) 'Missing shared archive validator.'
+		Assert ($scriptText.IndexOf('AGENTS_UPDATE_PY') -lt $scriptText.IndexOf("install_artifact 'node'")) 'The installer attempted to run the archive validator before staging it.'
+	}
 
 	foreach ( $item in $lock.Artifacts ) {
 		Assert ($bash.Contains($item.Hash) -and $bash.Contains($item.Url)) "Missing checksum for $($item.Id)."
 
-		if ( $item.Id -in @('agy', 'codex', 'grok', 'grok-build', 'antigravity') ) {
+		if ( $item.Id -in @('agy', 'codex', 'grok', 'grok-build', 'antigravity', 'node', 'bun', 'lighthouse') ) {
 			$baseline = if ( $item.Id -eq 'antigravity' ) {
 				[regex]::Match($item.Url, '/stable/([0-9.]+)-').Groups[1].Value
 			} else { ($config.Software | Where-Object Name -eq $item.Id).Version }
 			Assert ($baseline -and $bash.Contains("install_artifact '$($item.Id)' '$($item.Url)' '$($item.Hash)' '$baseline'")) "Repair omitted the managed baseline version for $($item.Id)."
+
+			if ( $item.Id -cin 'node', 'bun', 'lighthouse' ) {
+				Assert ($repair.Contains("install_artifact '$($item.Id)' '$($item.Url)' '$($item.Hash)' '$baseline'")) "Missing $($item.Id) runtime repair pin."
+			}
 		}
 	}
 

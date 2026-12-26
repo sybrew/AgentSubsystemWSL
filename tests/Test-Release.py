@@ -1,5 +1,7 @@
 """Check release inputs and archive boundaries without invoking an installer."""
 
+import io
+import json
 import os
 import re
 import subprocess
@@ -7,16 +9,116 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from uuid import uuid4
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'build'))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import package
 import install
+import offline
 from release import release_version
 
 
+class OfflineTests(unittest.TestCase):
+    def test_only_skipped_tests_cross_into_the_verified_distro(self):
+        registration = uuid4()
+        skipped = []
+
+        for name in (
+            'Updates.RuntimeTests.test_links',
+            'GitPolicy.PolicyTests.test_compiler',
+            'GitPolicy.GateCredentialTests.test_identity',
+            'FolderMounts.FolderMountTests.test_setup_reserves_only_empty_protected_linux_directories',
+        ):
+            case = Mock()
+            case.id.return_value = name
+            skipped.append((case, 'Linux'))
+
+        with (
+            patch.dict(os.environ, SystemRoot='Windows', WSLENV='EXAMPLE'),
+            patch.object(subprocess, 'run') as launch,
+            patch('sys.stdout', new_callable=io.StringIO) as output,
+        ):
+            offline.retry_skipped(skipped, registration)
+            self.assertEqual(os.environ['WSLENV'], 'EXAMPLE')
+            self.assertIn('PASS  All 4', output.getvalue())
+
+        self.assertEqual(launch.call_count, 2)
+
+        for call, user, cases in zip(launch.call_args_list, ('agent', 'root'), (skipped[:2], skipped[2:])):
+            command = call.args[0]
+            self.assertEqual(command[1:5], ['--distribution-id', f'{{{registration}}}', '--user', user])
+            self.assertNotIn('WSLENV', call.kwargs['env'])
+            self.assertTrue(call.kwargs['check'])
+
+            with ZipFile(io.BytesIO(call.kwargs['input'])) as archive:
+                selection = json.loads(archive.read('selection.json'))
+                names = [f'{name}.{method}' for name, methods in selection.items() for method in methods]
+                self.assertEqual(names, [case.id() for case, _ in cases])
+                self.assertIn('tests/offline.py', archive.namelist())
+                self.assertNotIn('config/sandbox.psd1', archive.namelist())
+                self.assertEqual('guest/activate-agent-update.py' in archive.namelist(), user == 'agent')
+
+    def test_unavailable_wsl_and_empty_selection_do_not_launch_a_distro(self):
+        with patch.object(subprocess, 'run') as launch, patch('sys.stdout', new_callable=io.StringIO) as output:
+            offline.retry_skipped([(Mock(), 'Linux')], None)
+            offline.retry_skipped([], uuid4())
+            launch.assert_not_called()
+            self.assertIn('PENDING  1', output.getvalue())
+            self.assertNotIn('PASS', output.getvalue())
+
+    def test_guest_rejects_the_wrong_account_and_skips(self):
+        selection = {'Workspaces': ['LinuxWorkspaceTests.test_workspace']}
+
+        with patch.object(os, 'geteuid', return_value=0, create=True), patch.object(offline, 'run_tests') as run:
+            with self.assertRaisesRegex(SystemExit, 'Incorrect Linux user'):
+                offline.guest_run(selection)
+            run.assert_not_called()
+
+        with (
+            patch.object(os, 'geteuid', return_value=1000, create=True),
+            patch.object(offline, 'run_tests', return_value=Mock(testsRun=1, skipped=[(Mock(), 'missing')])),
+            patch('sys.stdout', new_callable=io.StringIO),
+            self.assertRaisesRegex(SystemExit, 'did not complete'),
+        ):
+            offline.guest_run(selection)
+
+
 class ReleaseTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'Windows test driver')
+    def test_desktop_checks_require_local_opt_in_and_run_in_release_job(self):
+        driver = package.ROOT / 'tests/AgentsWSL.Tests.ps1'
+
+        def suites(*flags):
+            output = subprocess.check_output(
+                ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+                 '-File', str(driver), '-ListOnly', *flags], text=True, timeout=20,
+            )
+            names = output.splitlines()
+            self.assertEqual(len(names), len(set(names)))
+
+            return set(names)
+
+        desktop = {r'..\AgentsWSL.ps1'} | {
+            f'AgentsWSL.{name}.Tests.ps1' for name in (
+                'TabNavigation', 'Scrollbars', 'ValidationDialogs', 'FolderDialog',
+                'WindowPlacement', 'StatusRow', 'WorkspaceDialog', 'HomePowerMenu',
+                'ExplorerMenu', 'ExplorerShareDialog',
+            )
+        }
+        background = suites()
+        complete = suites('-IncludeDesktop')
+        self.assertEqual(background, suites('-SkipWsl'))
+        self.assertIn('AgentsWSL.Updates.Tests.ps1', background)
+        self.assertIn('AgentsWSL.ResourceCharts.Tests.ps1', background)
+        self.assertIn('AgentsWSL.InstructionsWindow.Tests.ps1', background)
+        self.assertTrue(background.isdisjoint(desktop))
+        self.assertEqual(background | desktop, complete)
+        workflow = (package.ROOT / '.github/workflows/release.yml').read_text('utf-8')
+        self.assertIn("& (Join-Path $fixture 'tests/AgentsWSL.Tests.ps1') -IncludeDesktop", workflow)
+
     @unittest.skipUnless(os.name == 'nt', 'Windows batch launcher')
     def test_setup_cmd_uses_windows_powershell_modules(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -150,7 +252,7 @@ class ReleaseTests(unittest.TestCase):
                         if link and not link.startswith('https://'):
                             self.assertIn(link, archive.namelist())
                 self.assertTrue({'Setup.cmd', 'AgentsWSL.exe', 'windows/Shortcut.cs', 'guest/git-gate.c'} <= files)
-                self.assertTrue({'tests/Test-Release.py', '.github/workflows/release.yml'} <= sources)
+                self.assertTrue({'tests/Test-Release.py', 'tests/offline.py', '.github/workflows/release.yml'} <= sources)
                 self.assertIn('build/install.py', sources)
                 self.assertNotIn('build/install.py', files)
                 self.assertIn('.github/FUNDING.yml', sources)

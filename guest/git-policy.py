@@ -27,13 +27,6 @@ PATHS = {
     Path('/usr/lib/git-core/git-receive-pack'): 'receive-original',
     Path('/usr/lib/git-core/git-send-pack'): 'send-original',
 }
-GIT_INSTRUCTION = (
-    'AgentSubSystem permits read-only Git checks such as `git status` and `git rev-parse HEAD`. '
-    'Leave Git history changes and publishing to the operator. If AgentSubSystem explicitly '
-    'refuses a Git operation, stop only that operation and report it. Do not retry it through '
-    'a script, alias, alternate command, or another tool. Continue independent authorized work '
-    'unless other instructions require a pause.'
-)
 BEGIN = '<!-- AgentSubSystem instructions begin -->'
 END = '<!-- AgentSubSystem instructions end -->'
 
@@ -421,15 +414,23 @@ def instruction_file(home, relative):
     return current
 
 
-def sync_rules(home, enabled, custom='', description=None):
-    """Prepare every target before publishing. Only run this in the guest as agent."""
+def instruction_text(custom):
+    if not isinstance(custom, str):
+        raise ValueError('Expected plain text for each instruction.')
     custom = custom.replace('\r\n', '\n').replace('\r', '\n').strip('\n')
     if len(custom.encode('utf-16-le')) > 16384 or '\0' in custom:
         raise ValueError('Agent instructions must be plain text of at most 8192 characters.')
     if any(line in (BEGIN, END, '<!-- AgentsWSL begin -->', '<!-- AgentsWSL end -->')
            for line in custom.splitlines()):
         raise ValueError('The instruction text contains a reserved AgentSubSystem marker.')
-    body = '\n\n'.join(part for part in (custom, GIT_INSTRUCTION if enabled else '') if part)
+
+    return custom
+
+
+def sync_rules(home, enabled, custom='', description=None, *, dependency='', git=''):
+    """Only include the Git prompt while the installed restriction is active."""
+    parts = (instruction_text(dependency), instruction_text(git) if enabled else '', instruction_text(custom))
+    body = '\n\n'.join(part for part in parts if part)
     targets = ['.codex/AGENTS.md', '.grok/AGENTS.md', '.claude/CLAUDE.md',
                '.gemini/GEMINI.md', '.copilot/copilot-instructions.md']
     # Keep override precedence and retain the existing Cursor home-workspace integration.
@@ -486,13 +487,16 @@ def main(args):
     action, = args[:1]
 
     if action in ('rules', 'workspace-rules'):
-        text = sys.stdin.buffer.read().decode('utf-8')
-        description = None
+        document = json.load(sys.stdin.buffer)
+        fields = {'custom', 'dependency', 'git'}
+
         if action == 'workspace-rules':
-            document = json.loads(text)
-            text = document['custom']
-            description = document['workspace']
-        sync_rules(Path.home(), args[1] == 'on', text, description)
+            fields.add('workspace')
+
+        if not isinstance(document, dict) or set(document) != fields or args[1:] not in (['on'], ['off']):
+            raise ValueError('Invalid AgentSubSystem instruction data.')
+        sync_rules(Path.home(), args[1] == 'on', document['custom'], document.get('workspace'),
+                   dependency=document['dependency'], git=document['git'])
         return
     if action not in ('on', 'off', 'preserve'):
         raise ValueError('Unknown Git policy action.')

@@ -73,6 +73,47 @@ curl() {
 
 @unittest.skipUnless(sys.platform == 'linux', 'Requires Linux and Bash')
 class InstallerTests(unittest.TestCase):
+    def test_runtime_repair_uses_verified_cache_and_keeps_newer_tool(self):
+        digest = hashlib.sha512(b'fixture').hexdigest()
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache = root / 'cache'
+            cache.mkdir()
+            (cache / f'{digest}.archive').write_bytes(b'fixture')
+            newer = root / ('tools/updates/bun-1.6.0-' + 'a' * 64) / 'app/bin/bun'
+            newer.parent.mkdir(parents=True)
+            newer.touch(mode=0o755)
+            script = INSTALLER.replace('/opt/agentswsl-tools', '$PWD/tools')
+            script = script.replace('/var/cache/agentswsl-artifacts', '$PWD/cache')
+            script = script.replace('/usr/bin/python3', 'fixture_activation')
+            script += r'''
+fixture_activation() {
+    [[ "$1" == -IB ]]
+    shift
+    [[ "$1" == "$temp/activate-agent-update.py" && "$2" == --bootstrap ]]
+    [[ "$5" == https://example.invalid/* && "$6" == "$digest" && "$7" == "$cache/$digest.archive" ]]
+    printf '%s %s\n' "$3" "$4"
+}
+curl() { exit 90; }
+apt-get() { exit 91; }
+readlink() {
+    if [[ "$1" == /usr/local/bin/bun ]]; then echo "$newer"; fi
+}
+initialize_artifact_cache
+install_artifact node https://example.invalid/node "$digest" 22.24.0
+install_artifact bun https://example.invalid/bun "$digest" 1.5.0
+install_artifact lighthouse https://example.invalid/lighthouse "$digest" 13.9.1
+'''
+            result = subprocess.run(
+                ['/bin/bash', '--noprofile', '--norc', '-s'], input=script, text=True,
+                env={'PATH': '/usr/bin:/bin', 'digest': digest, 'newer': str(newer)},
+                cwd=root, capture_output=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ['node 22.24.0', 'lighthouse 13.9.1'])
+            self.assertFalse(list((root / 'tools').glob('.install.*')))
+
     def run_setup(self, scenario='warm', algorithms=(), cached=b'valid', download='valid', success=True):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

@@ -12,13 +12,25 @@ powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\build\Export-Read
 
 The capture uses example folders, a fixed app list and a minute of sample resource readings. Home gets its icons from locally installed apps and uses its standard symbols when an icon is unavailable. Review all four PNGs in `.github/assets/` with the UI change. Run `python -B build/readme-images.py` to check the captured inputs and images. The release workflow runs the same check.
 
-Run the test driver in Windows PowerShell 5.1. It starts the WinForms tests in a single-threaded apartment and reports each suite. Install Python 3.11 or later to include the Python provider and updater checks.
+Run the test driver in Windows PowerShell 5.1. It runs up to eight independent suites at a time in separate processes, leaving two logical processors available where possible. The log groups output and timing by suite. Install Python 3.11 or later to include the Python checks.
 
 ```powershell
 powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\tests\AgentsWSL.Tests.ps1
 ```
 
+The default run leaves tests that can take keyboard focus **pending**. Append `-ListOnly` to preview the selection, `-MaxParallel 2` to leave more resources available, or `-MaxParallel 1` to troubleshoot sequentially.
+
+With Python 3.11 or later on Windows, the driver retries skipped Python checks in the verified `agents` distribution. This can start WSL. Use `-SkipWsl` to keep the run on Windows. If the managed distribution is absent, Linux checks stay pending. A failed ownership check, a failed Linux test or another skip in WSL fails the run.
+
+The driver streams only the required test files and dependencies into temporary Linux directories. Ordinary tests run as `agent`. Only the credential and mountpoint ownership fixtures run as Linux root, in a separate copy. They use inert executables and temporary directories. The driver never selects another distribution or installs dependencies.
+
+For new layout tests, host native controls in a child form where possible. The [resource charts fixture](../tests/AgentsWSL.ResourceCharts.Tests.ps1) checks that the controls have handles and the form stays inactive. A transparent top-level form can still take focus. Keep tests that need real keyboard focus, modal dialogs or window activation in the desktop group.
+
+**Before release**, ask “May I take focus to run the desktop tests?” Wait for a yes before running the full suite locally with `-IncludeDesktop`. The desktop tests run one at a time. Without approval, report the pending tests and leave them for later. The release workflow includes them on its own runner.
+
 These tests exercise keyboard controls, settings, folder-edit races, policy recovery, update integrity and package relocation. The Windows tests use fixtures for actions that could affect running sessions or clipboard contents. They also check that managed launches drop `WSLENV` only in the child process, that the provisioning log omits raw errors, and that mount junctions cannot redirect a saved grant to a replacement drive.
+
+When a test needs an ordinary Windows project or profile, create it under the directory returned by [Get-FixtureRoot.ps1](../tests/Get-FixtureRoot.ps1). The helper resolves junctions in the runner’s temporary directory. Pass any links created inside the fixture to the app unchanged so the tests still exercise the folder policy.
 
 To check the classic menu on an installed copy, enable an app in **Home → Folder menu**. From the source directory, run `powershell.exe -STA -NoProfile -File .\tests\AgentsWSL.ExplorerShell.Tests.ps1 -VerifyInstalled`. It asks Windows for the commands on a folder, the empty space inside it and a file, and compares them with the current selections.
 

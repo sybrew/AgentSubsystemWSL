@@ -205,6 +205,16 @@ if ( $Repair ) {
 			Write-Output 'To enable automatic mounting when drives return, run Setup.cmd once. Setup restarts the agents distro and closes its sessions.'
 		}
 		Invoke-AgentsGuest repair-profile @($owner.Token)
+		$worker = Enter-AgentsWorker
+
+		try {
+			$registration = [guid]$owner.Id
+			Invoke-AgentsGuest ownership @($owner.Token) -RegistrationId $registration
+			Invoke-WslRoot (New-SoftwareBash $current -RuntimesOnly) -RegistrationId $registration -TimeoutSeconds 900
+		} finally {
+			$worker.ReleaseMutex()
+			$worker.Dispose()
+		}
 		. (Join-Path $PSScriptRoot 'app\AgentsWSL.SshKeys.ps1')
 
 		$enrolled = @(foreach ( $app in 'antigravity', 'vscode', 'grok-build', 'codex', 'claude' ) {
@@ -216,6 +226,8 @@ if ( $Repair ) {
 		if ( $enrolled.Count ) {
 			& (Join-Path $PSScriptRoot 'setup\Enable-AgentsSSH.ps1') -App $enrolled -RepairClient
 		}
+	} elseif ( [IO.File]::Exists((Get-AgentsOwnerPath)) ) {
+		Write-Output 'Skipped web development tools while folder access is unverified. After verification, run Setup.cmd -Repair again.'
 	}
 } else {
 	$powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'

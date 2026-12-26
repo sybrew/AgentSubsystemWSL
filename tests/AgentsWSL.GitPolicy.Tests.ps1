@@ -11,8 +11,8 @@ $config = Import-PowerShellDataFile -LiteralPath (Join-Path $root 'config\sandbo
 Assert-Policy ($config.RestrictGitCommands -is [bool] -and -not $config.RestrictGitCommands) 'A fresh install must leave Git commands unrestricted.'
 $owner = [pscustomobject]@{ Id = [guid]::NewGuid(); Token = [guid]::NewGuid().ToString('N') }
 $guestDispatch = (Get-Command Invoke-AgentsGuest).ScriptBlock
-$instructionReader = (Get-Command Get-AgentsInstructionText).ScriptBlock
-function Get-AgentsInstructionText { return '' }
+$instructionReader = (Get-Command Get-AgentsInstructionSettings).ScriptBlock
+function Get-AgentsInstructionSettings { return @{ CustomText = ''; GitEnabled = $true; DependencyEnabled = $true } }
 function Invoke-AgentsGuest ($Action, $Values, $RegistrationId) {
 	Assert-Policy ($Action -ceq 'ownership' -and $Values[0] -ceq $owner.Token -and $RegistrationId -eq $owner.Id) 'Missing ownership check.'
 	$script:checkedOwner = $true
@@ -179,7 +179,7 @@ try {
 	function Get-AgentsOwner { return $script:testOwner }
 	$script:testOwner = $owner
 	Set-Item Function:\Invoke-AgentsGuest $guestDispatch
-	Set-Item Function:\Get-AgentsInstructionText $instructionReader
+	Set-Item Function:\Get-AgentsInstructionSettings $instructionReader
 	function Install-GitGate { throw 'A live setting change must not invoke software setup.' }
 	function Invoke-WslRoot ($Bash, $RegistrationId, $TimeoutSeconds, [switch]$PassThru) {
 		++$script:guestCalls
@@ -209,26 +209,52 @@ try {
 			Assert-Policy ($Action -ceq 'agent-rules' -and $Values[0] -ceq $owner.Token -and $RegistrationId -eq $owner.Id) 'Instruction changes must verify ownership.'
 			Assert-Policy ($Values.Count -eq 2 -and $TimeoutSeconds -eq 60) 'Instruction data was not isolated from executable code.'
 			if ( $script:rejectInstructions ) { throw 'Fixture guest unavailable' }
-			$script:sent = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Values[1]))
+			$script:sent = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Values[1])) | ConvertFrom-Json
 			++$script:syncCount
 		}
 		$custom = 'Handle $literal and ` text' + [char]10 + [char]0x2605
-		Assert-Policy ((Get-AgentsInstructionText) -ceq '') 'Fresh settings need an empty instruction editor.'
-		Set-AgentsInstructionText $custom
-		Assert-Policy ($script:sent -ceq $custom -and (Get-AgentsInstructionText) -ceq $custom) 'Guest and host text diverged.'
+		$settings = Get-AgentsInstructionSettings
+		Assert-Policy ($settings.CustomText -ceq '' -and $settings.DependencyEnabled -and $settings.GitEnabled) 'Fresh instructions must use both defaults.'
+		$legacy = Join-Path $temp 'agent-instructions.md'
+		[IO.File]::WriteAllText($legacy, $custom)
+		$settings = Get-AgentsInstructionSettings
+		Assert-Policy ($settings.CustomText -ceq $custom -and -not [IO.File]::Exists((Get-AgentsInstructionPath))) 'Reading old guidance must preserve it without writing.'
+		$settings.GitText = 'Custom Git guidance'
+		$settings.GitEnabled = $false
+		$settings.DependencyText = 'Separate the binaries'
+		Set-AgentsInstructionSettings (ConvertTo-AgentsInstructionSettingsJson $settings)
+		$saved = Get-AgentsInstructionSettings
+		Assert-Policy ($script:sent.custom -ceq $custom -and $saved.CustomText -ceq $custom) 'Guest and host text diverged.'
+		Assert-Policy ($script:sent.git -ceq '' -and $saved.GitText -ceq $settings.GitText -and
+			$script:sent.dependency -ceq $settings.DependencyText) 'A disabled prompt leaked or lost its override.'
 		$script:rejectInstructions = $true
-		try { Set-AgentsInstructionText 'blocked'; throw 'Missing failure' }
+		$settings.CustomText = 'blocked'
+		try { Set-AgentsInstructionSettings (ConvertTo-AgentsInstructionSettingsJson $settings); throw 'Missing failure' }
 		catch { if ( $_.Exception.Message -cne 'Fixture guest unavailable' ) { throw } }
-		Assert-Policy ((Get-AgentsInstructionText) -ceq $custom) 'An unverified guest edit was saved on Windows.'
+		Assert-Policy ((Get-AgentsInstructionSettings).CustomText -ceq $custom) 'An unverified guest edit was saved on Windows.'
 		$script:rejectInstructions = $false
 		$pending = (Get-AgentsInstructionPath) + '.pending'
 		Assert-Policy ([IO.File]::Exists($pending)) 'The recovery marker disappeared before the guest was available.'
 		function Test-AgentsLegacyGitGate { return $false }
 		Repair-AgentsGitGate $owner
-		Assert-Policy ($script:sent -ceq $custom -and -not [IO.File]::Exists($pending)) 'An interrupted save was not recovered from committed Windows settings.'
-		Set-AgentsInstructionText ''
-		Assert-Policy ($script:sent -ceq '' -and (Get-AgentsInstructionText) -ceq '' -and $script:syncCount -eq 3) 'Clear did not reach both systems.'
-		[IO.File]::Delete((Join-Path $temp 'agent-instructions.md'))
+		Assert-Policy ($script:sent.custom -ceq $custom -and -not [IO.File]::Exists($pending)) 'Failed to recover the prior instructions.'
+		$settings.GitEnabled = $true
+		$settings.GitText = '   '
+		$settings.DependencyText = Get-AgentsDefaultInstruction Dependency
+		$settings.CustomText = ''
+		Set-AgentsInstructionSettings (ConvertTo-AgentsInstructionSettingsJson $settings)
+		$saved = Get-AgentsInstructionSettings
+		Assert-Policy ($script:sent.custom -ceq '' -and $saved.CustomText -ceq '' -and $script:syncCount -eq 3) 'Clear did not reach both systems.'
+		Assert-Policy ($script:sent.git -ceq (Get-AgentsDefaultInstruction Git) -and $saved.GitText -ceq '' -and
+			$script:sent.dependency -ceq (Get-AgentsDefaultInstruction Dependency) -and $saved.DependencyText -ceq '') 'Defaults should follow upgrades.'
+		Assert-Policy ([IO.File]::ReadAllText($legacy) -ceq $custom) 'Migration modified the previous Markdown file.'
+		foreach ( $invalid in '{}', '[]', 'not json' ) {
+			$failed = $false
+			try { Set-AgentsInstructionSettings $invalid } catch { $failed = $true }
+			Assert-Policy ($failed -and $script:syncCount -eq 3) 'Malformed settings reached the guest.'
+		}
+		[IO.File]::Delete($legacy)
+		[IO.File]::Delete((Get-AgentsInstructionPath))
 	}
 	function Get-AgentsRunningSoftwarePaths ($Config, $Owner, [string[]]$Commands, [switch]$StartGuest) {
 		Assert-Policy ($Owner.Id -eq $script:testOwner.Id -and -not $StartGuest -and ($Commands -join '|') -ceq '/usr/bin/git') 'Opening Restrictions should inspect just the managed Git binary without starting WSL.'
@@ -275,7 +301,9 @@ try {
 	Assert-Policy $script:guestMode 'A failed Windows save left a different policy active inside Linux.'
 	Assert-Policy ($script:guestCalls -eq 2) 'A failed Windows save must issue one verified compensation request.'
 } finally {
-	if ( [IO.File]::Exists($script:settings) ) { [IO.File]::Delete($script:settings) }
+	foreach ( $file in 'agent-instructions.json', 'agent-instructions.md', 'agent-instructions.json.pending', 'settings.psd1' ) {
+		[IO.File]::Delete((Join-Path $temp $file))
+	}
 	[IO.Directory]::Delete($temp)
 }
 'Optional Git restriction checks passed.'

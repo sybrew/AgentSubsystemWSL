@@ -15,7 +15,7 @@ function Sync-Fixture ( [switch] $Remove ) {
 	return [AgentsWSL.CodexPreferences]::Sync( $file, $launcher, $Remove.IsPresent )
 }
 
-$base = [IO.Path]::GetFullPath( [IO.Path]::GetTempPath() ).TrimEnd( '\' )
+$base = ( & "$PSScriptRoot\Get-FixtureRoot.ps1" ).TrimEnd( '\' )
 $dir  = [IO.Directory]::CreateDirectory( ( Join-Path $base ( 'agents-editor ' + [guid]::NewGuid().ToString( 'N' ) ) ) )
 $file = Join-Path $dir.FullName 'config.toml'
 $launcher = Join-Path $dir.FullName 'AgentsWSL.exe'

@@ -4,6 +4,7 @@
 """Verify an approved release and switch its command atomically on Ubuntu."""
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
 import json
@@ -27,9 +28,17 @@ ENTRY = {
     'grok': 'app/grok',
     'grok-build': 'app/usr/share/cursor/bin/grok-build',
     'antigravity': 'app/bin/antigravity-ide',
+    'node': 'app/bin/node',
+    'bun': 'app/bin/bun',
+    'lighthouse': 'app/bin/lighthouse',
 }
 DESKTOP = ('grok-build', 'antigravity')
 PUBLISHER_TRUST = ('grok', 'antigravity')
+RUNTIMES = ('node', 'bun', 'lighthouse')
+ALIASES = {'node': ('npm', 'npx'), 'bun': ('bunx',)}
+BUN_PACKAGE = '@oven/bun-linux-x64-baseline'
+REGISTRY = 'https://registry.npmjs.org/'
+PACKAGE_NAME = r'(?:@[a-zA-Z0-9_-][a-zA-Z0-9._-]*/)?[a-zA-Z0-9_-][a-zA-Z0-9._-]*'
 
 
 def sources(request):
@@ -39,7 +48,16 @@ def sources(request):
         raise ValueError('Unsupported application or version')
     artifacts = request['Artifacts']
 
-    if tool == 'codex':
+    if tool in RUNTIMES:
+        expected = {
+            'node': f'https://nodejs.org/dist/v{version}/node-v{version}-linux-x64.tar.xz',
+            'bun': f'{REGISTRY}{BUN_PACKAGE}/-/bun-linux-x64-baseline-{version}.tgz',
+            'lighthouse': f'{REGISTRY}lighthouse/-/lighthouse-{version}.tgz',
+        }
+
+        if len(artifacts) != 1 or artifacts[0]['Url'] != expected[tool]:
+            raise ValueError('Unexpected runtime release asset')
+    elif tool == 'codex':
         base = f'https://github.com/openai/codex/releases/download/rust-v{version}/'
         expected = [base + f'codex-npm-{version}.tgz', base + f'codex-npm-linux-x64-{version}.tgz']
 
@@ -64,7 +82,7 @@ def sources(request):
 
         if len(artifacts) != 1 or not re.fullmatch(patterns[tool], artifacts[0]['Url']):
             raise ValueError('Unexpected Linux release asset')
-    length = 128 if tool == 'agy' else 64
+    length = 128 if tool in ('agy', 'bun', 'lighthouse') else 64
 
     if any(not re.fullmatch(r'[a-f0-9]{%d}' % length, a['Hash']) for a in artifacts):
         raise ValueError('Missing or invalid approved checksum')
@@ -73,9 +91,10 @@ def sources(request):
 
 
 def download(artifact, target, progress=None):
+    redirects = [] if artifact['Url'].startswith(REGISTRY) else ['--location']
     command = [
         '/usr/bin/curl', '--disable', '--fail', '--silent', '--show-error',
-        '--proto', '=https', '--proto-redir', '=https', '--location',
+        '--proto', '=https', '--proto-redir', '=https', *redirects,
         '--retry', '1', '--connect-timeout', '10', '--max-time', '480',
         '--max-filesize', str(BYTES_LIMIT), '--output', str(target), '--', artifact['Url'],
     ]
@@ -96,6 +115,10 @@ def download(artifact, target, progress=None):
                 break
         progress(target.stat().st_size)
 
+    verify_archive(artifact, target)
+
+
+def verify_archive(artifact, target):
     if target.stat().st_size > BYTES_LIMIT:
         raise ValueError('Archive exceeds the download limit')
     expected = artifact['Hash']
@@ -109,11 +132,15 @@ def download(artifact, target, progress=None):
         raise ValueError('Downloaded archive does not match the approved checksum')
 
 
-def unpack(archive, target, npm):
-    target.mkdir(mode=0o755)
-    total = 0
+def unpack(archive, target, npm, node_version=None, limit=None, types_name=None):
+    target.mkdir(mode=0o755, parents=True)
 
-    with tarfile.open(archive, 'r|gz') as package:
+    if limit is None:
+        limit = BYTES_LIMIT
+    total = 0
+    prefix = None
+
+    with tarfile.open(archive, 'r|xz' if node_version else 'r|gz') as package:
         for index, member in enumerate(package):
             if index >= 12000:
                 raise ValueError('Too many archive entries')
@@ -122,8 +149,21 @@ def unpack(archive, target, npm):
             if path.is_absolute() or '..' in path.parts or '\\' in member.name:
                 raise ValueError('Invalid archive path')
 
-            if npm:
-                if path.parts[:1] != ('package',):
+            if node_version:
+                if path.parts[:1] != (f'node-v{node_version}-linux-x64',):
+                    raise ValueError('Unexpected Node.js release archive')
+                path = PurePosixPath(*path.parts[1:])
+
+                # Create the launcher links ourselves. Never extract archive links.
+                if str(path) not in ('bin/node', 'LICENSE') and path.parts[:3] != ('lib', 'node_modules', 'npm'):
+                    continue
+            elif npm:
+                # DefinitelyTyped archives can use the declaration name
+                # (for example node/) instead of npm's normal package/.
+                if prefix is None and path.parts and path.parts[0] in ('package', types_name):
+                    prefix = path.parts[0]
+
+                if path.parts[:1] != (prefix,):
                     raise ValueError('Unexpected npm archive layout')
                 path = PurePosixPath(*path.parts[1:])
             elif path.parts != ('antigravity',):
@@ -139,7 +179,7 @@ def unpack(archive, target, npm):
                 raise ValueError('Unexpected archive member type')
             total += member.size
 
-            if member.size < 0 or total > BYTES_LIMIT:
+            if member.size < 0 or total > limit:
                 raise ValueError('Archive exceeds the extraction limit')
             dest.parent.mkdir(parents=True, mode=0o755, exist_ok=True)
 
@@ -147,8 +187,176 @@ def unpack(archive, target, npm):
                 shutil.copyfileobj(source, out, length=1024 * 1024)
             dest.chmod(0o755 if member.mode & 0o111 else 0o644)
 
+    return total
 
-def layout(tool, version, assets, stage, report=False):
+
+def resolve_lighthouse(manifest):
+    """Resolve registry dependencies with the guest's npm and no project/user config."""
+    import pwd
+
+    account = pwd.getpwnam('agent')
+    dependencies = manifest.get('dependencies')
+
+    if not account.pw_uid or not isinstance(dependencies, dict) or not dependencies:
+        raise ValueError('Expected Lighthouse dependencies and an unprivileged agent')
+
+    for name, spec in dependencies.items():
+        # devtools-protocol uses a seven-digit Chromium revision as its patch.
+        if not re.fullmatch(PACKAGE_NAME, name) or not re.fullmatch(r'[~^]?[0-9]{1,12}(?:\.[0-9]{1,12}){2}', spec):
+            raise ValueError('Unexpected Lighthouse dependency specification')
+
+    with tempfile.TemporaryDirectory() as temp:
+        parent = Path(temp)
+        work = parent / 'resolve'
+        work.mkdir(mode=0o700)
+        (work / 'package.json').write_text(json.dumps({'private': True, 'dependencies': dependencies}))
+        os.chown(work, account.pw_uid, account.pw_gid)
+        parent.chmod(0o711)
+        # npm only produces a dependency manifest. Never import executables or
+        # filesystem entries from the agent's writable directory as root.
+        run = [
+            '/usr/sbin/runuser', '-u', 'agent', '--', '/usr/bin/env', '-i',
+            f'HOME={work}', f'PATH={BIN}:/usr/bin:/bin',
+        ]
+        result = subprocess.run(
+            [*run, str(BIN / 'npm'), 'install', '--package-lock-only', '--ignore-scripts',
+             '--engine-strict', '--global=false', '--no-audit', '--no-fund', '--no-update-notifier',
+             '--git=/usr/bin/false', '--userconfig=/dev/null', '--registry=' + REGISTRY,
+             '--fetch-retries=1', '--fetch-timeout=30000'],
+            cwd=work, stdin=subprocess.DEVNULL, capture_output=True, timeout=240,
+        )
+
+        if result.returncode:
+            raise RuntimeError('Could not resolve Lighthouse dependencies. Check Node.js and access to npm.')
+        raw = subprocess.check_output(
+            [*run, '/usr/bin/head', '-c', '4194305', 'package-lock.json'],
+            cwd=work, stdin=subprocess.DEVNULL, timeout=10,
+        )
+
+        if len(raw) > 4 * 1024**2:
+            raise ValueError('Lighthouse dependency manifest exceeds the size limit')
+
+        return json.loads(raw)
+
+
+def lighthouse_assets(dependencies, lock):
+    packages = lock['packages']
+
+    if (lock.get('lockfileVersion') != 3 or not 1 < len(packages) <= 512
+            or packages[''].get('dependencies') != dependencies
+            or any('node_modules/' + name not in packages for name in dependencies)):
+        raise ValueError('Invalid Lighthouse dependency manifest')
+    assets = {}
+
+    for path, data in packages.items():
+        if not path:
+            continue
+        url = data.get('resolved', '')
+        digest = data.get('integrity', '')
+
+        if (not re.fullmatch(r'(?:node_modules/' + PACKAGE_NAME + r'/){0,12}node_modules/' + PACKAGE_NAME, path)
+                or not re.fullmatch(re.escape(REGISTRY) + PACKAGE_NAME + r'/-/[a-zA-Z0-9._+-]+\.tgz', url)
+                or not re.fullmatch(r'sha512-[A-Za-z0-9+/]{86}==', digest)
+                or data.get('link')):
+            raise ValueError('Lighthouse requires a dependency outside the verified npm registry set')
+        assets[path] = {'Url': url, 'Hash': base64.b64decode(digest[7:], validate=True).hex()}
+
+    return assets
+
+
+def install_lighthouse_dependencies(app, stage, manifest):
+    lock = resolve_lighthouse(manifest)
+    assets = lighthouse_assets(manifest['dependencies'], lock)
+    total = 0
+
+    # Keep extraction serial and parent-first. Download only a bounded batch
+    # at a time, checking every digest before publishing the installation.
+    def receive(index, path):
+        target = stage / f'dependency-{index}.tgz'
+        download(assets[path], target)
+
+        return target
+
+    paths = sorted(assets, key=lambda path: path.count('/'))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for offset in range(0, len(paths), 8):
+            group = paths[offset:offset + 8]
+            files = {path: pool.submit(receive, index, path) for index, path in enumerate(group)}
+
+            for path, future in files.items():
+                archive = future.result()
+                target = app / path
+                types_name = target.name if target.parent.name == '@types' else None
+                total += unpack(archive, target, npm=True, limit=BYTES_LIMIT - total, types_name=types_name)
+                archive.unlink()
+    (app / 'package-lock.json').write_text(json.dumps(lock, separators=(',', ':')))
+
+
+def install_lighthouse_launcher(app):
+    # chrome-launcher assumes WSL can start a Windows browser and translate
+    # its profile path. Select its Linux code path only inside this CLI.
+    launcher = """#!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Sybre Waaijer, CyberWire B.V.
+// SPDX-License-Identifier: MIT
+import { registerHooks } from 'node:module';
+
+process.env.CHROME_PATH ||= '/usr/bin/google-chrome';
+process.env.HEADLESS = '1';
+registerHooks( {
+	resolve( name, context, next ) {
+		if ( name === 'is-wsl' && context.parentURL?.includes( '/node_modules/chrome-launcher/' ) ) {
+			return { url: 'data:text/javascript,export default false', shortCircuit: true };
+		}
+		return next( name, context );
+	},
+} );
+await import( '../cli/index.js' );
+"""
+    directory = app / 'bin'
+    directory.mkdir(exist_ok=True)
+
+    with tempfile.TemporaryDirectory(dir=directory) as temp:
+        command = Path(temp) / 'lighthouse'
+        command.write_text(launcher, encoding='utf-8')
+        command.chmod(0o755)
+        command.replace(directory / 'lighthouse')
+
+
+def stage_runtime(tool, version, archive, bundle):
+    app = bundle / 'app'
+
+    if tool == 'node':
+        unpack(archive, app, npm=False, node_version=version)
+
+        for name in ALIASES[tool]:
+            launcher = app / 'lib/node_modules/npm/bin' / f'{name}-cli.js'
+
+            if not launcher.is_file() or not os.access(launcher, os.X_OK):
+                raise ValueError(f'Node.js is missing the {name} launcher')
+            (app / 'bin' / name).symlink_to('../lib/node_modules/npm/bin/' + launcher.name)
+    else:
+        unpack(archive, app, npm=True)
+        manifest = json.loads((app / 'package.json').read_text())
+        name = BUN_PACKAGE if tool == 'bun' else 'lighthouse'
+
+        if (manifest.get('name'), manifest.get('version')) != (name, version):
+            raise ValueError('Unexpected npm package name or version')
+
+        if tool == 'bun':
+            (app / 'bin/bun').chmod(0o755)
+            (app / 'bin/bunx').symlink_to('bun')
+        else:
+            if manifest.get('bin', {}).get('lighthouse') != 'cli/index.js':
+                raise ValueError('Unexpected Lighthouse CLI entry point')
+            (app / 'cli/index.js').chmod(0o755)
+            install_lighthouse_dependencies(app, bundle.parent, manifest)
+            install_lighthouse_launcher(app)
+
+    return Path(ENTRY[tool])
+
+
+def layout(tool, version, assets, stage, report=False, cached=None):
     bundle = stage / 'release'
     bundle.mkdir(mode=0o755)
     sizes = [asset.get('Size') for asset in assets]
@@ -171,7 +379,10 @@ def layout(tool, version, assets, stage, report=False):
     for index, asset in enumerate(assets):
         suffix = '.deb' if tool == 'grok-build' else '.gz' if tool == 'grok' else '.tgz'
         archive = stage / f'asset-{index}{suffix}'
-        if report:
+        if cached is not None:
+            verify_archive(asset, cached)
+            archive = cached
+        elif report:
             report_bytes(0)
             download(asset, archive, report_bytes)
             completed += archive.stat().st_size
@@ -180,6 +391,9 @@ def layout(tool, version, assets, stage, report=False):
                 print(f'download {completed} {completed}', flush=True)
         else:
             download(asset, archive)
+
+        if tool in RUNTIMES:
+            return stage_runtime(tool, version, archive, bundle)
 
         if tool in DESKTOP:
             relative = stage_desktop(tool, version, archive, bundle / 'app')
@@ -242,9 +456,50 @@ def require_installed(tool):
         raise ValueError(f'{tool} is no longer installed. Check for updates again.')
 
 
-def activate(request):
+def publish(tool, command):
+    # Stage all links on their destination filesystem. The primary link is
+    # also the Windows receipt, so publish it last and roll back companion
+    # commands if any replacement fails.
+    with tempfile.TemporaryDirectory(dir=BIN) as temp:
+        links = Path(temp)
+        previous = {}
+        switched = []
+
+        for name in (*ALIASES.get(tool, ()), tool):
+            current = BIN / name
+            target = command if name == tool else command.with_name(name)
+
+            if not target.is_file() or not os.access(target, os.X_OK):
+                raise ValueError(f'The release is missing {name}')
+
+            if tool in RUNTIMES and current.exists() and not current.is_symlink():
+                raise ValueError(f'Cannot replace an unmanaged {name} executable')
+
+            if current.is_symlink() and name != tool:
+                previous[name] = links / ('previous-' + name)
+                previous[name].symlink_to(os.readlink(current))
+            (links / name).symlink_to(target)
+
+        try:
+            for name in (*ALIASES.get(tool, ()), tool):
+                (links / name).replace(BIN / name)
+                switched.append(name)
+        except OSError:
+            for name in reversed(switched):
+                if name in previous:
+                    previous[name].replace(BIN / name)
+                else:
+                    (BIN / name).unlink(missing_ok=True)
+            raise
+
+
+def activate(request, cached=None):
     tool, version, assets = sources(request)
-    require_installed(tool)
+
+    if cached is None:
+        require_installed(tool)
+    elif tool not in RUNTIMES:
+        raise ValueError('Setup can bootstrap only managed runtimes')
     key = hashlib.sha256(' '.join(a['Hash'] for a in assets).encode('ascii')).hexdigest()
     ROOT.mkdir(mode=0o755, parents=True, exist_ok=True)
     release = ROOT / f'{tool}-{version}-{key}'
@@ -256,7 +511,7 @@ def activate(request):
 
         report = request.get('ReportProgress') is True
         if new_release:
-            entry = layout(tool, version, assets, stage, report=report)
+            entry = layout(tool, version, assets, stage, report=report, cached=cached)
 
             if not os.access(stage / 'release' / entry, os.X_OK):
                 raise ValueError('Release is missing its expected executable')
@@ -268,6 +523,10 @@ def activate(request):
                 print(f'download {size} {size}', flush=True)
         command = release / entry
 
+        if tool == 'lighthouse' and not new_release and cached is not None:
+            # Repair the local launcher independently of the cached npm packages.
+            install_lighthouse_launcher(release / 'app')
+
         # Local code runs only as the sandbox user. Verify the tool before
         # replacing the existing launcher, including on an interrupted retry.
         try:
@@ -275,17 +534,15 @@ def activate(request):
                 check_desktop(tool, version, command)
             else:
                 check_cli(version, command)
-            require_installed(tool)
+
+            if cached is None:
+                require_installed(tool)
         except Exception:
             if new_release:
                 shutil.rmtree(release)
             raise
 
-        # Use the launcher's filesystem for the rename, even when /opt is separate.
-        with tempfile.TemporaryDirectory(dir=BIN) as links:
-            link = Path(links) / tool
-            link.symlink_to(command)
-            link.replace(BIN / tool)
+        publish(tool, command)
 
 
 def check_cli(version, command):
@@ -298,7 +555,7 @@ def check_cli(version, command):
             '/usr/bin/env',
             '-i',
             'HOME=/home/agent',
-            'PATH=/usr/local/bin:/usr/bin:/bin',
+            f'PATH={BIN}:/usr/bin:/bin',
             'NO_COLOR=1',
             str(command),
             '--version',
@@ -311,7 +568,9 @@ def check_cli(version, command):
         check=True,
     )
 
-    if not re.search(r'(?<![\w.])' + re.escape(version) + r'(?![\w.-])', check.stdout):
+    expected = 'v' + version if command.name == 'node' else version
+
+    if not re.search(r'(?<![\w.])' + re.escape(expected) + r'(?![\w.-])', check.stdout):
         raise ValueError('New CLI did not report the expected release')
 
 
@@ -319,6 +578,14 @@ if __name__ == '__main__':
     os.umask(0o022)
 
     try:
-        activate(json.loads(base64.b64decode(sys.argv[1], validate=True)))
+        if sys.argv[1] == '--bootstrap':
+            tool, version, url, digest, cached = sys.argv[2:]
+            activate({
+                'Id': tool,
+                'Version': version,
+                'Artifacts': [{'Url': url, 'Hash': digest}],
+            }, cached=Path(cached))
+        else:
+            activate(json.loads(base64.b64decode(sys.argv[1], validate=True)))
     except Exception as error:
         sys.exit(f'Could not activate update: {error}')

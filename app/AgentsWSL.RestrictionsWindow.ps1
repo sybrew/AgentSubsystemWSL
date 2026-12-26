@@ -12,6 +12,10 @@ function Set-UiObservedGitRestriction ($Owner, $Value) {
 	if ( $Value -is [bool] -and [guid]::TryParse([string]$Owner, [ref]$id) -and $id -ne [guid]::Empty ) {
 		$script:gitRestrictionObserved = @{ Owner = $id; Value = $Value }
 
+		if ( $script:instructionsDialog -and $script:instructionsDialog.Tag.Git.Owner -eq $id ) {
+			$script:instructionsDialog.Tag.Git.Value = $Value
+		}
+
 		if ( $script:restrictionsDialog ) {
 			$state = $script:restrictionsDialog.Tag
 
@@ -218,9 +222,6 @@ function Update-UiRestrictionsDialog {
 		}
 	}
 	$state.Box.Enabled = -not ($busy -or $state.NeedsRead) -and $state.Value -is [bool]
-	$state.Editor.ReadOnly = $action -eq 'Instructions'
-	$canSave = (-not $action -or (Test-UiBackgroundPublisherCheck)) -and -not $busy
-	$state.Save.Enabled = $canSave -and $state.Editor.Text -cne $state.SavedText
 	$state.Box.CheckState = if ( $state.Value -isnot [bool] ) { 'Indeterminate' } elseif ( $state.Value ) { 'Checked' } else { 'Unchecked' }
 	$message = if ( $action -in 'GitOn', 'GitOff' ) {
 		(Get-UiRestrictionProgress $action) + ' You can close this window.'
@@ -246,15 +247,7 @@ function Complete-UiRestrictionWorker ($Action, $Report, [string]$Failure, [stri
 	$state  = if ( $dialog ) { $dialog.Tag }
 
 	if ( $Action -eq 'Instructions' ) {
-		if ( $Failure ) {
-			Set-UiStatus 'Could not save agent instructions.' 'Error'
-			$owner = if ( $dialog ) { $dialog } else { $script:form }
-			Show-UiError -Message $Failure -Operation 'Save agent instructions' -Owner $owner
-		} else {
-			if ( $state ) { $state.SavedText = $SubmittedText }
-			Set-UiStatus 'Agent instructions saved.' 'Ready'
-		}
-		Update-UiRestrictionsDialog
+		Complete-UiInstructionWorker $Failure $SubmittedText
 		return
 	}
 
@@ -290,6 +283,7 @@ function Complete-UiRestrictionWorker ($Action, $Report, [string]$Failure, [stri
 	}
 
 	if ( $Failure ) {
+		if ( $script:instructionsDialog ) { $script:instructionsDialog.Tag.Git.Value = $null }
 		$script:gitRestrictionUncertain = $true
 		$script:gitRestrictionObserved  = $null
 
@@ -301,6 +295,7 @@ function Complete-UiRestrictionWorker ($Action, $Report, [string]$Failure, [stri
 		$owner = if ( $dialog ) { $dialog } else { $script:form }
 		Show-UiError -Message $Failure -Operation 'Change Git restriction' -Caption 'Git preference could not be applied' -Owner $owner
 	} else {
+		if ( $script:instructionsDialog ) { $script:instructionsDialog.Tag.Git.Value = $Action -eq 'GitOn' }
 		$script:gitRestrictionUncertain = $false
 		$script:gitRestrictionObserved  = $null
 
@@ -328,50 +323,6 @@ function Set-UiRestrictionStatusSize ( $State ) {
 	$label.MinimumSize = [Drawing.Size]::new( 0, $size.Height )
 }
 
-function Set-UiRestrictionLayout ( $Dialog, [Drawing.Rectangle] $WorkingArea ) {
-
-	$state    = $Dialog.Tag
-	$list     = $state.List
-	$layout   = $list.Parent.Parent
-	$footer   = $Dialog.CancelButton.Parent
-	$editor   = $state.Editor
-	$frame    = $Dialog.Size - $Dialog.ClientSize
-	$outer    = $layout.Padding.Horizontal + $frame.Width
-	$scale    = $Dialog.MonitorDpi / 96.0
-	$line     = $Dialog.Font.Height
-	$minWidth = [Math]::Max( $footer.PreferredSize.Width, [int]( 304 * $scale ) ) + $outer
-	$width    = if ( $state.Resized ) { $Dialog.Width } else { [int]( 584 * $scale ) + $frame.Width }
-	$width    = [Math]::Min( $WorkingArea.Width, [Math]::Max( $minWidth, $width ) )
-	$space    = [Drawing.Size]::new( [Math]::Max( 1, $width - $outer ), 0 )
-	$fixed    = $frame.Height + $layout.Padding.Vertical + $footer.PreferredSize.Height + $footer.Margin.Vertical
-
-	# Use the new monitor's font metrics, never the previously scaled height.
-	# The editor takes spare height and the body scrolls only below its minimum.
-	$state.Fitting = $true
-	try {
-		$Dialog.MinimumSize = [Drawing.Size]::new(
-			[Math]::Min( $WorkingArea.Width, $minWidth ),
-			[Math]::Min( $WorkingArea.Height, $fixed + 4 * $line )
-		)
-		$Dialog.Width = $width
-		$list.MinimumSize = [Drawing.Size]::Empty
-		$editor.MinimumSize = [Drawing.Size]::new( 0, $editor.PreferredHeight + 4 * $line )
-		$editor.Height = $editor.MinimumSize.Height
-		Set-UiRestrictionStatusSize $state
-		$height = if ( $state.Resized ) {
-			$Dialog.Height
-		} else {
-			$fixed + $list.GetPreferredSize( $space ).Height + 2 * $line
-		}
-		$Dialog.Height = [Math]::Min( $WorkingArea.Height, $height )
-		$Dialog.Left = [Math]::Max( $WorkingArea.Left, [Math]::Min( $Dialog.Left, $WorkingArea.Right - $Dialog.Width ) )
-		$Dialog.Top  = [Math]::Max( $WorkingArea.Top, [Math]::Min( $Dialog.Top, $WorkingArea.Bottom - $Dialog.Height ) )
-	} finally {
-		$state.Fitting = $false
-	}
-	$list.MinimumSize = [Drawing.Size]::new( 0, $list.Parent.ClientSize.Height )
-}
-
 function Show-UiRestrictionsDialog {
 
 	$dialog = [AgentsWSL.MonitorAwareForm]::new()
@@ -383,26 +334,14 @@ function Show-UiRestrictionsDialog {
 		$dialog.Name        = 'Restrictions'
 		$dialog.ClientSize  = [Drawing.Size]::new( 584, 560 )
 		$layout              = New-UiHomeDialogLayout
-		$viewport            = [Windows.Forms.Panel]::new()
-		$viewport.Dock       = 'Fill'
-		$viewport.AutoScroll = $true
-		$viewport.Margin     = [Windows.Forms.Padding]::Empty
-		Add-UiLine $layout $viewport -Fill
+		$list                 = New-UiSettingsList $layout
 		$dialog.Controls.Add($layout)
-		$list              = [Windows.Forms.TableLayoutPanel]::new()
-		$list.Name         = 'RestrictionList'
-		$list.Dock         = 'Top'
-		$list.AutoSize     = $true
-		$list.AutoSizeMode = 'GrowAndShrink'
-		$list.ColumnCount  = 1
-		[void] $list.ColumnStyles.Add( [Windows.Forms.ColumnStyle]::new( 'Percent', 100 ) )
-		$viewport.Controls.Add($list)
 		$heading        = [AgentsWSL.SectionHeading]::new()
 		$heading.Text   = 'Version control'
 		$heading.Margin = [Windows.Forms.Padding]::new( 0, 0, 0, 8 )
 		Add-UiLine $list $heading
 		$help = 'Blocks direct use of commit, merge, rebase, cherry-pick, revert, am and push.'
-		$purpose = 'Adds this rule to agent instructions. Read-only checks still work.'
+		$purpose = 'Read-only checks still work. Edit the related guidance in Instructions.'
 		$git = New-UiRestrictionRow 'RestrictGitCommands' 'Restrict Git commands' $purpose $help
 		Add-UiLine $list $git
 		$box                             = $git.Tag.Box
@@ -410,65 +349,25 @@ function Show-UiRestrictionsDialog {
 		$git.Tag.Feedback.AccessibleName = 'Git restriction status'
 		$git.Tag.Commands.Name           = 'RestrictedCommands'
 		$permissions = Add-UiAgentPermissions $list
-		$title        = [AgentsWSL.SectionHeading]::new()
-		$title.Text   = 'Agent instructions'
-		$title.Margin = [Windows.Forms.Padding]::new( 0, 24, 0, 4 )
-		Add-UiLine $list $title
-		$hint = New-UiLabel 'Saved instructions apply to new chats.'
-		$hint.Dock = 'Top'
-		$hint.Margin = [Windows.Forms.Padding]::new( 0, 0, 0, 12 )
-		Add-UiLine $list $hint
-		$editor = [Windows.Forms.TextBox]::new()
-		$editor.Name                  = 'AgentInstructions'
-		$editor.AccessibleName        = $title.Text
-		$editor.AccessibleDescription = $hint.Text
-		$editor.Multiline             = $true
-		$editor.AcceptsReturn         = $true
-		$editor.ScrollBars            = 'Vertical'
-		$editor.Dock                  = 'Fill'
-		$editor.MaxLength             = 8192
-		$editor.Margin                = [Windows.Forms.Padding]::Empty
-		$savedText = ([string](Get-AgentsInstructionText -ConfigPath $script:configPath)) -replace '\r?\n', [Environment]::NewLine
-		$editor.Text = if ( $script:softwareJob -and $script:softwareJob.Action -eq 'Instructions' ) { $script:softwareJob.Entry } else { $savedText }
-		Add-UiLine $list $editor -Fill
 		$actions                         = New-UiHomeDialogActions
 		$actions.Margin                  = [Windows.Forms.Padding]::new( 0, 16, 0, 0 )
 		$close                           = New-UiButton 'Close' 'CloseRestrictions'
 		$close.DialogResult              = 'Cancel'
 		Set-UiHomeDialogActionStyle $close -Trailing
 		$actions.Controls.Add($close)
-		$save = New-UiButton 'Save instructions' 'SaveAgentInstructions'
-		$save.Enabled = $false
-		Set-UiHomeDialogActionStyle $save
-		$actions.Controls.Add($save)
 		Add-UiLine $layout $actions
 		$dialog.CancelButton = $close
 		$dialog.Tag          = @{
 			Purpose = $purpose; List = $list; Box = $box; Feedback = $git.Tag.Feedback; Commands = $git.Tag.Commands
 			NeedsRead = $true; Value = $null; Owner = [guid]::Empty; Message = ''
-			Editor = $editor; SavedText = $savedText; Save = $save; Permissions = $permissions
+			Permissions = $permissions
 			Fitting = $false; Resized = $false
-			Headings = @( $heading, $permissions.Heading, $title )
-			Descriptions = @( $git.Tag.Commands, $git.Tag.Feedback, $permissions.Scope, $permissions.NetworkHelp, $hint ) +
+			Headings = @( $heading, $permissions.Heading )
+			Descriptions = @( $git.Tag.Commands, $git.Tag.Feedback, $permissions.Scope, $permissions.NetworkHelp ) +
 				@( $permissions.Group.Controls | Where-Object { $_ -is [Windows.Forms.Label] } )
 		}
 		Initialize-UiRestrictionState $dialog.Tag
 		$script:restrictionsDialog = $dialog
-		$editor.Add_TextChanged({ Update-UiRestrictionsDialog })
-		$save.Add_Click({
-			$state = $script:restrictionsDialog.Tag
-			Stop-UiBackgroundPublisherCheck
-			Update-UiRestrictionsDialog
-			if ( -not $state.Save.Enabled ) { return }
-			try {
-				Start-UiSoftwareWorker Instructions $state.Editor.Text
-				Set-UiStatus 'Saving agent instructions...' 'Busy'
-				Update-UiSoftwareExitAction
-				Update-UiRestrictionsDialog
-			} catch {
-				Show-UiError $_.Exception.Message -Failure $_ -Operation 'Save agent instructions' -Owner $script:restrictionsDialog
-			}
-		})
 		$box.Add_Click({
 			$state = $script:restrictionsDialog.Tag
 			Update-UiRestrictionsDialog
@@ -494,29 +393,11 @@ function Show-UiRestrictionsDialog {
 		# Paint an available choice correctly on the first frame.
 		if ( -not $dialog.Tag.NeedsRead ) { Update-UiRestrictionsDialog }
 
-		$fit = {
-			param( $owner, $eventArgs )
-			Set-UiRestrictionLayout $owner ( [Windows.Forms.Screen]::GetWorkingArea( $owner ) )
-		}
-		$dialog.Add_Load( $fit )
-		$dialog.Add_MonitorMetricsChanging({ param( $owner, $eventArgs ) $owner.Tag.Fitting = $true })
-		$dialog.Add_MonitorMetricsChanged( $fit )
-		$dialog.Add_ResizeBegin({ param( $owner, $eventArgs ) $owner.Tag.ResizeStart = $owner.Size })
-		$dialog.Add_ResizeEnd({
-			param( $owner, $eventArgs )
-			if ( $owner.Size -ne $owner.Tag.ResizeStart ) { $owner.Tag.Resized = $true }
-		})
+		Register-UiSettingsLayout $dialog
 		$git.Add_ClientSizeChanged({
 			param( $sender, $eventArgs )
 			$state = $sender.FindForm().Tag
 			if ( $state -and -not $state.Fitting ) { Set-UiRestrictionStatusSize $state }
-		})
-		$viewport.Add_ClientSizeChanged({
-			param( $sender, $eventArgs )
-			$state = $sender.FindForm().Tag
-			if ( $state -and -not $state.Fitting ) {
-				$state.List.MinimumSize = [Drawing.Size]::new( 0, $sender.ClientSize.Height )
-			}
 		})
 		$dialog.Add_Shown({ Update-UiRestrictionsDialog })
 		Set-UiHomeDialogTheme ((Get-UiThemeMode) -eq 'Dark')

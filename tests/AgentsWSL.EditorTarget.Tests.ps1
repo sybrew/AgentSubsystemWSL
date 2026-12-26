@@ -28,7 +28,7 @@ function Assert-EditorRefused ( $Payload, [string] $Reason ) {
 	throw $Reason
 }
 
-$base = [IO.Path]::GetFullPath( [IO.Path]::GetTempPath() ).TrimEnd( '\' )
+$base = ( & "$PSScriptRoot\Get-FixtureRoot.ps1" ).TrimEnd( '\' )
 $dir  = Join-Path $base ( 'agentswsl-editor-target-' + [guid]::NewGuid().ToString( 'N' ) )
 $fixture = @{
 	ExecutablePath   = Join-Path $dir 'Code.exe'

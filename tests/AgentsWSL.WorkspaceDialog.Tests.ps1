@@ -40,19 +40,21 @@ function Save-SandboxConfig ( $Data, $Path, $ExpectedHash ) {
 	++$script:writes
 }
 
+$script:initializeDialog = (Get-Command Initialize-UiHomeDialog).ScriptBlock
+
 function Invoke-TestWorkspaceDialog ( [scriptblock] $Operator, [string[]] $ExpectedUpdates = @() ) {
 
-	$timer = [Windows.Forms.Timer]::new()
+	# Exercise the dialog once its actual Load and layout events have completed.
+	# Waiting for a timer leaves the name field exposed to unrelated keystrokes.
 	$script:problem = ''
-	try {
-		$timer.Interval = 80
-		$timer.Add_Tick({
-			param( $sender, $eventArgs )
-			$dialog = $script:namedWorkspacesDialog
-			if ( -not $dialog -or -not $dialog.Visible ) { return }
-			$sender.Stop()
+
+	function Initialize-UiHomeDialog ( $Window, $Title ) {
+		& $script:initializeDialog $Window $Title
+		$Window.Opacity = 0
+		$Window.ShowInTaskbar = $false
+		$Window.Add_Shown({
+			param( $dialog, $eventArgs )
 			try {
-				$dialog.Opacity = 0
 				$model = $dialog.Tag
 				$new = $dialog.Controls.Find( 'NewWorkspace', $true )[0]
 				$delete = $dialog.Controls.Find( 'DeleteWorkspace', $true )[0]
@@ -67,19 +69,19 @@ function Invoke-TestWorkspaceDialog ( [scriptblock] $Operator, [string[]] $Expec
 				$dialog.DialogResult = 'Cancel'
 			}
 		})
-		$timer.Start()
-		$updates = @( Show-UiNamedWorkspaces )
-		if ( $script:problem ) { throw $script:problem }
-		Assert-Manager ( -not $script:namedWorkspacesDialog ) 'The dialog was not released.'
-		Assert-Manager ( $updates.Count -eq $ExpectedUpdates.Count ) "Expected $($ExpectedUpdates.Count) workspace updates, got $($updates.Count)."
+	}
 
-		foreach ( $key in $ExpectedUpdates ) {
-			$queued = @( $updates | Where-Object { $_.Key -ceq $key } )
-			$saved  = @( $script:settings.NamedWorkspaces | Where-Object { $_.Key -ceq $key } )
-			Assert-Manager ( $queued.Count -eq 1 -and $saved.Count -eq 1 ) 'A saved workspace was skipped or queued twice.'
-			Assert-Manager ( (Get-AgentsWorkspaceRevision $queued[0]) -ceq (Get-AgentsWorkspaceRevision $saved[0]) ) 'The dialog queued an outdated folder list.'
-		}
-	} finally { $timer.Dispose() }
+	$updates = @( Show-UiNamedWorkspaces )
+	if ( $script:problem ) { throw $script:problem }
+	Assert-Manager ( -not $script:namedWorkspacesDialog ) 'The dialog was not released.'
+	Assert-Manager ( $updates.Count -eq $ExpectedUpdates.Count ) "Expected $($ExpectedUpdates.Count) workspace updates, got $($updates.Count)."
+
+	foreach ( $key in $ExpectedUpdates ) {
+		$queued = @( $updates | Where-Object { $_.Key -ceq $key } )
+		$saved  = @( $script:settings.NamedWorkspaces | Where-Object { $_.Key -ceq $key } )
+		Assert-Manager ( $queued.Count -eq 1 -and $saved.Count -eq 1 ) 'A saved workspace was skipped or queued twice.'
+		Assert-Manager ( (Get-AgentsWorkspaceRevision $queued[0]) -ceq (Get-AgentsWorkspaceRevision $saved[0]) ) 'The dialog queued an outdated folder list.'
+	}
 }
 
 function Test-WorkspaceIdentity {

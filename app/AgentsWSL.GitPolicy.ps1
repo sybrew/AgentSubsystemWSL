@@ -3,51 +3,134 @@
 
 function Get-AgentsInstructionPath ([string] $ConfigPath = (Get-AgentsConfigPath)) {
 
-	return Join-Path ([IO.Path]::GetDirectoryName($ConfigPath)) 'agent-instructions.md'
+	return Join-Path ([IO.Path]::GetDirectoryName($ConfigPath)) 'agent-instructions.json'
 }
 
-function Get-AgentsInstructionText ([string] $ConfigPath = (Get-AgentsConfigPath)) {
+function Get-AgentsDefaultInstruction {
+	param([ValidateSet('Dependency', 'Git')][string] $Name)
+
+	$path = Join-Path (Split-Path -Parent $PSScriptRoot) 'config\instructions.json'
+	$defaults = [IO.File]::ReadAllText($path) | ConvertFrom-Json -ErrorAction Stop
+
+	return $defaults.$Name
+}
+
+function ConvertTo-AgentsInstructionSettingsJson ($Settings) {
+
+	$record = [ordered]@{}
+
+	foreach ( $field in 'DependencyEnabled', 'GitEnabled' ) {
+		if ( $Settings[$field] -isnot [bool] ) { throw 'Expected an on or off choice for each instruction.' }
+		$record[$field] = $Settings[$field]
+	}
+
+	foreach ( $name in 'Dependency', 'Git', 'Custom' ) {
+		$field = $name + 'Text'
+		$value = $Settings[$field]
+
+		if ( $value -isnot [string] -or $value.Length -gt 8192 -or $value.Contains([char]0) ) {
+			throw 'Enter up to 8192 characters of plain text in each field.'
+		}
+
+		if ( $value -cmatch '(?m)^<!-- (AgentSubSystem instructions|AgentsWSL) (begin|end) -->\r?$' ) {
+			throw 'Remove reserved AgentSubSystem markers from the instructions.'
+		}
+
+		# Save only explicit overrides. An unchanged default follows future updates.
+		if ( $name -ne 'Custom' -and ([string]::IsNullOrWhiteSpace($value) -or
+			$value -ceq (Get-AgentsDefaultInstruction $name)) ) {
+			$value = ''
+		}
+		$record[$field] = $value
+	}
+
+	return ($record | ConvertTo-Json -Compress)
+}
+
+function ConvertFrom-AgentsInstructionSettingsJson ([string] $Json) {
+
+	try {
+		$data = ConvertFrom-Json -InputObject $Json -ErrorAction Stop
+		$settings = @{}
+
+		foreach ( $field in 'DependencyEnabled', 'GitEnabled', 'DependencyText', 'GitText', 'CustomText' ) {
+			$settings[$field] = $data.$field
+		}
+		$null = ConvertTo-AgentsInstructionSettingsJson $settings
+
+		return $settings
+	} catch {
+		throw 'Could not read agent instructions. Check agent-instructions.json. No changes were saved.'
+	}
+}
+
+function Get-AgentsInstructionSettings ([string] $ConfigPath = (Get-AgentsConfigPath)) {
 
 	$path = Get-AgentsInstructionPath $ConfigPath
+	$utf8 = [Text.UTF8Encoding]::new($false, $true)
+
 	if ( [IO.File]::Exists($path) ) {
-		return [IO.File]::ReadAllText($path, [Text.UTF8Encoding]::new($false, $true))
+		return ConvertFrom-AgentsInstructionSettingsJson ([IO.File]::ReadAllText($path, $utf8))
 	}
-	return ''
+
+	# Keep existing Markdown intact until the operator explicitly saves a draft.
+	$legacy = [IO.Path]::ChangeExtension($path, 'md')
+	$settings = @{ DependencyEnabled = $true; GitEnabled = $true; DependencyText = ''; GitText = ''; CustomText = '' }
+
+	if ( [IO.File]::Exists($legacy) ) {
+		$settings.CustomText = [IO.File]::ReadAllText($legacy, $utf8)
+	}
+
+	return $settings
 }
 
-function Get-AgentsInstructionPayload ([string] $Text) {
+function Get-AgentsInstructionPayload ($Settings = (Get-AgentsInstructionSettings), [string] $WorkspaceDescription) {
 
-	if ( $Text.Length -gt 8192 -or $Text.Contains([char]0) ) {
-		throw 'Enter up to 8192 characters of plain text.'
+	$document = @{ custom = $Settings.CustomText; dependency = ''; git = '' }
+
+	foreach ( $name in 'Dependency', 'Git' ) {
+		if ( $Settings[$name + 'Enabled'] ) {
+			$text = $Settings[$name + 'Text']
+			if ( [string]::IsNullOrWhiteSpace($text) ) { $text = Get-AgentsDefaultInstruction $name }
+			$document[$name.ToLowerInvariant()] = $text
+		}
 	}
-	return [Convert]::ToBase64String([Text.UTF8Encoding]::new($false, $true).GetBytes($Text))
+
+	if ( $WorkspaceDescription ) { $document.workspace = $WorkspaceDescription }
+	$json = $document | ConvertTo-Json -Compress
+
+	return [Convert]::ToBase64String([Text.UTF8Encoding]::new($false, $true).GetBytes($json))
 }
 
-function Sync-AgentsInstructionText ($Owner, [string] $Text) {
+function Sync-AgentsInstructions ($Owner, $Settings) {
 
-	$values = @($Owner.Token, (Get-AgentsInstructionPayload $Text))
+	$values = @($Owner.Token, (Get-AgentsInstructionPayload $Settings))
 	Invoke-AgentsGuest agent-rules $values -RegistrationId ([guid]$Owner.Id) -TimeoutSeconds 60
 }
 
-function Set-AgentsInstructionText ([string] $Text) {
+function Set-AgentsInstructionSettings ([string] $Json) {
 
+	$next = ConvertFrom-AgentsInstructionSettingsJson $Json
+	$record = ConvertTo-AgentsInstructionSettingsJson $next
 	$worker = Enter-AgentsWorker
+
 	try {
 		$config = Get-AgentsConfigPath
 		$owner  = Get-AgentsOwner (Import-PowerShellDataFile -LiteralPath $config)
 		$path   = Get-AgentsInstructionPath $config
-		$prior  = Get-AgentsInstructionText $config
-		$null   = Get-AgentsInstructionPayload $Text
+		$prior  = Get-AgentsInstructionSettings $config
 		# A crash between guest and host commits is repaired on the next launch.
 		$pending = $path + '.pending'
 		Write-AgentsAtomicText $pending ''
+
 		try {
-			Sync-AgentsInstructionText $owner $Text
-			if ( $prior -cne $Text ) { Write-AgentsAtomicText $path $Text }
+			Sync-AgentsInstructions $owner $next
+			Write-AgentsAtomicText $path $record
 		} catch {
 			$failure = $_
+
 			try {
-				Sync-AgentsInstructionText $owner $prior
+				Sync-AgentsInstructions $owner $prior
 				[IO.File]::Delete($pending)
 			} catch {
 				# Keep the marker until an authenticated connection can finish recovery.
@@ -65,14 +148,9 @@ function Get-AgentsGitRuleCommand ([string] $WorkspaceDescription) {
 
 	$source   = [IO.File]::ReadAllBytes((Join-Path (Split-Path -Parent $PSScriptRoot) 'guest\git-policy.py'))
 	$script64 = [Convert]::ToBase64String($source)
-	$custom   = Get-AgentsInstructionText
-	$text64   = Get-AgentsInstructionPayload $custom
-	$action   = 'rules'
-	if ( $WorkspaceDescription ) {
-		$document = @{ custom = $custom; workspace = $WorkspaceDescription } | ConvertTo-Json -Compress
-		$text64   = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($document))
-		$action   = 'workspace-rules'
-	}
+	$text64   = Get-AgentsInstructionPayload -WorkspaceDescription $WorkspaceDescription
+	$action   = if ( $WorkspaceDescription ) { 'workspace-rules' } else { 'rules' }
+
 	return ('mode=off; if cmp -s /usr/bin/git /usr/local/sbin/agentswsl-git-gate; then mode=on; fi; ' +
 		'printf %s ''' + $text64 + ''' | base64 -d | runuser -u agent -- /usr/bin/python3 -I -B -c ' +
 		'"$(printf %s ''' + $script64 + ''' | base64 -d)" ' + $action + ' "$mode"')
@@ -164,7 +242,7 @@ function Invoke-AgentsGitRestrictionChange ($Owner, [bool] $Enabled) {
 	$lock   = Import-PowerShellDataFile -LiteralPath (Join-Path $root 'config\AgentsWSL.Software.lock.psd1')
 	$source = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $root 'guest\git-gate.c')))
 	$mode   = if ( $Enabled ) { 'on' } else { 'off' }
-	$values = @($Owner.Token, $mode, $lock.Snapshot, $source, (Get-AgentsInstructionPayload (Get-AgentsInstructionText)))
+	$values = @($Owner.Token, $mode, $lock.Snapshot, $source, (Get-AgentsInstructionPayload))
 
 	# Allow the one-time legacy archive recovery. Healthy installations use local files.
 	$receipt = Invoke-AgentsGuest git-policy $values -RegistrationId ([guid]$Owner.Id) -PassThru -TimeoutSeconds 150
@@ -202,7 +280,7 @@ function Repair-AgentsGitGate ($Owner, [switch]$LegacyObserved, [switch]$Running
 		if ( Test-AgentsLegacyGitGate $Owner ) {
 			$null = Invoke-AgentsGitRestrictionChange $Owner $true
 		} elseif ( $SyncInstructions -or [IO.File]::Exists($pending) ) {
-			Sync-AgentsInstructionText $Owner (Get-AgentsInstructionText)
+			Sync-AgentsInstructions $Owner (Get-AgentsInstructionSettings)
 		}
 		[IO.File]::Delete($pending)
 	} finally {

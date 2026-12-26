@@ -2,7 +2,8 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
 . (Join-Path $PSScriptRoot '..\app\AgentsWSL.Apply.ps1')
-$testRoot = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'agentswsl-apply-test-' + [guid]::NewGuid().ToString('N'))
+$expectedRoot = & "$PSScriptRoot\Get-FixtureRoot.ps1"
+$testRoot     = Join-Path $expectedRoot ('agentswsl-apply-test-' + [guid]::NewGuid().ToString('N'))
 $script:LogDir = $testRoot
 [void][IO.Directory]::CreateDirectory($testRoot)
 
@@ -904,9 +905,7 @@ try {
 	}
 	'PASS Apply policy, settings concurrency, ownership, effective state, downgrade, rollback, recovery and resource limits.'
 } finally {
-	$expectedRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
-
-	if ( [IO.Path]::GetDirectoryName($testRoot) -eq $expectedRoot -and
+	if ( [IO.Path]::GetDirectoryName($testRoot).TrimEnd('\') -eq $expectedRoot.TrimEnd('\') -and
 		[IO.Path]::GetFileName($testRoot) -match '^agentswsl-apply-test-[a-f0-9]{32}$' ) {
 		foreach ( $file in [IO.Directory]::GetFiles($testRoot) ) {
 			[IO.File]::Delete($file)

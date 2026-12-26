@@ -102,7 +102,8 @@ public static class FolderPickerTestWindow {
 . (Join-Path $PSScriptRoot '..\app\AgentsWSL.Apply.ps1')
 . (Join-Path $PSScriptRoot '..\app\AgentsWSL.Window.ps1')
 $title                = 'AgentSubSystem folder picker test ' + [guid]::NewGuid().ToString('N')
-$area                 = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) $title))
+$fixtureParent        = & "$PSScriptRoot\Get-FixtureRoot.ps1"
+$area                 = [IO.Directory]::CreateDirectory((Join-Path $fixtureParent $title))
 $projects             = $area.CreateSubdirectory('Projects')
 $fixture              = $projects.CreateSubdirectory('Example')
 $other                = $projects.CreateSubdirectory('Other')
@@ -125,7 +126,7 @@ function Remove-PickerFixture {
 
 	$current = Get-Item -LiteralPath $area.FullName -Force
 
-	if ( $current.Name -cne $title -or $current.Parent.FullName -ne [IO.Path]::GetTempPath().TrimEnd('\') -or $current.LinkType ) {
+	if ( $current.Name -cne $title -or $current.Parent.FullName.TrimEnd('\') -ne $fixtureParent.TrimEnd('\') -or $current.LinkType ) {
 		throw 'Unexpected folder picker fixture path.'
 	}
 	Remove-Item -LiteralPath $current.FullName -Recurse -Force

@@ -3,7 +3,8 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
 . (Join-Path $PSScriptRoot '..\app\AgentsWSL.Policy.ps1')
 
-$fixture  = Join-Path ([IO.Path]::GetTempPath()) ('agentswsl-folder-path-' + [guid]::NewGuid().ToString('N'))
+$parent   = & "$PSScriptRoot\Get-FixtureRoot.ps1"
+$fixture  = Join-Path $parent ('agentswsl-folder-path-' + [guid]::NewGuid().ToString('N'))
 $project  = Join-Path $fixture 'project'
 $junction = Join-Path $fixture 'link'
 $assets   = Join-Path $project 'assets'
@@ -55,11 +56,34 @@ try {
 		}
 	}
 	[void][IO.Directory]::CreateDirectory($assets)
+	# The runner can redirect TEMP itself or one of its ancestors. Project
+	# validation must still reject the original linked paths in both cases.
+	$oldTemp = $env:TEMP
+	$oldTmp  = $env:TMP
+
+	try {
+		foreach ( $redirected in $junction, (Join-Path $junction 'assets') ) {
+			$env:TEMP = $env:TMP = $redirected
+			$resolved = & "$PSScriptRoot\Get-FixtureRoot.ps1"
+
+			if ( (Get-RefusedReason $resolved $vhd) -or
+				[AgentsWSL.FolderPath]::VolumeRoot($resolved) -ne [AgentsWSL.FolderPath]::VolumeRoot($redirected) ) {
+				throw 'The fixture parent must resolve to the same ordinary directory.'
+			}
+
+			if ( (Get-RefusedReason $redirected $vhd) -notmatch 'reparse point' ) {
+				throw 'Redirected TEMP weakened the project folder policy.'
+			}
+		}
+	} finally {
+		$env:TEMP = $oldTemp
+		$env:TMP  = $oldTmp
+	}
 	[void](New-Item -ItemType Junction -Path $shortcut -Target $assets)
 	if ( Get-RefusedReason $project $vhd ) {
 		throw 'Selecting a project containing an internal junction should not require a tree scan.'
 	}
-	'PASS  Ordinary folders, missing entries, Cloud Files variants and unsupported reparse points, including a real junction.'
+	'PASS  Ordinary folders, Cloud Files, unsupported links and redirected temp directories, including a linked ancestor.'
 } finally {
 	if ( [IO.Directory]::Exists($shortcut) ) {
 		[IO.Directory]::Delete($shortcut)

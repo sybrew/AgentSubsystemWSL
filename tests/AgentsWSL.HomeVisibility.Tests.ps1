@@ -62,7 +62,7 @@ function Invoke-UiHomeVisibilityChecks {
 			$bar              = $toggle.Parent
 			$actions = $bar.Controls['HomeToolbarActions']
 			$names = @($actions.Controls | ForEach-Object Name)
-			Assert-Ui (($names -join '|') -ceq 'EditExplorerMenu|EditRestrictions|EditWorkspaces') 'Restrictions is beside the folder menu in keyboard order'
+			Assert-Ui (($names -join '|') -ceq 'EditWorkspaces|EditExplorerMenu|EditRestrictions|EditInstructions') 'Home commands follow the visible workspace, folder, restrictions and instructions order'
 			Assert-Ui ($bar.GetNextControl($bar.Controls['HomePower'], $true) -eq $toggle) 'Show missing apps follows the two icons in keyboard order'
 			$previous = $null
 

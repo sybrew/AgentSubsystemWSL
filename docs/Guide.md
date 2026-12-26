@@ -8,6 +8,8 @@ Setup opens AgentSubSystem on the signed-in user's desktop after installation. A
 
 During an update, setup closes the tray app. WSL and active SSH connections keep running, even with **Stop agents on exit** enabled. If setup is waiting for an operation or an open dialog, finish it and choose **Retry**.
 
+**Updating an existing workspace?** After installing the Windows update, run `.\Setup.cmd -Repair` in the installation folder to add Node.js, Bun and Lighthouse without restarting WSL. The first download needs internet access.
+
 **From source**, run `.\Setup.cmd` in the checkout to build and install for the current Windows user, then provision the workspace. You need Python 3.11 or later on PATH, Visual Studio Build Tools with Desktop development with C++, and the Windows SDK. The launcher, shortcuts and SSH connections use the installed copy. You can keep the checkout inside a shared folder.
 
 To update the Windows app from source while keeping a provisioned distro running, run `.\Setup.cmd -Repair` from the checkout. Use full setup when a change requires guest provisioning.
@@ -158,9 +160,19 @@ Open **Home → Restrictions** to block direct Git commands such as commit, merg
 
 The full list appears below **Restrict Git commands**. You can close the dialog while a change is running. Once confirmed, the change applies to the next command in existing sessions. No WSL restart is required.
 
-Use **Agent instructions** in the same dialog to tell agents how you work. For example, “Run the relevant tests and summarize any failures.” Choose **Save instructions** and start a new chat. Clear the editor and save to remove your custom text.
+On older installs, the first change may need to restore files from the original Ubuntu package. AgentSubSystem uses a verified local copy when available and downloads the matching package only if needed.
 
-Enabling **Restrict Git commands** adds a rule asking agents to leave history changes and publishing to you. If AgentSubSystem refuses a Git operation, the rule asks the agent to report it, skip that operation and continue other authorized work unless another instruction requires a pause. Turning the switch off removes the generated rule and keeps your own text. The command restriction works independently, including in Shell.
+The switch helps prevent accidental changes through the standard Git commands. The wrapper runs with the agent's own permissions so it works in sandboxed terminals. Calling the underlying executable directly, using a different client or writing files directly can bypass the restriction. Choose **Read-only** under **Folder access** to prevent writes through a share. To control who can publish to a remote repository, set permissions on its host.
+
+## Agent instructions
+
+Open **Home → Instructions** to set guidance for new chats across all workspaces. Select a heading to view or edit the instruction. Use its switch to turn it off without losing your edits. Clear a predefined instruction and choose **Save instructions** to restore its default.
+
+- **Dependencies** asks the agent to check with you before installing or rebuilding platform-specific dependencies in a shared project. A Linux working copy keeps generated files such as `node_modules` separate. Working directly in the share may require reinstalling dependencies on Windows. The prompt asks agents to remember your choice for that project. AgentSubSystem itself never copies the project or remaps its folders.
+- **Git restrictions** explains which operations to leave to you when **Restrict Git commands** is on. Editing or disabling the instruction leaves command enforcement unchanged.
+- **Custom instructions** lets you add your own guidance. For example, “Run the relevant tests and summarize any failures.” Clear this field and save to remove your text.
+
+Choose **Save instructions** and start a new chat. Each client decides which instruction files it loads.
 
 | Launcher | Where a new chat gets the instructions |
 |---|---|
@@ -173,18 +185,14 @@ Enabling **Restrict Git commands** adds a rule asking agents to leave history ch
 
 These files live in the Linux agent's home directory. Saving instructions preserves existing user text and leaves your shared projects untouched.
 
-On older installs, the first change may need to restore files from the original Ubuntu package. AgentSubSystem uses a verified local copy when available and downloads the matching package only if needed.
-
-The switch helps prevent accidental changes through the standard Git commands. The wrapper runs with the agent's own permissions so it works in sandboxed terminals. Calling the underlying executable directly, using a different client or writing files directly can bypass the restriction. Choose **Read-only** under **Folder access** to prevent writes through a share. To control who can publish to a remote repository, set permissions on its host.
-
 ### Where to find the default prompts
 
 | What you want to see | Where to look |
 |---|---|
 | The instructions Codex reads in `agents` | Open `\\wsl.localhost\agents\home\agent\.codex\AGENTS.md` in File Explorer. A nonempty `AGENTS.override.md` beside it takes precedence. |
-| The default Git prompt | [GIT_INSTRUCTION in git-policy.py](../guest/git-policy.py#L30). The switch adds this text to the agent instructions. |
+| Predefined instructions | [Dependency isolation and Git restrictions](../config/instructions.json). Unmodified instructions follow future updates. |
 | The default workspace prompt | [The workspace description in AgentsWSL.Apply.ps1](../app/AgentsWSL.Apply.ps1#L883) builds the Inbox and folder guidance from your settings. |
-| Your own prompt | **Home → Restrictions → Agent instructions**. Your first save creates `%LOCALAPPDATA%\AgentsWSL\agent-instructions.md`. |
+| Your own prompt | **Home → Instructions**. Your first save stores your choices and edits in `%LOCALAPPDATA%\AgentsWSL\agent-instructions.json`. The editor imports your previous Markdown instructions automatically. |
 
 ## Monitor WSL resources
 
@@ -210,6 +218,18 @@ On **Software**, select a package to see its source, installed version and updat
 
 Setup uses pinned downloads. For direct updates AgentSubSystem checks published package digests where available. If a publisher supplies a download without a digest, **Trust and install** shows the file details for your approval. The suggested 72-hour waiting period is optional. **Install anyway** lets you proceed earlier. Other setup dependencies follow the pins in the AgentSubSystem release. Windows clients use their own update channels.
 
-To see exactly what a fresh install downloads, open the [software lock file](../config/AgentsWSL.Software.lock.psd1). It records the Ubuntu snapshot date, package versions, vendor URLs and expected digests. If the bytes at a pinned URL change, setup stops.
+For the versions and downloads pinned by setup, open the [software lock file](../config/AgentsWSL.Software.lock.psd1). It records the Ubuntu snapshot date, package versions, vendor URLs and expected digests. If the bytes at a pinned URL change, setup stops.
 
 On repair or upgrade, setup checks installed Ubuntu packages and reuses cached downloads that match their checksums. It skips the Ubuntu snapshot refresh when all dependencies resolve locally. Missing packages or damaged downloads may still require an internet connection.
+
+### JavaScript tools and Lighthouse
+
+In **Home → Shell**, use `node`, `npm`, `npx`, `bun` or `bunx`. **Software** offers Node.js updates within the 22.x series and checks Bun and Lighthouse separately. When installing Lighthouse, setup resolves its dependencies from npm without running package scripts, verifies their SHA-512 digests and keeps the resulting lockfile with that version.
+
+Lighthouse uses headless Chrome inside Linux. To audit a local site, run this in the Linux shell and adjust the URL as needed.
+
+```sh
+lighthouse http://127.0.0.1:3000 --output=html --output-path=/tmp/site-report.html
+```
+
+Open `\\wsl.localhost\agents\tmp\site-report.html` in Windows. Use the findings to guide a review. For example, a decorative image can intentionally have empty alternative text. AgentSubSystem sets no minimum score and never changes your site based on a report.

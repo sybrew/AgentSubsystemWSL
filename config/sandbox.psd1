@@ -35,7 +35,9 @@
 		@{ Name = 'composer'; Version = '2.7.1'; Path = '/usr/bin/composer'; Method = 'apt'; Package = 'composer'; AptVersion = '2.7.1-2' }
 		@{ Name = 'imagemagick'; Version = '6.9.12'; Path = '/usr/bin/convert'; Method = 'apt'; Package = 'imagemagick'; AptVersion = '8:6.9.12.98+dfsg1-5.2build2' }
 		@{ Name = 'wl-clipboard'; Version = '2.2.1'; Path = '/usr/bin/wl-copy'; Method = 'apt'; Package = 'wl-clipboard'; AptVersion = '2.2.1-1build1' }
-		@{ Name = 'node'; Version = '22.23.5'; Path = '/usr/local/bin/node'; Method = 'verified' }
+		@{ Name = 'node'; Version = '22.24.0'; Path = '/usr/local/bin/node'; Method = 'verified' }
+		@{ Name = 'bun'; Version = '1.5.0'; Path = '/usr/local/bin/bun'; Method = 'verified' }
+		@{ Name = 'lighthouse'; Version = '13.9.1'; Path = '/usr/local/bin/lighthouse'; Method = 'verified' }
 		@{ Name = 'powershell'; Version = '7.5.13'; Path = '/usr/bin/pwsh'; Method = 'verified' }
 		@{ Name = 'powershell-command'; Version = '7.5.13'; Path = '/usr/local/bin/powershell'; Method = 'link' }
 		@{ Name = 'codex'; Version = '0.173.0'; Path = '/usr/local/bin/codex'; Method = 'verified' }

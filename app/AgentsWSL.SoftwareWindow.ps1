@@ -319,6 +319,10 @@ function Set-UiUpdateSelection {
 	if ( $selection -and $selection.Id -cin @('grok-build', 'antigravity') ) {
 		$detail += ' This is the Linux IDE in agents. The Windows SSH client updates separately.'
 	}
+
+	if ( $item -and $item.Name -ceq 'lighthouse' ) {
+		$detail += ' Lighthouse findings are suggestions. Review them in the context of your site.'
+	}
 	# The details field also exposes values that are truncated in narrow columns.
 	$fields = if ( $item ) {
 		for ( $i = 0; $i -lt $item.SubItems.Count; $i++ ) {
@@ -673,7 +677,7 @@ function Sync-UiSoftwareInventory ($Inventory) {
 				if ( $item.Name -in $script:softwareAgentIds ) {
 					$item.Checked = $item.CanCheck = $false
 					$item.Tag     = $null
-					$item.Text    = $item.Name
+					$item.Text    = Get-AgentsSoftwareName $item.Name
 					$item.SubItems[2].Text = ''
 					$item.SubItems[3].Text = 'Not checked'
 				}
@@ -791,6 +795,11 @@ function Start-UiSoftwareJob {
 	})
 
 	if ( -not $entries.Count ) { return }
+
+	# Check Lighthouse against the selected Node.js version if both are queued.
+	if ( $entries.Id -ccontains 'node' -and $entries.Id -ccontains 'lighthouse' ) {
+		$entries = @($entries | Where-Object Id -ceq 'node') + @($entries | Where-Object Id -cne 'node')
+	}
 
 	$script:softwareConfirming = $true
 
@@ -1084,7 +1093,7 @@ function New-UiSoftwarePage {
 	foreach ( $heading in 'Software', 'Managed version', 'Latest version', 'Update status', 'Location' ) {
 		[void]$list.Columns.Add($heading)
 	}
-	$script:softwareAgentIds = @('codex', 'grok', 'agy', 'grok-build', 'antigravity')
+	$script:softwareAgentIds = @('codex', 'grok', 'agy', 'grok-build', 'antigravity', 'node', 'bun', 'lighthouse')
 	$entries                 = @($script:config.Software | Sort-Object @{ Expression = { $script:softwareAgentIds -notcontains $_.Name } }, @{ Expression = { $_.Name } })
 	$lock                    = Import-PowerShellDataFile -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'config\AgentsWSL.Software.lock.psd1')
 	$artifacts               = @{}
@@ -1096,6 +1105,10 @@ function New-UiSoftwarePage {
 	foreach ( $entry in $entries ) {
 		$item      = [AgentsWSL.SoftwareListItem]::new([string]$entry.Name)
 		$item.Name = [string]$entry.Name
+
+		if ( $item.Name -cin $script:softwareAgentIds ) {
+			$item.Text = Get-AgentsSoftwareName $item.Name
+		}
 		[void]$item.SubItems.Add([string]$entry.Version)
 		[void]$item.SubItems.Add('')
 		$status = if ( $item.Name -in $script:softwareAgentIds ) { 'Not checked' } else { 'AgentSubSystem setup' }

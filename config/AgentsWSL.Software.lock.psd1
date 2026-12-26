@@ -19,7 +19,9 @@
 		'wl-clipboard'    = '2.2.1-1build1'
 	}
 	Artifacts = @(
-		@{ Id = 'node'; Url = 'https://nodejs.org/dist/v22.23.5/node-v22.23.5-linux-x64.tar.xz'; Hash = 'cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8' }
+		@{ Id = 'node'; Url = 'https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-x64.tar.xz'; Hash = 'd97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2' }
+		@{ Id = 'bun'; Url = 'https://registry.npmjs.org/@oven/bun-linux-x64-baseline/-/bun-linux-x64-baseline-1.5.0.tgz'; Hash = '22a29a3bcb18c942c7267a9f902edf77c531b540fdd96d3c5236d05c39a875ef1bd6fbb728e2f414aa37362b428bbe0db9ad7e44448c741048c9cd5f3c04c2bc' }
+		@{ Id = 'lighthouse'; Url = 'https://registry.npmjs.org/lighthouse/-/lighthouse-13.9.1.tgz'; Hash = '70418c16254541e8926aa4e0bedd73453caacd4f219dba3ab6cc41beb096f19c441e489e1fd12e12f5ab6e453f779d5a61824d723f127da23aeff706785d6cd0' }
 		@{ Id = 'powershell'; Url = 'https://github.com/PowerShell/PowerShell/releases/download/v7.5.13/powershell_7.5.13-1.deb_amd64.deb'; Hash = '51c3172ee68251b8ef2a4ea1ce9ea2a2ada84c1010e2fdc49acf8257b964edfe' }
 		@{ Id = 'codex-linux'; Url = 'https://registry.npmjs.org/@openai/codex/-/codex-0.173.0-linux-x64.tgz'; Hash = 'd625d999f5dda777d644801eaab13169756e6f0ebde52a494bf1c430cedd7f04d591475b18ad5f54b9102054faf073703805241d9a6f8c40daae0891ccd7c102' }
 		@{ Id = 'codex'; Url = 'https://registry.npmjs.org/@openai/codex/-/codex-0.173.0.tgz'; Hash = '0e678b5eae6034492d2aa8b8937fd5a2507ca12e60dfa82d19b7793a8beec23ef0939a516ed45bf7428ebed533e3eda764f87618a0b46a9371915c98cff383d4' }

@@ -40,6 +40,15 @@ resolves_locally() {
 	"${local_apt[@]}" --simulate install --no-install-recommends "$@" >/dev/null 2>&1
 }
 
+initialize_artifact_cache() {
+
+	prefix=/opt/agentswsl-tools
+	cache=/var/cache/agentswsl-artifacts
+	install -d -m 755 "$prefix" "$cache"
+	temp=$(mktemp -d "$prefix/.install.XXXXXXXX")
+	trap 'rm -rf -- "$temp"' EXIT
+}
+
 install_ubuntu() {
 
 	local snapshot=$1
@@ -47,11 +56,7 @@ install_ubuntu() {
 	test "$(dpkg --print-architecture)" = amd64
 	. /etc/os-release
 	test "$ID" = ubuntu && test "$VERSION_ID" = 24.04 || { echo 'Ubuntu 24.04 required.' >&2; return 1; }
-	prefix=/opt/agentswsl-tools
-	cache=/var/cache/agentswsl-artifacts
-	install -d -m 755 "$prefix" "$cache"
-	temp=$(mktemp -d "$prefix/.install.XXXXXXXX")
-	trap 'rm -rf -- "$temp"' EXIT
+	initialize_artifact_cache
 	cat > "$temp/ubuntu.sources" <<EOF
 Types: deb
 URIs: https://snapshot.ubuntu.com/ubuntu/$snapshot/
@@ -98,7 +103,7 @@ install_artifact() {
 
 	case "$id" in
 		powershell|grok-build|chromium) suffix=deb ;;
-		node) entry=bin/node; dest=node ;;
+		node|bun|lighthouse) test -n "$pinned_version" ;;
 		codex-linux) entry=package.json ;;
 		codex) entry=bin/codex.js; dest=codex ;;
 		playwright-core|playwright) entry=package.json ;;
@@ -128,6 +133,13 @@ install_artifact() {
 		verify_payload "$temp/download" "$hash" || { echo "Checksum mismatch for $id" >&2; return 1; }
 		install -m 644 "$temp/download" "$payload"
 	fi
+
+	case "$id" in
+		node|bun|lighthouse)
+			# Setup and subsequent updates use the same release layout and checks.
+			/usr/bin/python3 -IB "$temp/activate-agent-update.py" --bootstrap "$id" "$pinned_version" "$url" "$hash" "$payload"
+			return ;;
+	esac
 
 	if [ "$suffix" = deb ]; then
 		if resolves_locally "$payload"; then
@@ -163,11 +175,6 @@ install_artifact() {
 	fi
 
 	case "$id" in
-		node)
-			for name in npm npx; do
-				test -x "$dir/bin/$name"
-				ln -sfnT "$dir/bin/$name" "/usr/local/bin/$name"
-			done ;;
 		codex-linux) codex_platform="$dir" ;;
 		playwright-core) playwright_core="$dir" ;;
 		playwright|playwright-mcp)

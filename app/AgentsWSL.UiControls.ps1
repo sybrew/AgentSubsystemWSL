@@ -156,3 +156,99 @@ function Set-UiHomeDialogActionStyle ( $Button, [switch] $Trailing ) {
 		[Windows.Forms.Padding]::new( 0, 0, 8, 0 )
 	}
 }
+
+function New-UiSettingsList ( $Layout ) {
+
+	$viewport            = [Windows.Forms.Panel]::new()
+	$viewport.Dock       = 'Fill'
+	$viewport.AutoScroll = $true
+	$viewport.Margin     = [Windows.Forms.Padding]::Empty
+	Add-UiLine $Layout $viewport -Fill
+	$list              = [Windows.Forms.TableLayoutPanel]::new()
+	$list.Name         = 'RestrictionList'
+	$list.Dock         = 'Top'
+	$list.AutoSize     = $true
+	$list.AutoSizeMode = 'GrowAndShrink'
+	$list.ColumnCount  = 1
+	[void] $list.ColumnStyles.Add( [Windows.Forms.ColumnStyle]::new( 'Percent', 100 ) )
+	$viewport.Controls.Add($list)
+
+	return $list
+}
+
+function Set-UiSettingsLayout ( $Dialog, [Drawing.Rectangle] $WorkingArea ) {
+
+	$state    = $Dialog.Tag
+	$list     = $state.List
+	$layout   = $list.Parent.Parent
+	$footer   = $Dialog.CancelButton.Parent
+	$editor   = $state['Editor']
+	$frame    = $Dialog.Size - $Dialog.ClientSize
+	$outer    = $layout.Padding.Horizontal + $frame.Width
+	$scale    = $Dialog.MonitorDpi / 96.0
+	$line     = $Dialog.Font.Height
+	$minWidth = [Math]::Max( $footer.PreferredSize.Width, [int]( 304 * $scale ) ) + $outer
+	$width    = if ( $state.Resized ) { $Dialog.Width } else { [int]( 584 * $scale ) + $frame.Width }
+	$width    = [Math]::Min( $WorkingArea.Width, [Math]::Max( $minWidth, $width ) )
+	$space    = [Drawing.Size]::new( [Math]::Max( 1, $width - $outer ), 0 )
+	$fixed    = $frame.Height + $layout.Padding.Vertical + $footer.PreferredSize.Height + $footer.Margin.Vertical
+
+	# Use the new monitor's font metrics, never the previously scaled height.
+	# The editor takes spare height and the body scrolls only below its minimum.
+	$state.Fitting = $true
+	try {
+		$Dialog.MinimumSize = [Drawing.Size]::new(
+			[Math]::Min( $WorkingArea.Width, $minWidth ),
+			[Math]::Min( $WorkingArea.Height, $fixed + 4 * $line )
+		)
+		$Dialog.Width = $width
+		$list.MinimumSize = [Drawing.Size]::Empty
+
+		if ( $editor ) {
+			$editor.MinimumSize = [Drawing.Size]::new( 0, $editor.PreferredHeight + 4 * $line )
+			$editor.Height = $editor.MinimumSize.Height
+
+			foreach ( $rule in $state.Rules ) {
+				$rule.Editor.Height = $rule.Editor.PreferredHeight + 4 * $line
+			}
+		} else {
+			Set-UiRestrictionStatusSize $state
+		}
+		$height = if ( $state.Resized ) {
+			$Dialog.Height
+		} else {
+			$extra = if ( $editor ) { 2 * $line } else { 0 }
+			$fixed + $list.GetPreferredSize( $space ).Height + $extra
+		}
+		$Dialog.Height = [Math]::Min( $WorkingArea.Height, $height )
+		$Dialog.Left = [Math]::Max( $WorkingArea.Left, [Math]::Min( $Dialog.Left, $WorkingArea.Right - $Dialog.Width ) )
+		$Dialog.Top  = [Math]::Max( $WorkingArea.Top, [Math]::Min( $Dialog.Top, $WorkingArea.Bottom - $Dialog.Height ) )
+	} finally {
+		$state.Fitting = $false
+	}
+	$list.MinimumSize = [Drawing.Size]::new( 0, $list.Parent.ClientSize.Height )
+}
+
+function Register-UiSettingsLayout ( $Dialog ) {
+
+	$viewport = $Dialog.Tag.List.Parent
+	$fit = {
+		param( $owner, $eventArgs )
+		Set-UiSettingsLayout $owner ( [Windows.Forms.Screen]::GetWorkingArea( $owner ) )
+	}
+	$Dialog.Add_Load( $fit )
+	$Dialog.Add_MonitorMetricsChanging({ param( $owner, $eventArgs ) $owner.Tag.Fitting = $true })
+	$Dialog.Add_MonitorMetricsChanged( $fit )
+	$Dialog.Add_ResizeBegin({ param( $owner, $eventArgs ) $owner.Tag.ResizeStart = $owner.Size })
+	$Dialog.Add_ResizeEnd({
+		param( $owner, $eventArgs )
+		if ( $owner.Size -ne $owner.Tag.ResizeStart ) { $owner.Tag.Resized = $true }
+	})
+	$viewport.Add_ClientSizeChanged({
+		param( $sender, $eventArgs )
+		$state = $sender.FindForm().Tag
+		if ( $state -and -not $state.Fitting ) {
+			$state.List.MinimumSize = [Drawing.Size]::new( 0, $sender.ClientSize.Height )
+		}
+	})
+}

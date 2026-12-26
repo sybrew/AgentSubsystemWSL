@@ -59,7 +59,7 @@ function Get-VerifiedAgentsRootfs {
 }
 
 function New-SoftwareBash {
-	param($Config)
+	param($Config, [switch] $RuntimesOnly)
 
 	$lock     = Import-PowerShellDataFile -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'config\AgentsWSL.Software.lock.psd1')
 	$defaults = Import-PowerShellDataFile -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'config\sandbox.psd1')
@@ -95,9 +95,22 @@ function New-SoftwareBash {
 		}
 		"'$name=$version'"
 	}
-	$lines.Add(("install_ubuntu '{0}' {1}" -f $lock.Snapshot, ($packages -join ' ')))
+	if ( $RuntimesOnly ) {
+		$lines.Add('initialize_artifact_cache')
+	} else {
+		$lines.Add(("install_ubuntu '{0}' {1}" -f $lock.Snapshot, ($packages -join ' ')))
+	}
+
+	# Setup and direct updates use the same archive validation and activation.
+	$guest = Join-Path (Split-Path -Parent $PSScriptRoot) 'guest'
+	$lines.Add('cat > "$temp/activate-agent-update.py" <<''AGENTS_UPDATE_PY''')
+	$lines.Add([IO.File]::ReadAllText((Join-Path $guest 'activate-agent-update.py')).TrimEnd())
+	$lines.Add('AGENTS_UPDATE_PY')
+	$runtimes = @('node', 'bun', 'lighthouse')
 
 	foreach ( $item in $lock.Artifacts ) {
+		if ( $RuntimesOnly -and $item.Id -cnotin $runtimes ) { continue }
+
 		if ( $item.Id -cnotmatch '^[a-z][a-z0-9-]*$' -or $item.Url -cnotmatch '^https://[A-Za-z0-9.-]+/[A-Za-z0-9.@/%_+-]+$' -or
 			$item.Hash -cnotmatch '^(?:[a-f0-9]{64}|[a-f0-9]{128})$' ) {
 			throw 'Invalid software artifact lock.'
@@ -108,7 +121,11 @@ function New-SoftwareBash {
 				throw 'Invalid Antigravity IDE product version.'
 			}
 			" '" + $Matches[1] + "'"
-		} elseif ( $item.Id -in @('agy', 'codex', 'grok', 'grok-build') ) { " '" + $expected[$item.Id] + "'" } else { '' }
+		} elseif ( $item.Id -in $runtimes -or $item.Id -in @('agy', 'codex', 'grok', 'grok-build') ) {
+			$version = $expected[$item.Id]
+			Assert-AgentsStableVersion $version
+			" '$version'"
+		} else { '' }
 		$lines.Add(("install_artifact '{0}' '{1}' '{2}'" -f $item.Id, $item.Url, $item.Hash) + $argument)
 	}
 

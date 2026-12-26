@@ -128,6 +128,10 @@ function Invoke-WslRoot ($Bash, $RegistrationId, [switch]$ForwardDownloadProgres
 	} elseif ( $spec.Id -ceq 'agy' ) {
 		Assert ($spec.Id -ceq 'agy' -and $spec.Version -ceq '2.0.0' -and $spec.Artifacts.Count -eq 1) 'Installer received the wrong Antigravity assets.'
 		$executable = 'app/antigravity'
+	} elseif ( $spec.Id -cin 'node', 'bun', 'lighthouse' ) {
+		$expected = if ( $spec.Id -ceq 'node' ) { 'e' * 64 } else { 'ab' * 64 }
+		Assert ($spec.Artifacts.Count -eq 1 -and $spec.Artifacts[0].Size -eq 999 -and $spec.Artifacts[0].Hash -ceq $expected) 'Altered runtime download request.'
+		$executable = "app/bin/$($spec.Id)"
 	} else {
 		Assert ($spec.Id -cin @('grok', 'grok-build', 'antigravity') -and $spec.Artifacts.Count -eq 1 -and $spec.Artifacts[0].Hash -cmatch '^[0-9a-f]{64}$') 'Incomplete desktop or Grok CLI update request.'
 		$executable = Get-AgentsUpdateEntry $spec.Id
@@ -152,6 +156,29 @@ function Write-AgentsAtomicText ($Path, $Text) {
 
 function Get-AgentsReleaseText ($Url) {
 	switch -Wildcard ($Url) {
+		'https://nodejs.org/dist/index.json' {
+			return (@(
+				@{ version = 'v24.999.0'; lts = 'Other'; files = @('linux-x64') }
+				@{ version = 'v22.999.4-rc.1'; lts = 'LTS'; files = @('linux-x64') }
+				@{ version = 'v22.999.3'; lts = $false; files = @('linux-x64') }
+				@{ version = 'v22.999.2'; lts = 'LTS'; files = @('linux-arm64') }
+				@{ version = 'v22.998.1'; lts = 'LTS'; files = @('linux-x64') }
+				@{ version = 'v22.999.1'; lts = 'LTS'; files = @('linux-x64') }
+				@{ version = 'v22.999.0'; lts = 'LTS'; files = @('linux-x64') }
+			) | ConvertTo-Json -Depth 3)
+		}
+		'https://nodejs.org/dist/v22.999.1/SHASUMS256.txt' {
+			return "$('e' * 64)  node-v22.999.1-linux-x64.tar.xz"
+		}
+		'https://registry.npmjs.org/*/latest' {
+			$name = $Url.Split('/')[3].Replace('%2F', '/')
+			$file = $name.Split('/')[-1] + '-99.1.0.tgz'
+			$dist = @{
+				tarball   = "https://registry.npmjs.org/$name/-/$file"
+				integrity = 'sha512-' + [Convert]::ToBase64String([byte[]](@(171) * 64))
+			}
+			return (@{ name = $name; version = '99.1.0'; dist = $dist } | ConvertTo-Json)
+		}
 		'*openai/codex/releases/latest' {
 			$assets = foreach ( $name in @("codex-npm-$script:v.tgz", "codex-npm-linux-x64-$script:v.tgz") ) {
 				@{ state = 'uploaded'; name = $name; updated_at = $script:assetDate; digest = "sha256:$script:hash"; size = 123;
@@ -187,7 +214,11 @@ function Get-AgentsReleaseText ($Url) {
 	}
 }
 
-function Read-AgentsArtifactIdentity ($Url, $Expected, [switch]$DateOnly, [switch]$ReportProgress) {
+function Read-AgentsArtifactIdentity ($Url, $Expected, [switch]$DateOnly, [switch]$ReportProgress, [switch]$RangeProbe) {
+
+	if ( $Url -clike 'https://registry.npmjs.org/*' ) {
+		Assert ($RangeProbe -and $DateOnly) 'Use a range probe to recover the npm archive size.'
+	}
 
 	if ( $Expected ) {
 		Assert ($Expected.ETag -ceq $script:ETag -and $Expected.Size -eq 999) 'Download was not bound to the approved bytes.'
@@ -329,13 +360,15 @@ function Get-AgentsSoftwareInventory( [switch]$SkipGuest, [switch]$StartGuest ) 
         return @{ Installed = @('codex','curl'); GuestState = [IO.File]::ReadAllText($fixture); Cached = $true; Message = 'Linux offline.' }
     }
     if (-not $StartGuest) { return @{ Installed = @('VS Code (Windows)'); GuestState = 'Stopped'; Cached = $false; Message = 'WSL stopped.' } }
-    return @{ Installed = @('curl','codex','VS Code (Windows)'); GuestState = 'Running'; Cached = $false; Message = '' }
+    return @{ Installed = @('curl','codex','VS Code (Windows)','node','bun','lighthouse'); GuestState = 'Running'; Cached = $false; Message = '' }
 }
 function Get-AgentsSoftwareUpdates( [string[]]$Id, [switch]$Offline, [switch]$ReportPublisherPhase ) {
-    if ($Id.Count -ne 1 -or $Id[0] -cne 'codex') { throw 'Unexpected release lookup.' }
+    $expected = if ($Offline) { 'codex' } else { 'codex,node,bun,lighthouse' }
+    if (($Id -join ',') -cne $expected) { throw 'Unexpected release lookup.' }
     if ($ReportPublisherPhase) { [Console]::WriteLine('publishers-only') }
     if ($Offline) { return [pscustomobject]@{ Id = 'codex'; Status = 'Current'; Latest = '4.1.0' } }
-    return [pscustomobject]@{ Id = 'codex'; Status = 'Unavailable'; Message = 'Publisher unavailable.' }
+    [pscustomobject]@{ Id = 'codex'; Status = 'Unavailable'; Message = 'Publisher unavailable.' }
+    foreach ($tool in $Id[1..3]) { [pscustomobject]@{ Id = $tool; Status = 'Current' } }
 }
 '@)
 	$workerArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $worker)
@@ -347,7 +380,7 @@ function Get-AgentsSoftwareUpdates( [string[]]$Id, [switch]$Offline, [switch]$Re
 	Assert ($LASTEXITCODE -eq 0 -and $blocked.Inventory.GuestState -ceq 'Busy' -and $blocked.Message -and -not $blocked.Rows.Count) 'A blocked version check should report the deferral through the worker protocol.'
 	$checked = (& $engine @workerArgs -Action Check) | ConvertFrom-Json
 	Assert ($LASTEXITCODE -eq 0 -and $checked.Inventory.GuestState -ceq 'Running' -and
-		$checked.Inventory.Installed -ccontains 'curl' -and $checked.Rows.Count -eq 1 -and
+		$checked.Inventory.Installed -ccontains 'curl' -and ($checked.Rows.Id -join ',') -ceq 'codex,node,bun,lighthouse' -and
 		$checked.Rows[0].Status -ceq 'Unavailable' -and $checked.Rows[0].Message -ceq 'Publisher unavailable.') 'An explicit click should inventory installed software and preserve the publisher error on its package.'
 	foreach ( $guestState in 'Stopped', 'Unavailable' ) {
 		[IO.File]::WriteAllText((Join-Path $temp.FullName 'offline.txt'), $guestState)
@@ -391,7 +424,38 @@ function Get-AgentsSoftwareUpdates( [string[]]$Id, [switch]$Offline, [switch]$Re
 		$events.Dispose()
 	}
 	$rows                  = @(Get-AgentsSoftwareUpdates)
-	Assert ($rows.Count -eq 5) 'Expected all five agent tools.'
+	Assert ($rows.Count -eq 8) 'Expected five agent tools and three web development tools.'
+	Assert ($rows[5].Name -ceq 'Node.js' -and $rows[5].Latest -ceq '22.999.1') 'Node must stay on the highest compatible LTS patch on Linux x64.'
+	Assert ($rows[6].Name -ceq 'Bun' -and $rows[6].Artifacts[0].Url -ceq 'https://registry.npmjs.org/@oven/bun-linux-x64-baseline/-/bun-linux-x64-baseline-99.1.0.tgz') 'Incorrect Bun architecture or registry package.'
+	Assert ($rows[7].Name -ceq 'Lighthouse' -and $rows[7].Latest -ceq '99.1.0') 'Missing Lighthouse release.'
+
+	foreach ( $tool in $rows[5..7] ) {
+		Assert ($tool.Status -ceq 'Available' -and $tool.AgeText -ceq '3 days' -and -not $tool.IsPublisherTrustRequired) "Unexpected age or trust for $($tool.Name)."
+	}
+	& {
+		function Get-AgentsConfigPath { Join-Path $temp.FullName 'previous-setup.psd1' }
+		[IO.File]::WriteAllText((Get-AgentsConfigPath), "@{ Software = @(@{ Name = 'node'; Version = '22.1.0' }) }")
+		$beforeRepair = Get-AgentsSoftwareUpdates -Id node
+		Assert ($beforeRepair.Current -ceq '22.1.0' -and $beforeRepair.Status -ceq 'Available') 'Updating Windows alone must not advance the configured Node.js version.'
+		function Get-AgentsUpdateReceipt { [pscustomobject]@{ Version = '22.999.1' } }
+		$afterUpdate = Get-AgentsSoftwareUpdates -Id node
+		Assert ($afterUpdate.Current -ceq '22.999.1' -and $afterUpdate.Status -ceq 'Current') 'The last verified runtime update must take precedence over setup.'
+	}
+	& {
+		function Get-AgentsReleaseText ($Url) {
+			if ( $Url -like '*/index.json' ) { return '[{"version":"v22.999.1","lts":"LTS","files":["linux-x64"]}]' }
+			return "$('e' * 64)  node-v22.999.1-linux-arm64.tar.xz"
+		}
+		Assert-Throws { Get-AgentsNodeArtifact } 'Accepted another architecture checksum.'
+	}
+	& {
+		$source = Get-AgentsReleaseText 'https://registry.npmjs.org/lighthouse/latest'
+		function Get-AgentsReleaseText { return $modified }
+
+		foreach ( $modified in $source.Replace('sha512-', 'sha1-'), $source.Replace('registry.npmjs.org', 'example.invalid'), $source.Replace('99.1.0', '99.1.0-rc.2') ) {
+			Assert-Throws { Get-AgentsNpmArtifact lighthouse } 'Accepted an unsafe or unstable npm release.'
+		}
+	}
 	Assert ($rows[0].Status -ceq 'Available' -and $rows[3].Status -ceq 'Available' -and -not $rows[0].IsRecent -and $rows[0].AgeText -ceq '3 days') '72-hour recommendation boundary or age text is wrong.'
 	Assert ($rows[1].Status -ceq 'Available' -and $rows[2].Latest -ceq '3.40.2' -and $rows[1].IsPublisherTrustRequired -and
 		$rows[4].IsPublisherTrustRequired -and -not $rows[2].IsPublisherTrustRequired) 'Publisher trust classification or CPU filtering failed.'
@@ -461,7 +525,7 @@ function Get-AgentsSoftwareUpdates( [string[]]$Id, [switch]$Offline, [switch]$Re
 	}
 	$script:networkFailure = $false
 
-	foreach ( $id in @('grok', 'antigravity', 'grok-build') ) {
+	foreach ( $id in @('grok', 'antigravity', 'grok-build', 'node', 'bun', 'lighthouse') ) {
 		$offer = Get-AgentsSoftwareUpdates -Id $id
 
 		if ( $offer.IsPublisherTrustRequired ) {
@@ -479,7 +543,7 @@ function Get-AgentsSoftwareUpdates( [string[]]$Id, [switch]$Offline, [switch]$Re
 	$script:v = $savedVersion
 	[IO.File]::WriteAllText((Get-AgentsOwnerPath), '{"Id":"other"}')
 	Assert ((Get-AgentsSoftwareUpdates -Id codex).Status -ceq 'Available') 'Unrelated distro inherited the receipt.'
-	Write-Output 'PASS  Five software feeds, publication age, digest, failure isolation, ownership, recheck and retry.'
+	Write-Output 'PASS  Eight software feeds, publication age, digest, failure isolation, ownership, recheck and retry.'
 } finally {
 	foreach ( $entry in $temp.GetFiles() ) {
 		$entry.Delete()

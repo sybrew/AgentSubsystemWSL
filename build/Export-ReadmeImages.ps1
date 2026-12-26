@@ -109,6 +109,7 @@ $controls = ( Get-ChildItem -LiteralPath ( Join-Path $root 'windows' ) -Filter '
 Add-Type -Path $controls -ReferencedAssemblies 'System.Windows.Forms.dll','System.Drawing.dll','System.dll','Accessibility.dll'
 . ( Join-Path $root 'app/AgentsWSL.Policy.ps1' )
 . ( Join-Path $root 'app/AgentsWSL.Apps.ps1' )
+. ( Join-Path $root 'app/AgentsWSL.Updates.ps1' )
 . ( Join-Path $root 'app/AgentsWSL.Window.ps1' )
 
 # Give the catalog a fixed set of installed apps, independent of the computer used to render it.

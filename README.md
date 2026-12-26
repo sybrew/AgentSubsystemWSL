@@ -52,8 +52,9 @@ Open **WSL resources** to monitor CPU usage, memory pressure, and disk and netwo
 ![Two graphs show a burst of CPU and disk activity above the virtual CPU and memory limit controls](.github/assets/wsl-resources.png)
 
 - **WSL resources** lets you enable Linux GUI apps for this workspace, which runs headless by default. CPU and memory limits apply to all WSL 2 distributions. Applying those limits shuts down all distros for your Windows account.
-- **Software** lists installed packages, versions and sources. AgentSubSystem checks supported tools for updates at launch and every 24 hours while running. Choose **Check for updates** to refresh sooner, or select packages and choose **Install selected updates**.
-- **Home → Restrictions** lets you [set agent permissions for all workspaces](docs/Guide.md#choose-agent-permissions), write [agent instructions](docs/Guide.md#where-to-find-the-default-prompts) and block selected Git commands to help prevent accidental commits and pushes. Linked projects follow **Folder access**. Other tools can still change a writable project and its history.
+- **Software** lists installed packages, versions and sources, including [Node.js, Bun and Lighthouse](docs/Guide.md#javascript-tools-and-lighthouse). AgentSubSystem checks supported tools for updates at launch and every 24 hours while running. Choose **Check for updates** to refresh sooner, or select packages and choose **Install selected updates**.
+- **Home → Restrictions** lets you [set agent permissions for all workspaces](docs/Guide.md#choose-agent-permissions) and block selected Git commands to help prevent accidental commits and pushes. Linked projects follow **Folder access**. Other tools can still change a writable project and its history.
+- **Home → Instructions** lets you [customize guidance for new chats](docs/Guide.md#agent-instructions), including when to ask about keeping Linux dependencies separate from a Windows project.
 
 ## License and support
 

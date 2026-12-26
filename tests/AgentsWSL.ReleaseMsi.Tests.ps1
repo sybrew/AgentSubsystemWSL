@@ -13,7 +13,7 @@ Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 $package  = ( Get-Item -LiteralPath $MsiPath ).FullName
 $payload  = ( Get-Item -LiteralPath $PayloadDirectory ).FullName
-$tempRoot = [IO.Path]::GetFullPath( [IO.Path]::GetTempPath() ).TrimEnd( '\' )
+$tempRoot = ( & "$PSScriptRoot\Get-FixtureRoot.ps1" ).TrimEnd( '\' )
 $work     = Join-Path $tempRoot ( 'agents-msi-test-' + [guid]::NewGuid().ToString( 'N' ) )
 
 if ( ( [bool] $SameVersionMsiPath -ne [bool] $SetupPath ) -or ( $SetupPath -and -not $Lifecycle ) ) {

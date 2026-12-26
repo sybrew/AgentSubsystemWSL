@@ -739,6 +739,34 @@ namespace AgentsWSL {
 		}
 	}
 
+	// The whole heading is a keyboard-accessible button. Its adjacent
+	// toggle changes only the preference, never the expanded state.
+	public sealed class InstructionHeading : ThemeButton {
+		public bool Expanded { get; set; }
+
+		protected override void OnPaint( PaintEventArgs e ) {
+
+			base.OnPaint( e );
+			float half = Math.Max( 3f, Font.Height * 0.3f );
+			float x    = ClientSize.Width - Padding.Right / 2f - 1;
+			float y    = ClientSize.Height / 2f;
+			float rise = Expanded ? -half / 2 : half / 2;
+			GraphicsState state = e.Graphics.Save();
+
+			try {
+				e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+
+				using ( var pen = new Pen( ForeColor, Math.Max( 1.5f, half / 3 ) ) ) {
+					e.Graphics.DrawLines( pen, new[] {
+						new PointF( x - half, y - rise ), new PointF( x, y + rise ), new PointF( x + half, y - rise )
+					} );
+				}
+			} finally {
+				e.Graphics.Restore( state );
+			}
+		}
+	}
+
 	// Available apps use the same native image-before-text layout as About.
 	// A pending launch keeps keyboard focus but can't be activated twice.
 	public sealed class HomeAppButton : ThemeButton {
@@ -1593,7 +1621,7 @@ namespace AgentsWSL {
 	public sealed class HomeToolbar : TableLayoutPanel {
 		private const int ColumnTotal = 4;
 
-		// Keep the three named commands together. At narrow widths the icons
+		// Keep the named commands together. At narrow widths the icons
 		// and switch share a second line, leaving the full first line for labels.
 		protected override void OnLayout( LayoutEventArgs e ) {
 

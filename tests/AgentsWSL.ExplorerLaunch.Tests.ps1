@@ -17,7 +17,8 @@ function Assert-Refused( [scriptblock] $Action, [string] $Reason ) {
 	throw "Expected refusal: $Reason"
 }
 
-$fixture = Join-Path ( [IO.Path]::GetTempPath() ) ( 'agents-explorer-' + [guid]::NewGuid().ToString( 'N' ) )
+$parent  = & "$PSScriptRoot\Get-FixtureRoot.ps1"
+$fixture = Join-Path $parent ( 'agents-explorer-' + [guid]::NewGuid().ToString( 'N' ) )
 $share   = Join-Path $fixture 'Shared'
 $nested  = Join-Path $share ( 'Project ' + [char]0x03a9 + ' & $stuff; %SystemRoot% [1]' )
 $inbox   = Join-Path $fixture 'Inbox'
@@ -495,7 +496,7 @@ try {
 	}
 	Write-Output 'PASS  Ten Explorer routes, foreground folder priority, handoff, cancellation, queued permissions and concurrent settings changes.'
 } finally {
-	if ( [IO.Directory]::Exists( $fixture ) -and [IO.Directory]::GetParent( $fixture ).FullName -eq [IO.Path]::GetTempPath().TrimEnd( '\' ) ) {
+	if ( [IO.Directory]::Exists( $fixture ) -and [IO.Directory]::GetParent( $fixture ).FullName.TrimEnd( '\' ) -eq $parent.TrimEnd( '\' ) ) {
 		[IO.Directory]::Delete( $fixture, $true )
 	}
 }

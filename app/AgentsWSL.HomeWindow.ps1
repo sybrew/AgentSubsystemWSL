@@ -367,12 +367,12 @@ function Refresh-UiHomeApps {
 }
 
 function Set-UiHomeDialogTheme ([bool]$Dark) {
-	foreach ( $dialog in $script:workspaceDialog, $script:namedWorkspacesDialog, $script:explorerDialog, $script:restrictionsDialog ) {
+	foreach ( $dialog in $script:workspaceDialog, $script:namedWorkspacesDialog, $script:explorerDialog, $script:restrictionsDialog, $script:instructionsDialog ) {
 		if ( $dialog -and -not $dialog.IsDisposed ) {
 			$dialog.DarkTitleBar = $Dark
 			[AgentsWSL.AppTheme]::Apply($dialog, $Dark)
 
-			if ( $dialog -eq $script:restrictionsDialog -and -not [Windows.Forms.SystemInformation]::HighContrast ) {
+			if ( $dialog -in $script:restrictionsDialog, $script:instructionsDialog -and -not [Windows.Forms.SystemInformation]::HighContrast ) {
 				$tone = if ( $Dark ) { 199 } else { 77 }
 				foreach ( $label in $dialog.Tag.Descriptions ) {
 					$label.ForeColor = [Drawing.Color]::FromArgb( $tone, $tone, $tone )
@@ -833,6 +833,7 @@ function New-UiWorkspaceSelector {
 function New-UiHomeToolbar {
 
 	$bar             = New-Object AgentsWSL.HomeToolbar
+	$bar.SuspendLayout()
 	$bar.Name        = 'HomeToolbar'
 	$bar.ColumnCount = 4
 	$bar.RowCount    = 2
@@ -881,26 +882,6 @@ function New-UiHomeToolbar {
 		}
 		Refresh-UiHomeApps
 	})
-	$contextMenu = New-UiButton 'Folder menu...' 'EditExplorerMenu'
-	$contextMenu.AccessibleDescription = 'Choose apps for the File Explorer folder context menu.'
-	$contextMenu.Add_Click({
-		try {
-			Show-UiExplorerMenu
-		} catch {
-			Show-UiError $_.Exception.GetBaseException().Message -Failure $_
-		}
-	})
-	$actions.Controls.Add($contextMenu)
-	$restrictions = New-UiButton 'Restrictions...' 'EditRestrictions'
-	$restrictions.AccessibleDescription = 'Set Git restrictions, agent permissions and instructions for all workspaces.'
-	$restrictions.Add_Click({
-		try {
-			Show-UiRestrictionsDialog
-		} catch {
-			Show-UiError $_.Exception.Message -Failure $_ -Operation 'Open restrictions'
-		}
-	})
-	$actions.Controls.Add($restrictions)
 	$workspace = New-UiButton 'Workspaces...' 'EditWorkspaces'
 	Set-UiSettingHelp $workspace 'Group shared folders for editors and terminals, or set a starting folder for each SSH editor.'
 	$workspace.Add_Click({
@@ -915,6 +896,36 @@ function New-UiHomeToolbar {
 		}
 	})
 	$actions.Controls.Add($workspace)
+	$contextMenu = New-UiButton 'Folder menu...' 'EditExplorerMenu'
+	$contextMenu.AccessibleDescription = 'Choose apps for the File Explorer folder context menu.'
+	$contextMenu.Add_Click({
+		try {
+			Show-UiExplorerMenu
+		} catch {
+			Show-UiError $_.Exception.GetBaseException().Message -Failure $_
+		}
+	})
+	$actions.Controls.Add($contextMenu)
+	$restrictions = New-UiButton 'Restrictions...' 'EditRestrictions'
+	$restrictions.AccessibleDescription = 'Set Git restrictions and agent permissions for all workspaces.'
+	$restrictions.Add_Click({
+		try {
+			Show-UiRestrictionsDialog
+		} catch {
+			Show-UiError $_.Exception.Message -Failure $_ -Operation 'Open restrictions'
+		}
+	})
+	$actions.Controls.Add($restrictions)
+	$instructions = New-UiButton 'Instructions...' 'EditInstructions'
+	$instructions.AccessibleDescription = 'Choose and edit the instructions agents receive in new chats.'
+	$instructions.Add_Click({
+		try {
+			Show-UiInstructionsDialog
+		} catch {
+			Show-UiError $_.Exception.Message -Failure $_ -Operation 'Open instructions'
+		}
+	})
+	$actions.Controls.Add($instructions)
 	$refresh                  = [AgentsWSL.HomeToolbarButton]::new( $workspace, $false )
 	$refresh.Name             = 'RefreshHomeApps'
 	$script:homeRefreshButton = $refresh
@@ -940,6 +951,7 @@ function New-UiHomeToolbar {
 	$bar.Controls.Add($refresh, 1, 0)
 	$bar.Controls.Add((New-UiWorkspacePowerButton $workspace), 2, 0)
 	$bar.Controls.Add($script:showMissingApps, 3, 0)
+	$bar.ResumeLayout( $true )
 
 	return $bar
 }

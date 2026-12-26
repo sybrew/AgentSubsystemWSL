@@ -90,7 +90,7 @@ function Test-WorkspaceWorker {
 	}
 }
 
-$base = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+$base = ( & "$PSScriptRoot\Get-FixtureRoot.ps1" ).TrimEnd( '\' )
 $root = Join-Path $base ('agentswsl-workspace-' + [guid]::NewGuid().ToString('N'))
 $worker = $null
 try {

@@ -129,15 +129,19 @@ function New-UiButton ($Text, $Name) {
 
 	return $b
 }
-$script:form = New-Object Windows.Forms.Form
+# A transparent top-level form still activates. A child form keeps the native
+# controls and layout events without participating in desktop activation.
+$script:form = [Windows.Forms.Form]::new()
 
 try {
-	$script:form.Opacity       = 0
-	$script:form.ShowInTaskbar = $false
-	$script:form.Font          = [Drawing.SystemFonts]::MessageBoxFont
-	$script:uiFont             = $script:form.Font
-	$script:tabs               = New-Object Windows.Forms.TabControl
-	$script:tabs.Dock          = 'Fill'
+	$script:form.TopLevel        = $false
+	$script:form.FormBorderStyle = 'None'
+	$script:form.Font            = [Drawing.SystemFonts]::MessageBoxFont
+	$script:uiFont               = $script:form.Font
+	$script:tabs                 = New-Object Windows.Forms.TabControl
+	$script:tabs.Dock            = 'Fill'
+	$script:activated            = $false
+	$script:form.Add_Activated({ $script:activated = $true })
 	$script:form.Controls.Add($script:tabs)
 	$unit                   = $script:uiFont.Height
 	$script:form.ClientSize = [Drawing.Size]::new(46 * $unit, 34 * $unit)
@@ -183,8 +187,10 @@ try {
 	$oldTab.Dispose()
 	$script:config.Remove('Headless')
 	New-UiResourcePage
-	$script:form.Show()
+	Assert-Chart (-not $script:form.TopLevel) 'The chart fixture must never open a desktop window.'
+	$script:form.Visible = $true
 	[Windows.Forms.Application]::DoEvents()
+	Assert-Chart $script:tabs.IsHandleCreated 'Chart tests require native controls.'
 	Assert-Chart ($script:headlessControl.Checked) 'Headless mode should be selected when the operator has not made a choice.'
 	Assert-ResourceSettingsLayout $script:tabs.SelectedTab
 	$script:tabs.SelectedTab.AutoScrollPosition = [Drawing.Point]::Empty
@@ -322,6 +328,7 @@ try {
 			$font.Dispose()
 		}
 	}
+	Assert-Chart (-not $script:activated) 'The background chart fixture took focus.'
 	'PASS  Responsive charts and limits, headless defaults and visible sleep advice, wrapping at 100-200% text size, stationary sampling states, aligned axes, dark/light rendering and stale samples.'
 } finally {
 	$script:form.Dispose()

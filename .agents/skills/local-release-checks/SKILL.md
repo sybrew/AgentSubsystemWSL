@@ -16,6 +16,8 @@ Run these on the source tree before asking for a commit, tag, or another GitHub 
 
 ## Windows job
 
+Use the background-only test selection by default. Before a local release check that needs desktop focus, ask the operator “May I take focus for the desktop tests?” Wait for explicit approval. Without it, run the background checks, list the desktop tests as pending and remind the operator to complete them before release. This applies to standalone UI fixtures too.
+
 From the repository root. Use Windows PowerShell 5.1 for the PowerShell steps. `build/release.py` refuses an existing output directory, so each build needs a new folder.
 
 ```powershell
@@ -32,6 +34,8 @@ python -B build/release.py <tag> <new-directory-b>
 `--check-version` only reads the launcher version. It does not contact GitHub. Do not run `build/draft.py` without `--check-version` unless the person asked to publish a draft.
 
 Expand `<new-directory-a>\*-portable.zip`. In Windows PowerShell, run `tests\AgentsWSL.ReleaseMsi.Tests.ps1 -Lifecycle` with both MSIs, the setup EXE, the expanded payload, and the version. The arguments are in [docs/Verification.md](../../../docs/Verification.md). Then copy `tests` into that payload and run its `tests\AgentsWSL.Tests.ps1`. That is the packaged offline driver.
+
+The driver reports pending desktop suites by default. After approval, pass `-IncludeDesktop` to run the full set. Use `-ListOnly` to preview either selection without opening any windows. The hosted release job already includes the desktop suites.
 
 ## Runner temporary folder
 

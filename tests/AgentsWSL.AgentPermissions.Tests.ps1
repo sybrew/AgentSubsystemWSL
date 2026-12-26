@@ -18,7 +18,7 @@ function Read-PermissionFixture {
 	return Get-AgentsWindowsPermissions -UserDirectory $fixture
 }
 
-$base = [IO.Path]::GetFullPath( [IO.Path]::GetTempPath() ).TrimEnd( '\' )
+$base = ( & "$PSScriptRoot\Get-FixtureRoot.ps1" ).TrimEnd( '\' )
 $fixture = Join-Path $base ( 'agentswsl-inheritance-' + [guid]::NewGuid().ToString( 'N' ) )
 
 try {

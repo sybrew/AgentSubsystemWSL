@@ -6,6 +6,7 @@
 . (Join-Path $PSScriptRoot 'AgentsWSL.FirstRun.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.SoftwareWindow.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.RestrictionsWindow.ps1')
+. (Join-Path $PSScriptRoot 'AgentsWSL.InstructionsWindow.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.About.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.AppLauncher.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.Readiness.ps1')
@@ -1792,6 +1793,7 @@ function Start-AgentsWindow {
 				Update-UiSoftwareJob
 				if ( $script:quitting ) { return }
 				Update-UiRestrictionsDialog
+				Update-UiInstructionsDialog
 				Update-UiWslShutdown
 				Update-UiVmStatus
 				Update-UiScheduledSoftwareCheck

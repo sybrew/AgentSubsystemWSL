@@ -17,7 +17,7 @@ function Assert-Fails ([scriptblock]$Action, [string]$Message) {
 	}
 	throw $Message
 }
-$scratchParent     = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+$scratchParent     = & "$PSScriptRoot\Get-FixtureRoot.ps1"
 $sandbox           = Join-Path $scratchParent ('AgentsWSL-test-' + [guid]::NewGuid().ToString('N'))
 $originalProfile   = $env:USERPROFILE
 $originalLocal     = $env:LOCALAPPDATA

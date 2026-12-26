@@ -1,0 +1,4 @@
+{
+  "Dependency": "Before installing or rebuilding platform-specific dependencies in a Windows shared project, ask whether to use a separate Linux working copy or work directly in the shared project. Explain that working directly may require reinstalling dependencies on Windows. Respect an existing choice for that project and ask at most once per session. Skip this question for inspection and for runs that can reuse compatible dependencies. If isolating, keep generated files in Linux and apply only intentional source changes to writable shares.",
+  "Git": "AgentSubSystem permits read-only Git checks such as `git status` and `git rev-parse HEAD`. Leave Git history changes and publishing to the operator. If AgentSubSystem explicitly refuses a Git operation, stop only that operation and report it. Do not retry it through a script, alias, alternate command, or another tool. Continue independent authorized work unless other instructions require a pause."
+}

@@ -117,14 +117,44 @@ try {
 	$versionChecks = @'
 set -euo pipefail
 cd /home/agent
-for target in codex grok grok-build agy antigravity; do
+for target in codex grok grok-build agy antigravity node bun lighthouse; do
     result=$(runuser -u agent -- env HOME=/home/agent DONT_PROMPT_WSL_INSTALL=1 timeout 30 "$target" --version 2>&1) || { echo "Version check failed for $target" >&2; exit 1; }
     case "$target" in
         codex) pin=0.173.0 ;; grok) pin=1.0.98 ;; grok-build) pin=3.32.25 ;;
         agy) pin=1.5.25 ;; antigravity) pin=1.107.0 ;;
+        node) pin=22.24.0 ;; bun) pin=1.5.0 ;; lighthouse) pin=13.9.1 ;;
     esac
     grep -Fq "$pin" <<< "$result" || { echo "Unexpected installed version of $target" >&2; exit 1; }
 done
+# A version check cannot tell whether chrome-launcher tries to open Windows Chrome.
+runuser -u agent -- /usr/bin/python3 -IB - <<'PY'
+import json, subprocess, tempfile, threading
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+with tempfile.TemporaryDirectory() as work:
+    site = Path(work) / 'site'
+    site.mkdir()
+    (site / 'index.html').write_text('<!doctype html><html lang="en"><title>Local test</title><h1>Test</h1></html>')
+    handler = partial(SimpleHTTPRequestHandler, directory=site)
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
+        url = f'http://127.0.0.1:{server.server_port}/'
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        try:
+            subprocess.run(
+                ['lighthouse', url, '--quiet', '--output=json', '--output-path=report.json',
+                 '--only-categories=accessibility', '--no-enable-error-reporting'],
+                env={'HOME': work, 'PATH': '/usr/local/bin:/usr/bin:/bin'}, cwd=work, timeout=150, check=True,
+            )
+            result = json.loads((Path(work) / 'report.json').read_text())
+            assert not result.get('runtimeError') and result['finalDisplayedUrl'] == url
+            assert 'accessibility' in result['categories'] and result['audits']
+        finally:
+            server.shutdown()
+PY
 '@
 	Invoke-WslRoot $versionChecks
 	$baseline = Import-PowerShellDataFile -LiteralPath (Join-Path $script:LogDir 'last-verified.psd1')

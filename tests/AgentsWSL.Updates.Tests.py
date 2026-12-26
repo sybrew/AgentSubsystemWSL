@@ -1,10 +1,12 @@
 """Fixture-only tests for installing provider releases. No distro or network required."""
 
+import base64
 import hashlib
 import gzip
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tarfile
@@ -34,13 +36,231 @@ def request():
     }
 
 
-def archive(path, entries):
-    with tarfile.open(path, 'w:gz') as tgz:
+def archive(path, entries, mode='w:gz'):
+    with tarfile.open(path, mode) as tgz:
         for name, kind, body in entries:
             info = tarfile.TarInfo(name)
             info.type, info.mode = kind, 0o755
             info.size = len(body) if kind == tarfile.REGTYPE else 0
             tgz.addfile(info, io.BytesIO(body))
+
+
+class RuntimeTests(unittest.TestCase):
+    SOURCES = {
+        'node': 'https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-x64.tar.xz',
+        'bun': 'https://registry.npmjs.org/@oven/bun-linux-x64-baseline/-/bun-linux-x64-baseline-1.5.0.tgz',
+        'lighthouse': 'https://registry.npmjs.org/lighthouse/-/lighthouse-13.9.1.tgz',
+    }
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.bin = self.root / 'bin'
+        self.bin.mkdir()
+        self.enterContext(patch.object(update, 'ROOT', self.root / 'updates'))
+        self.enterContext(patch.object(update, 'BIN', self.bin))
+        self.dependencies = {'sample': '^1.0.0'}
+        self.package = {
+            'resolved': 'https://registry.npmjs.org/sample/-/sample-1.0.0.tgz',
+            'integrity': 'sha512-' + base64.b64encode(b'a' * 64).decode(),
+        }
+        self.lock = {
+            'lockfileVersion': 3,
+            'packages': {'': {'dependencies': self.dependencies}, 'node_modules/sample': self.package},
+        }
+
+    def trial(self, name, payload=b'fixture'):
+        version = {'node': '22.24.0', 'bun': '1.5.0', 'lighthouse': '13.9.1'}[name]
+        digest = hashlib.new('sha256' if name == 'node' else 'sha512', payload).hexdigest()
+
+        return {'Id': name, 'Version': version, 'Artifacts': [{'Url': self.SOURCES[name], 'Hash': digest}]}
+
+    def test_exact_publisher_urls_versions_and_digest_lengths(self):
+        for name in self.SOURCES:
+            trial = self.trial(name)
+            self.assertEqual(update.sources(trial)[:2], (name, trial['Version']))
+            asset = trial['Artifacts'][0]
+
+            for other in (
+                {'Version': '0.1.1'}, {'Artifacts': [asset, asset]},
+                {'Artifacts': [{**asset, 'Url': asset['Url'] + '?host=other'}]},
+                {'Artifacts': [{**asset, 'Hash': '0' * (128 if name == 'node' else 64)}]},
+            ):
+                with self.subTest(name=name, other=other), self.assertRaises(ValueError):
+                    update.sources({**trial, **other})
+
+    def test_lighthouse_repairs_the_linux_launcher_without_changing_vendor_files(self):
+        app = self.root / 'app'
+        (app / 'cli').mkdir(parents=True)
+        vendor = app / 'cli/index.js'
+        vendor.write_text('fixture')
+        update.install_lighthouse_launcher(app)
+        cli = app / 'bin/lighthouse'
+        expected = cli.read_bytes()
+        self.assertIn(b'/usr/bin/google-chrome', expected)
+        self.assertIn(b'/node_modules/chrome-launcher/', expected)
+        self.assertNotIn(b'--no-sandbox', expected)
+        cli.write_text('outdated')
+        update.install_lighthouse_launcher(app)
+        self.assertEqual(cli.read_bytes(), expected)
+        self.assertEqual(vendor.read_text(), 'fixture')
+
+    def test_dependency_lock_accepts_only_registry_digests_and_safe_paths(self):
+        assets = update.lighthouse_assets(self.dependencies, self.lock)
+        self.assertEqual(assets['node_modules/sample']['Hash'], (b'a' * 64).hex())
+
+        for other in (
+            {'integrity': 'sha1-invalid'}, {'resolved': 'https://example.invalid/fixture.tgz'},
+            {'link': True}, {'resolved': 'file:/tmp/helper.tgz'}, {'resolved': 'git+https://example.invalid/x'},
+        ):
+            with patch.dict(self.package, other), self.assertRaises(ValueError):
+                update.lighthouse_assets(self.dependencies, self.lock)
+
+        for path in ('/absolute', 'node_modules/../outside', 'node_modules/pkg/other', 'node_modules/.bin'):
+            with patch.dict(self.lock['packages'], {path: self.package}), self.assertRaises(ValueError):
+                update.lighthouse_assets(self.dependencies, self.lock)
+
+    def test_incomplete_or_wrong_release_stops_before_publish(self):
+        payload = self.root / 'archive'
+        archive(payload, [('package/package.json', tarfile.REGTYPE, b'{"name":"other","version":"1.5.0"}')])
+
+        with self.assertRaisesRegex(ValueError, 'checksum'):
+            update.activate(self.trial('bun'), cached=payload)
+
+        with self.assertRaisesRegex(ValueError, 'npm package'):
+            update.activate(self.trial('bun', payload.read_bytes()), cached=payload)
+        self.assertFalse(any(self.bin.iterdir()))
+
+    def test_scoped_types_archive_has_a_single_checked_prefix(self):
+        payload = self.root / 'archive'
+        declaration = ('node/index.d.ts', tarfile.REGTYPE, b'fixture')
+        archive(payload, [declaration])
+        update.unpack(payload, self.root / 'valid', npm=True, types_name='node')
+        self.assertEqual((self.root / 'valid/index.d.ts').read_bytes(), b'fixture')
+
+        with self.assertRaisesRegex(ValueError, 'npm archive layout'):
+            update.unpack(payload, self.root / 'unscoped', npm=True)
+        archive(payload, [declaration, ('package/helper', tarfile.REGTYPE, b'unexpected')])
+
+        with self.assertRaisesRegex(ValueError, 'npm archive layout'):
+            update.unpack(payload, self.root / 'mixed', npm=True, types_name='node')
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux dependency resolver')
+    def test_unprivileged_dependency_resolution_uses_no_install_scripts_or_vcs(self):
+        deps = {'devtools-protocol': '0.0.1774225', '@fixture/test': '~2.0.0'}
+
+        with (
+            patch('pwd.getpwnam') as account, patch.object(os, 'chown'),
+            patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run,
+            patch.object(subprocess, 'check_output', return_value=json.dumps(self.lock).encode()) as read,
+        ):
+            account.return_value.pw_uid = 1000
+
+            for value in ('file:local', 'https://example.invalid/fixture', 'git+https://example.invalid/repo'):
+                with self.assertRaises(ValueError):
+                    update.resolve_lighthouse({'dependencies': {'sample': value}})
+            run.assert_not_called()
+            self.assertEqual(update.resolve_lighthouse({'dependencies': deps}), self.lock)
+            for call in (run, read):
+                self.assertEqual(call.call_args.args[0][:6], ['/usr/sbin/runuser', '-u', 'agent', '--', '/usr/bin/env', '-i'])
+
+            for flag in ('--ignore-scripts', '--package-lock-only', '--git=/usr/bin/false', '--global=false'):
+                self.assertIn(flag, run.call_args.args[0])
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux launcher links')
+    def test_lighthouse_requires_all_dependencies_before_publishing(self):
+        old = self.root / 'previous'
+        old.touch(mode=0o755)
+        (self.bin / 'lighthouse').symlink_to(old)
+        manifest = {
+            'name': 'lighthouse', 'version': '13.9.1', 'dependencies': self.dependencies,
+            'bin': {'lighthouse': 'cli/index.js'},
+        }
+        payload = self.root / 'archive'
+        archive(payload, [
+            ('package/package.json', tarfile.REGTYPE, json.dumps(manifest).encode()),
+            ('package/cli/index.js', tarfile.REGTYPE, b'fixture'),
+        ])
+        req = self.trial('lighthouse', payload.read_bytes())
+
+        with (
+            patch.object(update, 'resolve_lighthouse', return_value=self.lock),
+            patch.object(update, 'download', side_effect=ValueError('bad dependency checksum')),
+            patch.object(update, 'check_cli') as check,
+            self.assertRaisesRegex(ValueError, 'dependency checksum'),
+        ):
+            update.activate(req, cached=payload)
+        self.assertEqual((self.bin / 'lighthouse').resolve(), old)
+        check.assert_not_called()
+        self.assertFalse(any(update.ROOT.iterdir()))
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux launcher links')
+    def test_bun_and_bunx_use_the_same_verified_executable(self):
+        payload = self.root / 'archive'
+        archive(payload, [
+            ('package/package.json', tarfile.REGTYPE, json.dumps({'name': update.BUN_PACKAGE, 'version': '1.5.0'}).encode()),
+            ('package/bin/bun', tarfile.REGTYPE, b'fixture'),
+        ])
+
+        with patch.object(update, 'check_cli') as check:
+            update.activate(self.trial('bun', payload.read_bytes()), cached=payload)
+        check.assert_called_once()
+        self.assertEqual((self.bin / 'bun').resolve(), (self.bin / 'bunx').resolve())
+
+    def test_node_archive_requires_expected_top_directory_and_rejects_escaping_links(self):
+        payload = self.root / 'archive'
+
+        for index, (entry, kind) in enumerate((
+            ('node-v22.24.1-linux-x64/bin/node', tarfile.REGTYPE),
+            ('node-v22.24.0-linux-x64/bin/node', tarfile.SYMTYPE),
+        )):
+            archive(payload, [(entry, kind, b'')], mode='w:xz')
+
+            with self.assertRaises(ValueError):
+                update.unpack(payload, self.root / str(index), npm=False, node_version='22.24.0')
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux launcher links')
+    def test_bootstrap_smoke_and_verified_reuse(self):
+        prefix = 'node-v22.24.0-linux-x64/'
+        payload = self.root / 'archive'
+        files = ['bin/node', 'lib/node_modules/npm/bin/npm-cli.js', 'lib/node_modules/npm/bin/npx-cli.js']
+        archive(payload, [(prefix + name, tarfile.REGTYPE, b'fixture') for name in files], mode='w:xz')
+        req = self.trial('node', payload.read_bytes())
+
+        with patch.object(update, 'download') as transfer, patch.object(update.subprocess, 'run') as check:
+            check.return_value = subprocess.CompletedProcess([], 0, stdout='v22.24.0\n')
+            update.activate(req, cached=payload)
+            update.activate(req)
+            transfer.assert_not_called()
+            self.assertEqual(check.call_count, 2)
+
+            for name in ('node', 'npm', 'npx'):
+                self.assertEqual((self.bin / name).read_bytes(), b'fixture')
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux launcher links')
+    def test_rollback_restores_both_node_companion_links(self):
+        old = self.root / 'old'
+        target = self.root / 'new'
+        target.mkdir()
+        old.touch(mode=0o755)
+        replace = Path.replace
+
+        for name in ('node', 'npm', 'npx'):
+            (self.bin / name).symlink_to(old)
+            (target / name).touch(mode=0o755)
+
+        def faulty(path, destination):
+            if destination == self.bin / 'node':
+                raise OSError('fixture')
+
+            return replace(path, destination)
+
+        with patch.object(Path, 'replace', faulty), self.assertRaisesRegex(OSError, 'fixture'):
+            update.publish('node', target / 'node')
+
+        for name in ('node', 'npm', 'npx'):
+            self.assertEqual((self.bin / name).resolve(), old)
 
 
 class ActivationTests(unittest.TestCase):

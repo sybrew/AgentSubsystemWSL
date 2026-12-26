@@ -36,7 +36,8 @@ function Invoke-AgentsUiTests {
 	function Get-UiHostMemoryBytes { return $script:testHostMemoryBytes }
 
 	function Get-UiProcessorCount { return $script:testHostProcessors }
-	$fixture = Join-Path ([IO.Path]::GetTempPath()) ('agentswsl-ui-' + [guid]::NewGuid().ToString('N'))
+	$parent  = & "$PSScriptRoot\Get-FixtureRoot.ps1"
+	$fixture = Join-Path $parent ('agentswsl-ui-' + [guid]::NewGuid().ToString('N'))
 	[void][IO.Directory]::CreateDirectory($fixture)
 	$script:configPath               = Join-Path $fixture 'fixture.psd1'
 	$script:testRealSave             = ${function:Save-SandboxConfig}
@@ -682,6 +683,11 @@ function Invoke-AgentsUiTests {
 		& $script:testRealSave $remapped $script:configPath
 		Select-AccessChoice 'read-write'
 		Assert-Ui ($script:testWrites -eq 0 -and $script:testSyncs -eq 0 -and (Read-UiConfig).Folders[$row].Access -eq 'read-only' -and $grid.Rows[$row].Cells['Windows'].Value -eq $remapped.Folders[$row].Windows) 'a stale selection cannot grant write access to a replacement folder'
+
+		# The scrolling, DPI and stale-edit checks above need the long list.
+		# Subsequent policy saves only need the edited folder and two neighbors.
+		$fixtureRows           = @($fixtureRows[0], $fixtureRows[$row], $fixtureRows[-1])
+		$row                   = 1
 		$script:config.Folders = $fixtureRows
 		& $script:testRealSave $script:config $script:configPath
 		Sync-UiFolderRows
@@ -1859,7 +1865,13 @@ function Invoke-UiSoftwareChecks {
 		function Get-AgentsOwner { [pscustomobject]@{ Id = $script:testOwnerId } }
 		function Get-AgentsCachedGitRestriction { return $script:testLegacyValue }
 		function Read-UiConfig { return $script:config }
-		function Get-AgentsInstructionText { return "Operator fixture`nSecond line" }
+		function Get-AgentsInstructionSettings {
+			return @{
+				DependencyEnabled = $true; DependencyText = ''
+				GitEnabled = $true; GitText = 'Custom Git note'
+				CustomText = "Operator fixture`nSecond line"
+			}
+		}
 		$script:testLegacyValue = $true
 		$script:config.Remove('ActiveWorkspace')
 		$script:config.Remove('AgentPermissionMode')
@@ -1879,13 +1891,13 @@ function Invoke-UiSoftwareChecks {
 
 		try {
 			foreach ( $scenario in 'Saved', 'Snapshot', 'ReadAndClose', 'Reopen', 'Queue', 'AfterWrite', 'DirectOn', 'DirectOff',
-				'Stopped', 'FailedRead', 'Instructions', 'Permissions', 'PermissionsReopen', 'OldCustom', 'OldAllowed', 'Scaling' ) {
+				'Stopped', 'FailedRead', 'Permissions', 'PermissionsReopen', 'OldCustom', 'OldAllowed', 'Scaling' ) {
 				$script:testRestrictionScenario = $scenario
 				$script:testRestrictionError = $null
 
 				switch ($scenario) {
 					Saved        { $script:config.RestrictGitCommands = $false }
-					Instructions { $script:config.RestrictGitCommands = $false }
+					Permissions { $script:config.RestrictGitCommands = $false }
 					PermissionsReopen {
 						$script:config.ActiveWorkspace = 'Sample'
 						$script:config.NamedWorkspaces = @(@{ Name = 'Sample'; PermissionMode = 'Application' })
@@ -1924,10 +1936,10 @@ function Invoke-UiSoftwareChecks {
 								{ $_ -in 'Saved', 'Snapshot', 'Reopen', 'AfterWrite' } {
 									$expected = $_ -in 'Snapshot', 'Reopen'
 									Assert-Ui (-not $script:softwareJob -and $box.Enabled -and $box.Checked -eq $expected) 'Opening a known preference must not start a check or change its value'
-									Assert-Ui ($state.Feedback.Text -like '*agent instructions*Read-only checks still work.*') 'The switch explains its effect on agent instructions and read-only checks'
+									Assert-Ui ($state.Feedback.Text -like '*Read-only checks still work.*Instructions.*') 'The switch explains its effect on agent instructions and read-only checks'
 								}
 								Saved {
-									Assert-Ui ($state.Editor.Text -ceq "Operator fixture`r`nSecond line" -and -not $state.Save.Enabled) 'Saved instructions open as editable Windows text without a pending write'
+									Assert-Ui ($dialog.Controls.Find('AgentInstructions', $true).Length -eq 0) 'Restrictions no longer embeds the instruction editor'
 									Assert-Ui ($state.Permissions.Choices.Inherit.Checked -and $state.Permissions.Network.Enabled -and
 										-not $script:config['ActiveWorkspace']) 'Permissions are available without a named workspace'
 									$list = $state.List
@@ -1980,7 +1992,7 @@ function Invoke-UiSoftwareChecks {
 									$permissions = $state.Permissions
 									$choices = $permissions.Choices
 									$network = $permissions.Network
-									$position = $state.Editor.Bounds
+									$position = $box.Bounds
 									Assert-Ui ($permissions.Scope.Text -like '*all workspaces*Linked projects follow Folder access.*' -and
 										$dialog.Controls.Find('AgentWrite', $true).Length -eq 0 -and
 										$dialog.Controls.Find('AgentNetwork', $true).Length -eq 1 -and $network.TabStop -and
@@ -1995,7 +2007,6 @@ function Invoke-UiSoftwareChecks {
 									}
 									Assert-Ui ($choices.Inherit.Checked -and $choices.Inherit.TabStop -and -not $network.Checked -and
 										$script:testPermissionChanges -eq 0) 'Inheriting settings does not write or claim specific grants'
-									$state.Editor.Text = 'Unsaved instruction'
 									[AgentsTestMonitor]::ClickButton($network.Handle)
 									Assert-Ui ($script:config.AgentPermissionMode -eq 'Inherit' -and $choices.Inherit.Checked -and
 										$script:config.AgentNetwork -and $script:testPermissionChanges -eq 1) 'Allowing network access preserves Windows inheritance'
@@ -2013,8 +2024,7 @@ function Invoke-UiSoftwareChecks {
 									$script:testPermissionConflict = $false
 									Assert-Ui ($network.Checked -and $script:testPermissionError -eq 'Fixture permissions changed elsewhere.' -and
 										$script:testPermissionChanges -eq 1) 'A conflict restores the saved network override without another write'
-									Assert-Ui (-not $box.Checked -and $state.Editor.Text -ceq 'Unsaved instruction' -and $state.Save.Enabled -and
-										$state.Editor.Bounds -eq $position) 'Permission changes leave Git and unsaved instructions in place'
+									Assert-Ui (-not $box.Checked -and $box.Bounds -eq $position) 'Permission changes leave the Git switch in place'
 								}
 								PermissionsReopen {
 									$choices = $state.Permissions.Choices
@@ -2040,7 +2050,6 @@ function Invoke-UiSoftwareChecks {
 								Scaling {
 									$viewport = $state.List.Parent
 									$initialDpi = $dialog.MonitorDpi
-									$state.Editor.Text = 'Preserve this draft'
 
 									# Refit at an unchanged DPI before moving between displays.
 									foreach ( $dpi in @( $initialDpi, 96, 120, 144, 192, 96, $initialDpi ) ) {
@@ -2049,13 +2058,7 @@ function Invoke-UiSoftwareChecks {
 										Assert-UiDialogLayout $dialog $viewport $dpi $state.Headings
 										$area = [Windows.Forms.Screen]::GetWorkingArea($dialog)
 										Assert-Ui ( -not $viewport.VerticalScroll.Visible -or $dialog.Height -ge $area.Height ) "Restrictions uses available height before scrolling at $dpi DPI"
-										Assert-Ui ($state.Editor.Height -ge 5 * $dialog.Font.Height -and $state.Editor.Height -le 9 * $dialog.Font.Height -and
-											$state.Editor.Text -ceq 'Preserve this draft') "The instruction editor keeps a useful size at $dpi DPI"
 									}
-									$editorHeight = $state.Editor.Height
-									$dialog.Height += 60
-									[Windows.Forms.Application]::DoEvents()
-									Assert-Ui ($state.Editor.Height -gt $editorHeight -or $viewport.VerticalScroll.Visible) 'Extra height goes to the instruction editor'
 									$bounds = $dialog.Bounds
 									$commandBounds = $state.Commands.Bounds
 								}
@@ -2086,20 +2089,6 @@ function Invoke-UiSoftwareChecks {
 									Complete-TestSoftwareJob '' 1 'Fixture status unavailable.'
 									Update-UiRestrictionsDialog
 									Assert-Ui (-not $box.Enabled -and $box.CheckState -eq 'Indeterminate' -and $dialog.Tag.Feedback.Text -like '*retry*') 'A failed check offers recovery'
-								}
-								Instructions {
-									$note = "Leave edits for review.`r`n" + [char]0x03BB
-									$state.Editor.Text = $note
-									Assert-Ui ($state.Save.Enabled -and $state.Editor.AccessibleName -eq 'Agent instructions') 'Editing guidance enables its own Save button'
-									$state.Save.PerformClick()
-									Assert-Ui ($script:softwareJob.Action -eq 'Instructions' -and -not $state.Save.Enabled -and
-										$state.Editor.ReadOnly -and -not $box.Checked) 'Saving prevents duplicate writes and leaves the Git rule off'
-									function Show-UiError {}
-									Complete-TestSoftwareJob '' 1 'Fixture save unavailable.'
-									Assert-Ui ($state.Save.Enabled -and $state.Editor.Text -ceq $note) 'A failed save preserves edits for retry'
-									$state.Save.PerformClick()
-									Complete-TestSoftwareJob '{"Message":"Agent instructions saved.","Rows":[]}'
-									Assert-Ui (-not $state.Save.Enabled -and -not $state.Editor.ReadOnly -and $state.SavedText -ceq $note) 'A successful save resets the dirty state'
 								}
 							}
 							Assert-Ui ($dialog.Bounds -eq $bounds) 'Progress must not move the dialog'
@@ -2133,15 +2122,128 @@ function Invoke-UiSoftwareChecks {
 					}
 				} finally { $timer.Dispose() }
 			}
-			Assert-Ui ($script:testSoftwareStarts -eq $beforePolicyProbe + 9) 'Opening Restrictions performs reads only for unknown Git states and writes only on request'
+			Assert-Ui ($script:testSoftwareStarts -eq $beforePolicyProbe + 7) 'Opening Restrictions performs reads only for unknown Git states and writes only on request'
 
-			# Send private notes through stdin, including a deliberate empty save.
-			foreach ( $note in ("Quoted 'note'`r`n" + [char]0x03BB), '' ) {
-				Start-UiSoftwareWorker Instructions $note
-				Assert-Ui ((Test-UiInstallInProgress) -and $script:testSoftwareArgs -notlike '*Quoted*' -and
-					[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($script:testInstructionLine)) -ceq $note) 'A private note or empty reset reaches the worker intact'
-				Complete-TestSoftwareJob '{"Message":"Agent instructions saved.","Rows":[]}'
-				Assert-Ui ($script:actionText -ceq 'Agent instructions saved.' -and -not (Test-UiInstallInProgress)) 'Saving finishes independently of the Git preference'
+			$editInstructions = $script:tabs.SelectedTab.Controls.Find('EditInstructions', $true)[0]
+
+			foreach ( $scenario in 'Inactive', 'Reopen', 'Edit', 'Scaling' ) {
+				$script:testInstructionScenario = $scenario
+				$script:testInstructionError    = $null
+				$script:config.RestrictGitCommands = $scenario -notin 'Inactive', 'Reopen'
+				$timer = [Windows.Forms.Timer]::new()
+
+				try {
+					$timer.Interval = 50
+					$timer.Add_Tick({
+						param( $sender, $eventArgs )
+						$dialog = $script:instructionsDialog
+						if ( -not $dialog -or -not $dialog.Visible ) { return }
+						$sender.Stop()
+
+						try {
+							$state      = $dialog.Tag
+							$dependency = $state.Rules[0]
+							$git        = $state.Rules[1]
+							$viewport   = $state.List.Parent
+							if ( $script:testInstructionScenario -eq 'Reopen' ) {
+								Assert-Ui ( -not $state.Save.Enabled -and $state.Editor.ReadOnly -and
+									$state.Editor.Text -ceq 'Draft in progress' -and -not $git.Toggle.Checked ) 'Reopening shows the pending save'
+								function Show-UiError {}
+								Complete-TestSoftwareJob '' 1 'Fixture save unavailable.'
+								Assert-Ui ( $state.Save.Enabled -and -not $state.Editor.ReadOnly -and
+									$state.Editor.Text -ceq 'Draft in progress' ) 'A failed save can be retried after reopening'
+								return
+							}
+							Assert-Ui ( $state.Editor.Text -ceq "Operator fixture`r`nSecond line" -and -not $state.Save.Enabled -and
+								$state.Editor.AccessibleName -ceq 'Custom instructions' ) 'Custom instructions open as Windows text with no pending writes'
+							Assert-Ui ( $dependency.Toggle -is [AgentsWSL.ThemeToggle] -and $dependency.Toggle.Checked -and
+								$dependency.Toggle.TabStop -and $dependency.Heading.TabStop -and $dependency.Heading.AccessibleName -like 'Expand *' -and
+								-not $dependency.Editor.Visible -and -not $git.Editor.Visible -and $git.Heading.Text -like '*Modified*' ) 'Separate controls toggle and disclose each instruction'
+							$dependency.Heading.PerformClick()
+							[Windows.Forms.Application]::DoEvents()
+							Assert-Ui ( $dependency.Editor.Visible -and $dependency.Hint.Visible -and $dependency.Editor.Text -ceq $dependency.Default -and
+								$dependency.Toggle.Checked -and -not $state.Save.Enabled -and $dependency.Heading.AccessibleName -like 'Collapse *' ) 'Expansion reveals the default without changing it'
+							$git.Heading.PerformClick()
+							[Windows.Forms.Application]::DoEvents()
+
+							if ( $script:testInstructionScenario -eq 'Inactive' ) {
+								Assert-Ui ( -not $git.Toggle.Enabled -and -not $git.Toggle.Checked -and $git.Label.Text -like '*Inactive*Restrictions*' -and
+									$git.Editor.Text -ceq 'Custom Git note' -and $git.Editor.Visible -and -not $state.Save.Enabled ) 'An inactive Git instruction retains the saved choice and text'
+								$state.Editor.Text = 'Draft in progress'
+								$state.Save.PerformClick()
+								Assert-Ui ( ($script:softwareJob.Entry | ConvertFrom-Json).GitEnabled ) 'Saving while inactive preserves the Git preference'
+								return
+							}
+							Assert-Ui ( $git.Toggle.Enabled -and $git.Toggle.Checked ) 'Git guidance is independent when enforcement is on'
+
+							if ( $script:testInstructionScenario -eq 'Scaling' ) {
+								$initialDpi = $dialog.MonitorDpi
+								$state.Editor.Text = 'Preserve this draft'
+								$dependency.Editor.Text = 'Test custom instruction.'
+
+								foreach ( $dpi in @( $initialDpi, 96, 120, 144, 192, 96, $initialDpi ) ) {
+									[AgentsTestMonitor]::Change($dialog.Handle, $dpi, $dialog.Left, $dialog.Top, $dialog.Width, $dialog.Height)
+									[Windows.Forms.Application]::DoEvents()
+									Assert-UiDialogLayout $dialog $viewport $dpi $state.Headings
+									Assert-Ui ( $state.Editor.Height -ge 5 * $dialog.Font.Height -and $state.Editor.Text -ceq 'Preserve this draft' -and
+										$dependency.Editor.Height -ge 5 * $dialog.Font.Height -and $git.Editor.Height -ge 5 * $dialog.Font.Height ) "Editors keep their text and useful heights at $dpi DPI"
+								}
+								$dialog.Size = $dialog.MinimumSize
+								[Windows.Forms.Application]::DoEvents()
+								Assert-UiDialogLayout $dialog $viewport $dialog.MonitorDpi $state.Headings
+								Assert-Ui ( $dependency.Heading.Width -ge $dependency.Heading.PreferredSize.Width -and
+									$git.Heading.Width -ge $git.Heading.PreferredSize.Width ) 'Both modified headings fit beside the switches at minimum width'
+								$editorHeight = $state.Editor.Height
+								$dialog.Height += 60
+								[Windows.Forms.Application]::DoEvents()
+								Assert-Ui ( $state.Editor.Height -gt $editorHeight -or $viewport.VerticalScroll.Visible ) 'The custom editor uses spare space'
+								return
+							}
+
+							$note = "Leave edits for review.`r`n" + [char]0x03BB
+							$state.Editor.Text = $note
+							$dependency.Editor.Text = 'Local dependencies only.'
+							$git.Editor.Text = '   '
+							[AgentsTestMonitor]::ClickButton( $dependency.Toggle.Handle )
+							[AgentsTestMonitor]::ClickButton( $git.Toggle.Handle )
+							Assert-Ui ( $state.Save.Enabled -and $dependency.Heading.Text -like '*Modified*' -and
+								$dependency.Editor.Visible -and $dependency.Editor.Text -ceq 'Local dependencies only.' -and
+								-not $git.Toggle.Checked -and $script:config.RestrictGitCommands ) 'Switching off guidance preserves drafts and enforcement'
+							$dependency.Heading.PerformClick()
+							Assert-Ui ( -not $dependency.Editor.Visible -and -not $dependency.Hint.Visible -and
+								-not $dependency.Toggle.Checked ) 'Collapsing keeps the choice'
+							$state.Save.PerformClick()
+							Assert-Ui ( $script:softwareJob.Action -eq 'Instructions' -and -not $state.Save.Enabled -and
+								$state.Editor.ReadOnly -and $git.Editor.ReadOnly -and -not $git.Toggle.Enabled ) 'Saving prevents duplicate writes'
+							$submitted = [Text.Encoding]::UTF8.GetString( [Convert]::FromBase64String( $script:testInstructionLine ) )
+							$payload   = $submitted | ConvertFrom-Json
+							Assert-Ui ( $script:testSoftwareArgs -notlike '*Leave edits*' -and $payload.CustomText -ceq $note -and
+								$payload.DependencyText -ceq 'Local dependencies only.' -and -not $payload.DependencyEnabled -and
+								$payload.GitText -ceq '' -and -not $payload.GitEnabled ) 'An empty override resets only the saved prompt over stdin'
+							function Show-UiError {}
+							Complete-TestSoftwareJob '' 1 'Fixture save unavailable.'
+							Assert-Ui ( $state.Save.Enabled -and $state.Editor.Text -ceq $note -and $git.Editor.Text -ceq '   ' ) 'Failure preserves all draft text for retry'
+							$state.Save.PerformClick()
+							Complete-TestSoftwareJob '{"Message":"Agent instructions saved.","Rows":[]}'
+							Assert-Ui ( -not $state.Save.Enabled -and -not $state.Editor.ReadOnly -and $state.CustomText -ceq $note -and
+								$git.Editor.Text -ceq $git.Default -and $git.Heading.Text -notlike '*Modified*' -and
+								$dependency.Editor.Text -ceq 'Local dependencies only.' -and -not $dependency.Toggle.Checked ) 'A saved empty prompt restores its default without erasing a disabled override'
+							$state.Editor.Text = ''
+							$state.Save.PerformClick()
+						} catch { $script:testInstructionError = $_ } finally { $dialog.Close() }
+					})
+					$timer.Start()
+					$editInstructions.PerformClick()
+
+					if ( $script:testInstructionError ) { throw $script:testInstructionError }
+					Assert-Ui ( $null -eq $script:instructionsDialog ) 'Closing releases the instruction dialog'
+
+					if ( $scenario -eq 'Edit' ) {
+						Assert-Ui ( ($script:softwareJob.Entry | ConvertFrom-Json).CustomText -ceq '' ) 'Custom instructions can be deliberately cleared'
+						Complete-TestSoftwareJob '{"Message":"Agent instructions saved.","Rows":[]}'
+						Assert-Ui ( $script:actionText -ceq 'Agent instructions saved.' -and -not (Test-UiInstallInProgress) ) 'A save can finish after the dialog closes'
+					}
+				} finally { $timer.Dispose() }
 			}
 
 			# An ambiguous change must ignore the old saved preference and any old snapshot.

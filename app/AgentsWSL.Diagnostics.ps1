@@ -38,7 +38,7 @@ function Write-AgentsDiagnostic {
 		$lifecycle = $Operation -cin @('Window started', 'Tray started', 'Tray exit', 'Setup close',
 			'Windows shutdown', 'Message loop ended', 'Previous session interrupted')
 		if ( -not $lifecycle -and $Operation -cnotin @('Startup', 'Window host', 'Window callback', 'App action', 'Explorer launch',
-			'Open About link', 'Open restrictions', 'Change Git restriction', 'Save agent instructions', 'Workspace power') ) {
+			'Open About link', 'Open restrictions', 'Open instructions', 'Change Git restriction', 'Save agent instructions', 'Workspace power') ) {
 			$Operation = 'App action'
 		}
 

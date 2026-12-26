@@ -37,12 +37,12 @@ function ConvertTo-AgentsReleaseDate {
 }
 
 function Assert-AgentsStableVersion ([string] $Version) {
-	if ( $Version -cnotmatch '^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$' ) {
+	if ( $Version -cnotmatch '\A(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\z' ) {
 		throw 'Unsupported stable version from publisher.'
 	}
 }
 
-function Read-AgentsArtifactIdentity ([string]$Url, $Expected, [switch]$DateOnly, [switch]$ReportProgress) {
+function Read-AgentsArtifactIdentity ([string]$Url, $Expected, [switch]$DateOnly, [switch]$ReportProgress, [switch]$RangeProbe) {
 
 	# Current publisher endpoints serve these bytes directly. Keep HEAD and GET
 	# on the approved HTTPS origin, and bind operator trust to that representation.
@@ -57,6 +57,10 @@ function Read-AgentsArtifactIdentity ([string]$Url, $Expected, [switch]$DateOnly
 
 	if ( $Expected ) {
 		$request.Headers['If-Match'] = $Expected.ETag
+	} elseif ( $RangeProbe ) {
+		# npm's registry omits Content-Length on HEAD. Ask for the first byte
+		# so Content-Range gives us a total for the progress indicator.
+		$request.AddRange( 0, 0 )
 	} else {
 		$request.Method = 'HEAD'
 	}
@@ -66,7 +70,16 @@ function Read-AgentsArtifactIdentity ([string]$Url, $Expected, [switch]$DateOnly
 		$size = $response.ContentLength
 		$etag = $response.Headers['ETag']
 
-		if ( [int]$response.StatusCode -ne 200 -or $size -le 0 -or $size -gt 1GB -or
+		if ( $RangeProbe -and -not $Expected -and [int]$response.StatusCode -eq 206 ) {
+			if ( $response.Headers['Content-Range'] -cnotmatch '\Abytes 0-0/([1-9][0-9]{0,9})\z' ) {
+				throw 'Unexpected package size response from npm.'
+			}
+			$size = [long]$Matches[1]
+		} elseif ( [int]$response.StatusCode -ne 200 ) {
+			throw 'Unexpected publisher response.'
+		}
+
+		if ( $size -le 0 -or $size -gt 1GB -or
 			(-not $DateOnly -and $etag -cnotmatch '^"[A-Za-z0-9._:-]{1,128}"$') ) {
 			throw 'Publisher did not identify a bounded, versioned download.'
 		}
@@ -119,34 +132,102 @@ function Read-AgentsArtifactIdentity ([string]$Url, $Expected, [switch]$DateOnly
 }
 
 function Get-AgentsUpdateEntry ([string]$Id) {
+
 	switch ( $Id ) {
-		codex {
-		'app/bin/codex.js'
-	}
-		agy {
-		'app/antigravity'
-	}
-		grok {
-		'app/grok'
-	}
-		grok-build {
-		'app/usr/share/cursor/bin/grok-build'
-	}
-		antigravity {
-		'app/bin/antigravity-ide'
-	}
-		default {
-		throw 'Unknown update target.'
-	}
+		'codex'       { 'app/bin/codex.js' }
+		'agy'         { 'app/antigravity' }
+		'grok'        { 'app/grok' }
+		'grok-build'  { 'app/usr/share/cursor/bin/grok-build' }
+		'antigravity' { 'app/bin/antigravity-ide' }
+		'node'        { 'app/bin/node' }
+		'bun'         { 'app/bin/bun' }
+		'lighthouse'  { 'app/bin/lighthouse' }
+		default       { throw 'Unknown update target.' }
 	}
 }
 
+function Get-AgentsSoftwareName ([string]$Id) {
+
+	switch ( $Id ) {
+		'codex'       { 'Codex CLI' }
+		'grok'        { 'Grok CLI' }
+		'grok-build'  { 'Grok Build desktop' }
+		'agy'         { 'Antigravity CLI' }
+		'antigravity' { 'Antigravity IDE' }
+		'node'        { 'Node.js' }
+		'bun'         { 'Bun' }
+		'lighthouse'  { 'Lighthouse' }
+		default       { throw 'Unknown software package.' }
+	}
+}
+
+function Get-AgentsNodeArtifact {
+
+	# Keep the CLI tools on the LTS major selected in the shipped lock.
+	$defaults = Import-PowerShellDataFile -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'config\sandbox.psd1')
+	$baseline = [version]($defaults.Software | Where-Object Name -ceq 'node').Version
+	$pattern  = '\Av(' + $baseline.Major + '\.[0-9]{1,6}\.[0-9]{1,6})\z'
+	$releases = Get-AgentsReleaseText 'https://nodejs.org/dist/index.json' | ConvertFrom-Json
+	$latest   = $null
+
+	foreach ( $entry in $releases ) {
+		if ( $entry.version -cnotmatch $pattern -or -not $entry.lts -or $entry.files -cnotcontains 'linux-x64' ) { continue }
+		$version = $Matches[1]
+		Assert-AgentsStableVersion $version
+
+		if ( -not $latest -or [version]$version -gt [version]$latest ) {
+			$latest = $version
+		}
+	}
+
+	if ( -not $latest ) { throw 'No compatible Node.js LTS release found.' }
+
+	$base     = "https://nodejs.org/dist/v$latest"
+	$name     = "node-v$latest-linux-x64.tar.xz"
+	$checks   = Get-AgentsReleaseText "$base/SHASUMS256.txt"
+	$pattern  = '(?m)^([a-f0-9]{64})[ \t]+' + [regex]::Escape($name) + '\r?$'
+	$records  = [regex]::Matches($checks, $pattern)
+
+	if ( $records.Count -ne 1 ) { throw 'Expected one Node.js Linux x64 SHA-256 checksum.' }
+
+	return @{ Version = $latest; Url = "$base/$name"; Hash = $records[0].Groups[1].Value }
+}
+
+function Get-AgentsNpmArtifact ([ValidateSet('bun', 'lighthouse')][string]$Id) {
+
+	$registry = 'https://registry.npmjs.org'
+	$name     = if ( $Id -ceq 'bun' ) { '@oven/bun-linux-x64-baseline' } else { 'lighthouse' }
+	$metadata = Get-AgentsReleaseText ($registry + '/' + $name.Replace('/', '%2F') + '/latest') | ConvertFrom-Json
+	$version  = [string]$metadata.version
+	Assert-AgentsStableVersion $version
+	$archive  = $name.Split('/')[-1] + "-$version.tgz"
+	$url      = "$registry/$name/-/$archive"
+
+	if ( $metadata.name -cne $name -or $metadata.dist.tarball -cne $url -or
+		$metadata.dist.integrity -cnotmatch '\Asha512-([a-zA-Z0-9+/]{86}==)\z' ) {
+		throw "The $Id registry record does not match the expected package, archive or SHA-512."
+	}
+	$bytes = [Convert]::FromBase64String($Matches[1])
+
+	if ( [Convert]::ToBase64String($bytes) -cne $Matches[1] ) { throw 'Invalid package integrity value.' }
+
+	return @{ Version = $version; Url = $url; Hash = [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant() }
+}
+
 function Get-AgentsPublisherRelease {
-	param([ValidateSet('codex', 'grok', 'grok-build', 'agy', 'antigravity')][string] $Id)
+	param([ValidateSet('codex', 'grok', 'grok-build', 'agy', 'antigravity', 'node', 'bun', 'lighthouse')][string] $Id)
 
 	$release = @{ Version = ''; Published = $null; Artifacts = @(); IsPublisherTrustRequired = $false }
 
 	switch ( $Id ) {
+		{ $_ -cin 'node', 'bun', 'lighthouse' } {
+			$npm               = $Id -cne 'node'
+			$package           = if ( $npm ) { Get-AgentsNpmArtifact $Id } else { Get-AgentsNodeArtifact }
+			$identity          = Read-AgentsArtifactIdentity $package.Url -DateOnly -RangeProbe:$npm
+			$release.Version   = $package.Version
+			$release.Published = $identity.Published
+			$release.Artifacts = @(@{ Url = $package.Url; Hash = $package.Hash; Size = $identity.Size })
+		}
 		'codex' {
 			$base = 'https://api.github.com/repos/openai/codex/releases/latest'
 			$data = Get-AgentsReleaseText $base | ConvertFrom-Json
@@ -292,7 +373,7 @@ function Get-AgentsUpdateReceipt ([string] $Id, [string] $OwnerId) {
 	}
 }
 
-function Get-AgentsActiveUpdateTarget ([ValidateSet('codex', 'agy', 'grok', 'grok-build', 'antigravity')][string] $Id) {
+function Get-AgentsActiveUpdateTarget ([ValidateSet('codex', 'agy', 'grok', 'grok-build', 'antigravity', 'node', 'bun', 'lighthouse')][string] $Id) {
 
 	# An interrupted activation can leave a Windows intent behind. Only this
 	# recovery path inspects the active, root-owned symlink in the owned guest.
@@ -589,16 +670,33 @@ function Get-AgentsSoftwareInventory ([switch]$SkipGuest, [switch]$StartGuest) {
 }
 
 function Get-AgentsSoftwareUpdates {
-	param([ValidateSet('codex', 'grok', 'grok-build', 'agy', 'antigravity')][string[]] $Id = @('codex', 'grok', 'grok-build', 'agy', 'antigravity'),
+	param([ValidateSet('codex', 'grok', 'grok-build', 'agy', 'antigravity', 'node', 'bun', 'lighthouse')][string[]] $Id =
+			@('codex', 'grok', 'grok-build', 'agy', 'antigravity', 'node', 'bun', 'lighthouse'),
 		[switch]$Offline, [switch]$ReportPublisherPhase)
 
 	$defaults = Import-PowerShellDataFile -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'config\sandbox.psd1')
 	$lock     = Import-PowerShellDataFile -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'config\AgentsWSL.Software.lock.psd1')
-	$names    = @{ codex = 'Codex CLI'; grok = 'Grok CLI'; 'grok-build' = 'Grok Build desktop'; agy = 'Antigravity CLI'; antigravity = 'Antigravity IDE' }
 	$current  = @{}
 
 	foreach ( $item in $defaults.Software ) {
 		$current[$item.Name] = $item.Version
+	}
+	# An EXE or MSI update can precede guest setup. Use the last configured
+	# runtime versions until repair refreshes them or an update receipt wins.
+	$runtimes = @('node', 'bun', 'lighthouse')
+
+	if ( @($Id | Where-Object { $_ -cin $runtimes }).Count ) {
+		$path = Get-AgentsConfigPath
+
+		if ( [IO.File]::Exists($path) ) {
+			$config = Import-PowerShellDataFile -LiteralPath $path
+
+			foreach ( $item in $config.Software ) {
+				if ( $item.Name -cnotin $runtimes ) { continue }
+				Assert-AgentsStableVersion $item.Version
+				$current[$item.Name] = $item.Version
+			}
+		}
 	}
 	# The IDE's underlying editor reports a different version to the product release.
 	$ideArchive = @($lock.Artifacts | Where-Object Id -eq 'antigravity')[0]
@@ -611,7 +709,7 @@ function Get-AgentsSoftwareUpdates {
 
 	# Finish all guest work before contacting publishers. The UI can cancel the network phase on exit or shutdown.
 	$rows = foreach ( $key in $Id ) {
-		$row = [ordered]@{ Id = $key; Name = $names[$key]; Current = $current[$key]; Latest = ''; Status = 'Unavailable'; Message = ''; Artifacts = @()
+		$row = [ordered]@{ Id = $key; Name = Get-AgentsSoftwareName $key; Current = $current[$key]; Latest = ''; Status = 'Unavailable'; Message = ''; Artifacts = @()
 			PublishedUtc = ''; AgeText = ''; IsRecent = $false; IsPublisherTrustRequired = $false; ReleaseToken = '' }
 
 		try {
@@ -705,7 +803,8 @@ function Get-AgentsSoftwareUpdates {
 }
 
 function Install-AgentsSoftwareUpdate {
-	param([Parameter(Mandatory)][ValidateSet('codex', 'agy', 'grok', 'grok-build', 'antigravity')][string] $Id, [Parameter(Mandatory)][string] $Version,
+	param([Parameter(Mandatory)][ValidateSet('codex', 'agy', 'grok', 'grok-build', 'antigravity', 'node', 'bun', 'lighthouse')][string] $Id,
+		  [Parameter(Mandatory)][string] $Version,
 		  [string] $ExpectedRelease, [switch] $AllowRecent, [switch] $AllowPublisherTrust, [switch] $ReportProgress)
 
 	Assert-AgentsStableVersion $Version
