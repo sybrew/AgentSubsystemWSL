@@ -13,6 +13,7 @@ function Test-WorkspaceWorker {
 		[string] $Revision = $workspaceRevision,
 		[string] $Hash = $policyHash,
 		[string[]] $Paths = @('/work/shared/Library #1', '/work/shared/Package & Tests'),
+		[string[]] $WriteRoots = @(),
 		[switch] $Terminal,
 		[switch] $OpenAnyway,
 		[string] $ErrorPrefix,
@@ -56,16 +57,23 @@ function Test-WorkspaceWorker {
 			if ( $Deferred ) { return }
 		}
 
+		if ( -not $BeforePreparation ) {
+			$plan = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
+			Assert-Launch ($plan.writeRoots -is [array] -and ($plan.writeRoots -join '|') -ceq ($WriteRoots -join '|')) 'The worker passed incorrect writable shares.'
+			if ( $App -ceq 'sync' -and -not $Key ) {
+				Assert-Launch ($plan.defaultEditor -and $plan.launcher -ceq 'sync' -and $plan.permissions.codex.network -and
+					-not $plan.PSObject.Properties['folders']) 'Default sync used the active group or lost the client preferences.'
+				return
+			}
+		}
 		if ( $DefaultEditor ) {
 			$result = [IO.File]::ReadAllText($handoff) | ConvertFrom-Json
 			Assert-Launch ($result.App -ceq $App -and -not $result.NamedWorkspace -and $result.Folder -ceq $Paths[0]) 'Direct editor target changed.'
 			if ( $BeforePreparation ) { return }
-			$plan = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
 			Assert-Launch ($plan.defaultEditor -and $plan.launcher -ceq 'grok-build' -and
 				$plan.permissions.'grok-build'.network -eq $false -and -not $plan.PSObject.Properties['folders']) 'Default editor received incorrect settings or project paths.'
 			return
 		}
-		$plan = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
 		Assert-Launch ($plan.key -ceq $Key -and $plan.original -ceq $originalDigest) 'The guest manifest lost the original workspace identity.'
 		Assert-Launch (@($plan.folders).Count -eq $Paths.Count -and ($plan.folders.path -join '|') -ceq ($Paths -join '|') -and
 			-not @($plan.folders | Where-Object { $_.root -cne '/work/shared' }).Count) 'The manifest lost the Linux roots, paths or order.'
@@ -78,7 +86,9 @@ function Test-WorkspaceWorker {
 		$result = [IO.File]::ReadAllText($handoff) | ConvertFrom-Json
 
 		if ( $Terminal ) {
-			$tail = if ( $App -ceq 'shell' ) { '/bin/bash -l' } else { $App }
+			$tail = if ( $App -ceq 'shell' ) { '/bin/bash -l' } elseif ( $App -ceq 'opencode' ) {
+				'/usr/bin/env -S "PATH=${PATH}:${HOME}/.opencode/bin:${HOME}/.local/bin opencode"'
+			} else { $App }
 			$expected = '--distribution-id {0:B} -u agent --cd / --exec /usr/local/bin/agentswsl-launch /usr/bin/env --chdir "{1}" {2}' -f $id, $target, $tail
 			Assert-Launch ($result.Arguments -ceq $expected -and $result.PreferTerminal -and $result.PolicyHash -ceq $Hash) 'Incorrect terminal working directory, identity or policy.'
 		} else {
@@ -98,6 +108,8 @@ try {
 	$runtime = Join-Path $root 'Test installation'
 	$appDir = [IO.Directory]::CreateDirectory((Join-Path $runtime 'app')).FullName
 	$state = [IO.Directory]::CreateDirectory((Join-Path $root 'settings')).FullName
+	$t3 = [IO.Directory]::CreateDirectory((Join-Path $state 'ssh-t3')).FullName
+	[IO.File]::WriteAllText((Join-Path $t3 'host.conf'), 'fixture')
 	$ssh = [IO.Directory]::CreateDirectory((Join-Path $state 'ssh-vscode')).FullName
 	$grok = [IO.Directory]::CreateDirectory((Join-Path $state 'ssh-grok-build')).FullName
 	$settings = Join-Path $state 'sandbox.psd1'
@@ -116,12 +128,13 @@ try {
 		[IO.File]::Copy((Join-Path $source $file), $copy)
 	}
 	foreach ( $module in 'Portable', 'Policy', 'Volume', 'Apps', 'Workspaces', 'AgentPermissions', 'WorkspacePower', 'EditorWorker', 'AppLauncher', 'Apply',
-		'Wsl', 'Software', 'Updates', 'GitPolicy', 'ExclusionBridge', 'SshKeys', 'SshEditors', 'NativeIDE', 'SshCodex', 'CodexPreferences' ) {
+		'Wsl', 'Software', 'Updates', 'GitPolicy', 'ExclusionBridge', 'SshKeys', 'SshEditors', 'T3', 'NativeIDE', 'SshCodex', 'CodexPreferences' ) {
 		$name = "AgentsWSL.$module.ps1"
 		[IO.File]::Copy((Join-Path $source "app\$name"), (Join-Path $appDir $name))
 	}
 	foreach ( $name in 'config', 'known_hosts', 'id_ed25519', '.ready' ) {
 		[IO.File]::WriteAllText((Join-Path $ssh $name), 'fixture')
+		[IO.File]::WriteAllText((Join-Path $t3 $name), 'fixture')
 		[IO.File]::WriteAllText((Join-Path $grok $name), 'fixture')
 	}
 	$testUser = [IO.Directory]::CreateDirectory((Join-Path $state '.codex'))
@@ -186,6 +199,10 @@ function Start-AgentsWslTerminal ($Arguments, [switch] $PreferTerminal, $AddingP
 }
 '@)
 	[IO.File]::AppendAllText((Join-Path $appDir 'AgentsWSL.SshEditors.ps1'), @'
+
+function Start-AgentsSshT3 ($SshConfigPath, $RemoteFolder) {
+	Start-AgentsSshEditor t3 $SshConfigPath $RemoteFolder -NamedWorkspace
+}
 
 function Start-AgentsSshEditor ($App, $SshConfigPath, $RemoteFolder, [switch] $NamedWorkspace) {
 	$result = @{ App = $App; Config = $SshConfigPath; Folder = $RemoteFolder; NamedWorkspace = $NamedWorkspace.IsPresent }
@@ -262,6 +279,8 @@ approvals_reviewer = "auto_review"
 	}
 	Test-WorkspaceWorker
 	Test-WorkspaceWorker -App grok-build -AsFolder
+	Test-WorkspaceWorker -App t3
+	Test-WorkspaceWorker -App opencode -Terminal
 	Test-WorkspaceWorker -App shell -Terminal
 	Test-WorkspaceWorker -App codex -Terminal
 	Test-WorkspaceWorker -Hash ('0' * 64) -ErrorPrefix 'Folder access changed' -BeforePreparation
@@ -303,9 +322,11 @@ approvals_reviewer = "auto_review"
 	# Save updates both guest views, without starting an editor, terminal or stopped distro.
 	[IO.File]::WriteAllText($running, 'agents-other')
 	Test-WorkspaceWorker -App sync -Revision $latestRevision -Deferred
+	Test-WorkspaceWorker -App sync -Key '' -Deferred
 	[IO.File]::WriteAllText($running, "other`nagents")
 	$sync = @{ App = 'sync'; Revision = $latestRevision; Paths = @('/work/shared/Tools', '/work/shared/Library #1') }
-	Test-WorkspaceWorker @sync -Key '' -ErrorPrefix 'Invalid workspace update.' -BeforePreparation
+	Test-WorkspaceWorker -App sync -Key ''
+	Test-WorkspaceWorker -App sync -Key '' -OpenAnyway -ErrorPrefix 'Invalid workspace update.' -BeforePreparation
 	Test-WorkspaceWorker @sync -OpenAnyway -ErrorPrefix 'Invalid workspace update.' -BeforePreparation
 	Test-WorkspaceWorker @sync -Terminal -ErrorPrefix 'Invalid workspace update.' -BeforePreparation
 	Test-WorkspaceWorker @sync -Hash ('0' * 64) -ErrorPrefix 'Folder access changed' -BeforePreparation
@@ -348,7 +369,7 @@ approvals_reviewer = "auto_review"
 	Save-SandboxConfig $config $last
 	$pending = $config.Clone()
 	$new = [IO.Directory]::CreateDirectory((Join-Path $root 'Additional'))
-	$pending.Folders += @{ Windows = $new.FullName; Mount = '/work/extra'; Access = 'read-only' }
+	$pending.Folders += @{ Windows = $new.FullName; Mount = '/work/extra'; Access = 'read-write' }
 	Save-SandboxConfig $pending $settings
 	$policyHash = Get-AgentsPolicyHash $pending
 	$worker = [Threading.Mutex]::new($false, (Get-AgentsWorkerMutexName))
@@ -359,6 +380,32 @@ approvals_reviewer = "auto_review"
 	Test-WorkspaceWorker -ErrorPrefix 'Folder access changed' -BeforePreparation
 	Test-WorkspaceWorker -App sync -ErrorPrefix 'Folder access changed' -BeforePreparation
 	Test-WorkspaceWorker -OpenAnyway
+	# Opening during a check receives only old verified shares. Once the new
+	# mount is verified, both the default and unrelated named profiles gain it.
+	$worker.Dispose()
+	$worker = $null
+	[IO.File]::Delete((Join-Path $state 'mount-transaction.json'))
+	Set-AgentsMountState Verified 'Test verified.' $pending
+	Test-WorkspaceWorker -App sync -Key '' -WriteRoots '/work/extra'
+	Test-WorkspaceWorker -App sync -WriteRoots '/work/extra'
+	Test-WorkspaceWorker -App codex -Terminal -WriteRoots '/work/extra'
+	$noGroup = $pending.Clone()
+	$noGroup.ActiveWorkspace = ''
+	Save-SandboxConfig $noGroup $settings
+	Test-WorkspaceWorker @direct -Paths '/home/agent/Workspace' -WriteRoots '/work/extra'
+	$noGroup.Folders[1].Access = 'read-only'
+	Save-SandboxConfig $noGroup $settings
+	$downgraded = Get-AgentsPolicyHash $noGroup
+	Test-WorkspaceWorker -App sync -Key '' -ErrorPrefix 'Folder access changed' -BeforePreparation
+	Set-AgentsMountState Verified 'Read only.' $noGroup
+	Test-WorkspaceWorker -App sync -Key '' -Hash $downgraded
+	Test-WorkspaceWorker -App sync -Hash $downgraded
+
+	# Recreate private staging for an attempted launch of the unverified member.
+	$pending.Folders[1].Access = 'read-write'
+	$worker = [Threading.Mutex]::new($false, (Get-AgentsWorkerMutexName))
+	Write-AgentsAtomicText (Join-Path $state 'mount-transaction.json') ($journal | ConvertTo-Json)
+	Set-AgentsMountState Pending 'Private staging.' $null 'Adding' -Addition $progress
 	$members += New-AgentsWorkspaceFolder $pending $new.FullName
 	$pending.NamedWorkspaces = @(New-AgentsNamedWorkspace $pending $pending.ActiveWorkspace $members -Original $original)
 	$workspaceRevision = Get-AgentsWorkspaceRevision (Get-AgentsActiveWorkspace $pending)

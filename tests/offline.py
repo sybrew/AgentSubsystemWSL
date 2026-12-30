@@ -23,6 +23,9 @@ INPUTS = {
     'Workspaces': ('guest/workspace.py',),
     'Exclusions': ('guest/watch-exclusions.py', 'guest/hide-secrets.sh', 'guest/provision-guest.sh'),
     'ExclusionRepair': ('guest/repair-exclusions.py', 'guest/hide-secrets.sh', 'guest/watch-exclusions.py'),
+    'ServiceInstaller': ('guest/install-services.sh',),
+    'ServiceRuntime': ('guest/ass_runtime.py',),
+    'Services': ('guest/ass_runtime.py', 'guest/ass_services.py', 'guest/service-monitor.py'),
     'Installer': ('guest/install-software.sh',),
     'GitPolicy': (
         'guest/git-policy.py', 'guest/git-gate.c', 'guest/provision-guest.sh',
@@ -33,7 +36,7 @@ INPUTS = {
         'guest/hide-secrets.sh', 'app/AgentsWSL.Readiness.ps1',
     ),
     'Providers': ('guest/provider-settings.py',),
-    'Updates': ('guest/activate-agent-update.py',),
+    'Updates': ('guest/activate-agent-update.py', 'guest/app-inventory.py'),
     'DesktopUpdate': ('guest/desktop-update.py',),
 }
 

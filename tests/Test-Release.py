@@ -113,10 +113,14 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(background, suites('-SkipWsl'))
         self.assertIn('AgentsWSL.Updates.Tests.ps1', background)
         self.assertIn('AgentsWSL.ResourceCharts.Tests.ps1', background)
-        for layout in ('InstructionsWindow', 'HomeLayout', 'AboutLayout'):
+        for layout in ('InstructionsWindow', 'HomeLayout', 'AboutLayout', 'ExclusionsWindow'):
             self.assertIn(f'AgentsWSL.{layout}.Tests.ps1', background)
         self.assertTrue(background.isdisjoint(desktop))
         self.assertEqual(background | desktop, complete)
+        sources = set(package.package_members(source_only=True))
+        for suite in complete:
+            path = (driver.parent / suite).resolve().relative_to(package.ROOT).as_posix()
+            self.assertIn(path, sources)
         workflow = (package.ROOT / '.github/workflows/release.yml').read_text('utf-8')
         self.assertIn("& (Join-Path $fixture 'tests/AgentsWSL.Tests.ps1') -IncludeDesktop", workflow)
 
@@ -237,7 +241,7 @@ class ReleaseTests(unittest.TestCase):
                     {name for name in files if name.startswith('docs/')},
                     {
                         'docs/home.png', 'docs/folder-access.png', 'docs/inbox.png',
-                        'docs/wsl-resources.png', 'docs/Guide.md',
+                        'docs/servers.png', 'docs/wsl-resources.png', 'docs/Guide.md',
                     },
                 )
                 layouts = ((source_zip, package.README_IMAGES.keys()), (binary_zip, package.README_IMAGES.values()))

@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import tarfile
 import tempfile
@@ -49,6 +50,7 @@ class RuntimeTests(unittest.TestCase):
     SOURCES = {
         'node': 'https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-x64.tar.xz',
         'bun': 'https://registry.npmjs.org/@oven/bun-linux-x64-baseline/-/bun-linux-x64-baseline-1.5.0.tgz',
+        'opencode': 'https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-2.1.0.tgz',
         'lighthouse': 'https://registry.npmjs.org/lighthouse/-/lighthouse-13.9.1.tgz',
     }
 
@@ -71,7 +73,7 @@ class RuntimeTests(unittest.TestCase):
         }
 
     def trial(self, name, payload=b'fixture'):
-        version = {'node': '22.24.0', 'bun': '1.5.0', 'lighthouse': '13.9.1'}[name]
+        version = {'node': '22.24.0', 'bun': '1.5.0', 'opencode': '2.1.0', 'lighthouse': '13.9.1'}[name]
         digest = hashlib.new('sha256' if name == 'node' else 'sha512', payload).hexdigest()
 
         return {'Id': name, 'Version': version, 'Artifacts': [{'Url': self.SOURCES[name], 'Hash': digest}]}
@@ -89,6 +91,108 @@ class RuntimeTests(unittest.TestCase):
             ):
                 with self.subTest(name=name, other=other), self.assertRaises(ValueError):
                     update.sources({**trial, **other})
+
+    def test_opencode_version_banner_matches_only_the_requested_release(self):
+        executable = self.bin / 'opencode'
+        with patch.object(update.subprocess, 'run') as run:
+            for output in ('opencode v2.6.7\n', '2.6.7\n'):
+                run.return_value.stdout = output
+                update.check_cli('2.6.7', executable)
+                self.assertEqual(run.call_args.args[0][-2:], [str(executable), '--version'])
+            for output in ('opencode v2.6.70', 'opencode v2.6.7-beta', 'other v2.6.7', 'opencode v2.6.6'):
+                run.return_value.stdout = output
+                with self.subTest(output=output), self.assertRaisesRegex(ValueError, 'expected release'):
+                    update.check_cli('2.6.7', executable)
+
+    def test_opencode_requires_pinned_linux_v2_and_matching_manifest(self):
+        trial = self.trial('opencode')
+        for version in ('1.0.0', '3.0.0'):
+            asset = trial['Artifacts'][0]
+            with self.assertRaisesRegex(ValueError, 'v2 Linux'):
+                update.sources({
+                    **trial, 'Version': version,
+                    'Artifacts': [{**asset, 'Url': asset['Url'].replace('2.1.0', version)}],
+                })
+        payload = self.root / 'archive'
+        for index, name in enumerate(('opencode-ai', update.OPENCODE_PACKAGE)):
+            archive(payload, [
+                ('package/package.json', tarfile.REGTYPE, json.dumps({'name': name, 'version': '2.1.0'}).encode()),
+                ('package/bin/opencode', tarfile.REGTYPE, b'fixture'),
+            ])
+            bundle = self.root / str(index)
+            if not index:
+                with self.assertRaisesRegex(ValueError, 'npm package'):
+                    update.stage_runtime('opencode', '2.1.0', payload, bundle)
+                continue
+            entry = update.stage_runtime('opencode', '2.1.0', payload, bundle)
+            self.assertEqual((bundle / entry).read_bytes(), b'fixture')
+            self.assertEqual(entry.as_posix(), 'app/bin/opencode')
+            with self.assertRaisesRegex(ValueError, 'bootstrap'):
+                update.activate(trial, cached=payload)
+
+    def test_opencode_will_not_adopt_or_migrate_an_external_install(self):
+        for relative in ('bin/opencode', 'system/opencode', '.opencode/bin/opencode', '.local/bin/opencode',
+                         '.local/share/opencode/opencode.db'):
+            path = self.root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'old')
+            for first_install in (False, True):
+                with self.subTest(path=relative, first=first_install), self.assertRaisesRegex(ValueError, 'OpenCode'):
+                    update.check_opencode_target(first_install, self.root, self.root / 'system')
+            self.assertEqual(path.read_bytes(), b'old')
+            path.unlink()
+        update.check_opencode_target(True, self.root, self.root / 'system')
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux executable search path')
+    def test_inventory_recognizes_only_the_managed_opencode_v2_launcher(self):
+        inventory = runpy.run_path(str(Path(update.__file__).with_name('app-inventory.py')))['inventory']
+        self.enterContext(patch.dict(inventory.__globals__, {'needs_git_gate_upgrade': lambda: False}))
+        self.enterContext(patch.dict(os.environ, {'PATH': str(self.bin)}))
+        external = self.root / '.opencode/bin/opencode'
+        external.parent.mkdir(parents=True)
+        external.touch(mode=0o700)
+        report = inventory(['opencode'], self.root)
+        self.assertEqual(report['available'], ['opencode'])
+        self.assertFalse(report['managedOpenCode'])
+
+        with patch('shutil.which', return_value='/usr/local/bin/opencode'), patch('os.readlink') as read:
+            for version, managed in (('1.0.0', False), ('2.1.0', True)):
+                read.return_value = f'/opt/agentswsl-tools/updates/opencode-{version}-{"a" * 64}/app/bin/opencode'
+                self.assertEqual(inventory(['opencode'], self.root)['managedOpenCode'], managed)
+            read.side_effect = OSError('regular executable')
+            self.assertFalse(inventory(['opencode'], self.root)['managedOpenCode'])
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux launcher links')
+    def test_opencode_first_install_and_managed_update(self):
+        check = update.check_opencode_target
+
+        def verify(first):
+            check(first, self.root, self.root / 'system')
+
+        def download(artifact, target):
+            version = artifact['Url'].split('baseline-')[-1][:-4]
+            manifest = {'name': update.OPENCODE_PACKAGE, 'version': version}
+            archive(target, [
+                ('package/package.json', tarfile.REGTYPE, json.dumps(manifest).encode()),
+                ('package/bin/opencode', tarfile.REGTYPE, version.encode()),
+            ])
+
+        trial = self.trial('opencode')
+        launcher = self.bin / 'opencode'
+        with (
+            patch.object(update, 'check_opencode_target', side_effect=verify),
+            patch.object(update, 'check_cli') as smoke,
+            patch.object(update, 'download', side_effect=download),
+        ):
+            update.activate({**trial, 'FirstInstall': True})
+            self.assertEqual(launcher.read_bytes(), b'2.1.0')
+            with self.assertRaisesRegex(ValueError, 'Existing OpenCode'):
+                update.activate({**trial, 'FirstInstall': True})
+            trial['Version'] = '2.1.1'
+            trial['Artifacts'][0]['Url'] = self.SOURCES['opencode'].replace('2.1.0', '2.1.1')
+            update.activate(trial)
+            self.assertEqual(launcher.read_bytes(), b'2.1.1')
+            self.assertEqual(smoke.call_count, 2)
 
     def test_lighthouse_repairs_the_linux_launcher_without_changing_vendor_files(self):
         app = self.root / 'app'

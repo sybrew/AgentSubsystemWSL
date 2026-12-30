@@ -85,7 +85,7 @@ $script:pendingSshLaunches = $script:editorLaunchJobs = @{}
 $script:wslShutdownJob = $script:mountBusy = $script:mountProcess = $null
 $script:waitingForExplorer = $script:mountChangeQueued = $false
 $script:softwareBatch = $script:softwareDeferredAction = $script:softwareJob = $null
-$script:displayModeJob = $script:pendingAppSetup = $script:claudeEnrollment = $script:claudeCliInstall = $null
+$script:displayModeJob = $script:pendingAppSetup = $script:desktopEnrollment = $script:claudeCliInstall = $null
 $script:homeProbe = $null
 
 Invoke-UiWorkspacePower Restart

@@ -165,7 +165,7 @@ try {
 
 		try {
 			Invoke-TestWorkspaceDialog {
-				Assert-Manager ( $model.Name.Focused -and $model.Groups.Items.Count -eq 1 ) 'A fresh workspace starts at its name.'
+				Assert-Manager ( $model.Name.Parent -is [AgentsWSL.TextEditorFrame] -and $model.Name.Focused -and $model.Groups.Items.Count -eq 1 ) 'A fresh workspace starts at its name.'
 				Assert-Manager ( -not $new.Enabled -and -not $delete.Enabled ) 'An empty placeholder enabled redundant actions.'
 				if ( $scale -eq 1.0 ) {
 					$start = $dialog.MonitorDpi

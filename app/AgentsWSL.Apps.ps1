@@ -7,6 +7,7 @@ function Get-AgentsSshClients {
 		claude       = 'Claude desktop'
 		codex        = 'Codex desktop'
 		'grok-build' = 'Grok Build'
+		t3           = 'T3 Code'
 		vscode       = 'VS Code'
 	}
 }
@@ -45,6 +46,7 @@ function Get-AgentsBuiltInApps {
 		@{ Name = 'Codex'; Command = 'codex'; Kind = 'CLI'; Description = 'Command line' }
 		@{ Name = 'Antigravity'; Command = 'antigravity'; Kind = 'IDE'; Description = 'Desktop editor' }
 		@{ Name = 'Antigravity CLI'; Command = 'agy'; Kind = 'CLI'; Description = 'Command line' }
+		@{ Name = 'OpenCode'; Command = 'opencode'; Kind = 'CLI'; Description = 'Command line' }
 		@{ Name = 'Shell'; Command = ''; Kind = 'CLI'; Description = 'Linux terminal' }
 	)
 }
@@ -56,6 +58,10 @@ function Get-AgentsGuestAppArguments( [string] $Command ) {
 	if ( $Command -ceq 'claude' ) {
 		# GNU env expands the guest variables after the protection gate.
 		return ' /usr/bin/env -S "PATH=${HOME}/.local/bin:${PATH} claude"'
+	}
+
+	if ( $Command -ceq 'opencode' ) {
+		return ' /usr/bin/env -S "PATH=${PATH}:${HOME}/.opencode/bin:${HOME}/.local/bin opencode"'
 	}
 
 	if ( $Command -cnotin @('grok', 'grok-build', 'codex', 'antigravity', 'agy') ) {
@@ -90,7 +96,7 @@ function Get-AgentsWorkspacePath {
 }
 
 function Get-AgentsRemoteWorkspace {
-	param([Collections.IDictionary]$Config, [ValidateSet('antigravity', 'grok-build', 'vscode', 'codex', 'claude')][string]$App)
+	param([Collections.IDictionary]$Config, [ValidateSet('antigravity', 'grok-build', 'vscode', 'codex', 'claude', 't3')][string]$App)
 
 	$saved = $Config['EditorWorkspaces']
 

@@ -55,9 +55,13 @@ try {
 	Assert-ReadyCase ($script:protectionMessage -match 'Applying filename exclusions.*00:03:02' -and -not (Test-UiProtectionReady)) 'The scan must be identified and launches must wait for the boot marker.'
 	Send-TestLine '{"state":"Checking","elapsed":188,"reason":"scanning","progress":{"mount":"/work/sample","items":3074,"waiting":["/work/sample"]}}'
 	Assert-ReadyCase ($script:bootScan.items -eq 3074 -and -not (Test-UiProtectionReady)) 'A progress report cannot replace a trusted receipt.'
+	$script:permissionSyncStamp = 'before boot'
 	Send-TestLine '{"state":"Ready","elapsed":0,"reason":"ready","pending":["/work/archive"],"progress":{"mount":"/work/archive","items":808,"waiting":["/work/archive"]}}'
+	Assert-ReadyCase ($null -eq $script:permissionSyncStamp) 'First guest readiness did not rearm the permissions refresh.'
 	Assert-ReadyCase ((Test-UiProtectionReady) -and $script:protectionMessage -like '*archive*808*') 'Verified shares become available while a different one scans.'
+	$script:permissionSyncStamp = 'current'
 	Send-TestLine '{"state":"Ready","elapsed":0,"reason":"ready","pending":["/work/example-2"]}'
+	Assert-ReadyCase ($script:permissionSyncStamp -ceq 'current') 'A normal heartbeat forced a complete refresh.'
 	Assert-ReadyCase (-not $script:bootScan -and -not $script:protectionMessage) 'Old guests and completed checks clear temporary counts.'
 	Assert-ReadyCase ((Test-UiProtectionReady) -and $script:pendingFolderMounts.Count -eq 1 -and $script:pendingFolderMounts[0] -ceq '/work/example-2') 'A missing share blocked launch or lost its waiting status.'
 	Send-TestLine '{"state":"Ready","elapsed":0,"reason":"ready","pending":[]}'
@@ -65,6 +69,7 @@ try {
 	Send-TestLine '{"state":"Checking","elapsed":0,"reason":"starting"}'
 	Assert-ReadyCase (-not (Test-UiProtectionReady)) 'Loss of the boot marker left the old ready signal in place.'
 	Send-TestLine '{"state":"Ready","elapsed":0,"reason":"ready"}'
+	Assert-ReadyCase ($null -eq $script:permissionSyncStamp) 'The replacement boot marker left the old permissions cached.'
 	$job                   = $script:protectionProcess
 	$job.Process.HasExited = $true
 	Assert-ReadyCase (-not (Test-UiProtectionReady)) 'An exited WSL client retained a ready result.'

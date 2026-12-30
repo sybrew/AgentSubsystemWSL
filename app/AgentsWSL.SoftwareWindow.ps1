@@ -50,16 +50,12 @@ function Set-UiUpdateDialogSize ( $Dialog, [Drawing.Rectangle] $WorkingArea ) {
 	$layout   = $Dialog.Controls['UpdateLayout']
 	$body     = $layout.Controls['UpdateViewport'].Controls['UpdateContent']
 	$footer   = $Dialog.CancelButton.Parent
-	$details  = $body.Controls['PublisherFileDetails']
 	$frame    = $Dialog.Size - $Dialog.ClientSize
 	$outer    = $layout.Padding.Horizontal + $frame.Width
 	$minWidth = [Math]::Min( $WorkingArea.Width, $footer.PreferredSize.Width + $outer )
 	$width    = [Math]::Min( $WorkingArea.Width, [Math]::Max( $minWidth, $Dialog.Width ) )
 	$space    = [Drawing.Size]::new( [Math]::Max( 1, $width - $outer ), 0 )
 
-	if ( $details ) {
-		$details.Height = $details.PreferredHeight + 4 * $details.Font.Height
-	}
 	$fixed = $frame.Height + $layout.Padding.Vertical + $footer.GetPreferredSize( $space ).Height + $footer.Margin.Vertical
 	$Dialog.MinimumSize = [Drawing.Size]::new( $minWidth, [Math]::Min( $WorkingArea.Height, $fixed + 3 * $Dialog.Font.Height ) )
 	$height = [Math]::Min( $WorkingArea.Height, $fixed + $body.GetPreferredSize( $space ).Height )
@@ -68,13 +64,16 @@ function Set-UiUpdateDialogSize ( $Dialog, [Drawing.Rectangle] $WorkingArea ) {
 	$Dialog.Top  = [Math]::Max( $WorkingArea.Top, [Math]::Min( $Dialog.Top, $WorkingArea.Bottom - $Dialog.Height ) )
 }
 
-function Confirm-UiSoftwareUpdates ($Entries) {
+function Confirm-UiSoftwareUpdates ($Entries, [switch]$FirstInstall) {
 
 	$choices        = @($Entries | ForEach-Object { '{0} {1} ({2} old)' -f $_.Name, $_.Latest, $_.AgeText }) -join [Environment]::NewLine
 	$recent         = @($Entries | Where-Object IsRecent).Count -gt 0
 	$publisherTrust = @($Entries | Where-Object { $_.PSObject.Properties['IsPublisherTrustRequired'] -and $_.IsPublisherTrustRequired })
 
 	if ( -not $recent -and -not $publisherTrust.Count ) {
+		if ( $FirstInstall ) {
+			return Confirm-UiAction ("Install $choices in agents?") 'Install OpenCode'
+		}
 		return Confirm-UiAction ("Install the following updates in the agents distro?" + [Environment]::NewLine + [Environment]::NewLine + $choices) 'Install software updates'
 	}
 
@@ -82,7 +81,7 @@ function Confirm-UiSoftwareUpdates ($Entries) {
 	$script:recentUpdateDialog = $dialog
 
 	try {
-		$title = if ( $publisherTrust.Count ) { 'Trust publisher downloads?' } else { 'Install recent updates?' }
+		$title = if ( $FirstInstall ) { 'Install OpenCode?' } elseif ( $publisherTrust.Count ) { 'Trust publisher downloads?' } else { 'Install recent updates?' }
 		Initialize-UiHomeDialog $dialog $title
 		$dialog.Name         = 'RecentSoftwareUpdate'
 		$dialog.ClientSize   = [Drawing.Size]::new( 490, 250 )
@@ -105,7 +104,7 @@ function Confirm-UiSoftwareUpdates ($Entries) {
 		$paragraphs = @('Install in the agents distro?', $choices)
 
 		if ( $recent ) {
-			$paragraphs += 'We recommend waiting 72 hours after publication. You can install these updates now.'
+			$paragraphs += 'We recommend waiting 72 hours after publication. You can still install now.'
 		}
 
 		if ( $publisherTrust.Count ) {
@@ -132,7 +131,7 @@ function Confirm-UiSoftwareUpdates ($Entries) {
 			$details.Dock           = 'Top'
 			$details.Margin         = [Windows.Forms.Padding]::new( 0, 12, 0, 0 )
 			$details.Text           = $files -join ([Environment]::NewLine + [Environment]::NewLine)
-			Add-UiLine $body $details
+			Add-UiLine $body ( [AgentsWSL.TextEditorFrame]::new( $details, 5 ) )
 		}
 		$actions               = New-UiHomeDialogActions
 		$actions.WrapContents  = $true
@@ -374,7 +373,7 @@ function Set-UiDownloadProgress ($Job, [string]$Line) {
 
 	if ( $received -gt 2GB -or $total -gt 2GB -or ($total -and $received -gt $total) ) { return }
 	$item = $script:softwareList.Items[[string]$Job.Entry.Id]
-	if ( -not $item ) { return }
+	if ( -not $item -and $Job['Action'] -ne 'OpenCodeInstall' ) { return }
 
 	$text   = Format-UiDownloadSize $received
 	$status = 'Downloading'
@@ -386,7 +385,7 @@ function Set-UiDownloadProgress ($Job, [string]$Line) {
 	}
 	$text += ' downloaded'
 
-	if ( $item.SubItems[3].Text -cne $status ) { $item.SubItems[3].Text = $status }
+	if ( $item -and $item.SubItems[3].Text -cne $status ) { $item.SubItems[3].Text = $status }
 	if ( $Job['DownloadStatus'] -cne $text ) {
 		$Job.DownloadStatus = $text
 		$script:statusRow.SetDownloadProgress($text)
@@ -429,7 +428,7 @@ function Start-UiSoftwareWorker {
 
 	$arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Action {1}' -f (Join-Path $PSScriptRoot 'AgentsWSL.UpdateWorker.ps1'), $Action
 
-	if ( $Action -eq 'Install' ) {
+	if ( $Action -in 'Install', 'OpenCodeInstall' ) {
 		$arguments += ' -Id ' + $Entry.Id + ' -Version ' + $Entry.Latest + ' -ExpectedRelease ' + $Entry.ReleaseToken
 
 		if ( $Entry.IsRecent ) {
@@ -452,7 +451,7 @@ function Start-UiSoftwareWorker {
 	if ( $Action -eq 'Instructions' ) {
 		$inputOptions.InstructionLine = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$Entry))
 	}
-	$job                          = Start-UiSoftwareProcess $arguments @inputOptions -StreamProgress:($Action -eq 'Install' -or $Background)
+	$job                          = Start-UiSoftwareProcess $arguments @inputOptions -StreamProgress:($Action -in 'Install', 'OpenCodeInstall' -or $Background)
 	$job.Action                   = $Action
 	$job.Entry                    = $Entry
 	$job.Background               = $Background.IsPresent
@@ -463,7 +462,8 @@ function Start-UiSoftwareWorker {
 
 function Test-UiSoftwareGuestBusy {
 
-	return ($script:wslShutdownJob -or $script:mountBusy -or $script:mountProcess -or (Test-UiExternalWorker) -or $script:workspacePowerJob)
+	return ($script:wslShutdownJob -or $script:mountBusy -or $script:mountProcess -or
+		(Get-Variable serviceJob -Scope Script -ValueOnly -ErrorAction SilentlyContinue) -or (Test-UiExternalWorker) -or $script:workspacePowerJob)
 }
 
 function Test-UiBackgroundPublisherCheck {
@@ -507,17 +507,48 @@ function Reset-UiSoftwareOffers {
 	}
 }
 
+function Get-UiSoftwarePublication ($Row) {
+
+	if ( -not $Row.PSObject.Properties['PublishedUtc'] -or -not $Row.PublishedUtc ) { return }
+	if ( $Row.PublishedUtc -is [datetime] ) { return [datetimeoffset]$Row.PublishedUtc }
+
+	$published = [datetimeoffset]::MinValue
+	if ( [datetimeoffset]::TryParse([string]$Row.PublishedUtc, [cultureinfo]::InvariantCulture,
+		[Globalization.DateTimeStyles]::AssumeUniversal, [ref]$published) ) {
+		return $published
+	}
+}
+
+function Sort-UiSoftwareList {
+
+	$list = $script:softwareList
+
+	foreach ( $item in $list.Items ) {
+		# Cached offers still have an update even while installation is disabled.
+		# Put undated offers after dated ones, ahead of the alphabetical list.
+		$item.AvailableSince = if ( $item.Tag -and $item.Tag.Status -ceq 'Available' ) {
+			$published = Get-UiSoftwarePublication $item.Tag
+			if ( $published ) { $published } else { [datetimeoffset]::MaxValue }
+		}
+	}
+
+	# Native sorting moves the rows with their selection and checkbox state.
+	if ( $list.ListViewItemSorter ) {
+		$list.Sort()
+	} else {
+		$list.ListViewItemSorter = [AgentsWSL.SoftwareListComparer]::new()
+	}
+}
+
 function Update-UiSoftwareAges ( [datetime] $Now = [datetime]::UtcNow ) {
 
 	foreach ( $item in $script:softwareList.Items ) {
 		$row = $item.Tag
 		if ( -not $row -or $row.Status -cnotin 'Available', 'Current' -or
-			-not $row.PSObject.Properties['PublishedUtc'] -or -not $row.PublishedUtc -or
 			-not $row.PSObject.Properties['AgeText'] -or -not $row.PSObject.Properties['IsRecent'] ) { continue }
 
-		$published = [datetimeoffset]::MinValue
-		if ( -not [datetimeoffset]::TryParse([string]$row.PublishedUtc, [cultureinfo]::InvariantCulture,
-			[Globalization.DateTimeStyles]::AssumeUniversal, [ref]$published) ) { continue }
+		$published = Get-UiSoftwarePublication $row
+		if ( -not $published ) { continue }
 		$age = $Now - $published.UtcDateTime
 		if ( $age -lt [timespan]::Zero ) { continue }
 		$label = Get-AgentsReleaseAgeText $age
@@ -604,7 +635,6 @@ function Sync-UiSoftwareInventory ($Inventory) {
 
 	$list      = $script:softwareList
 	$installed = $Inventory.Installed
-	$index     = 0
 	$updating  = $false
 	$partial   = $Inventory.PSObject.Properties['GuestState'] -and $Inventory.GuestState -ne 'Running'
 	$owner     = if ( $Inventory.PSObject.Properties['GuestOwner'] ) { [string]$Inventory.GuestOwner }
@@ -658,11 +688,7 @@ function Sync-UiSoftwareInventory ($Inventory) {
 				}
 			}
 
-			if ( $present -and $item.ListView -eq $list ) {
-				$index++
-				continue
-			}
-
+			if ( $present -and $item.ListView -eq $list ) { continue }
 			if ( -not $present -and -not $item.ListView ) { continue }
 
 			if ( -not $updating ) {
@@ -671,8 +697,7 @@ function Sync-UiSoftwareInventory ($Inventory) {
 			}
 
 			if ( $present ) {
-				[void]$list.Items.Insert($index, $item)
-				$index++
+				[void]$list.Items.Add($item)
 			} else {
 				$item.Remove()
 
@@ -692,6 +717,7 @@ function Sync-UiSoftwareInventory ($Inventory) {
 			Request-UiSoftwareColumnFit
 		}
 	}
+	if ( $updating -or -not $sameOwner ) { Sort-UiSoftwareList }
 	$script:softwareInventoryMessage = [string]$Inventory.Message
 
 	if ( $partial -and @($list.Items | Where-Object { -not $_.Name.EndsWith(' (Windows)') }).Count ) {
@@ -761,6 +787,7 @@ function Start-UiNextSoftwareInstall {
 	}
 	$script:softwareOutcome = $batch.Results -join [Environment]::NewLine
 	$script:softwareBatch   = $null
+	Sort-UiSoftwareList
 
 	if ( $batch.Installed ) {
 		Start-UiSoftwareCheck
@@ -832,6 +859,59 @@ function Start-UiSoftwareJob {
 	}
 	Start-UiNextSoftwareInstall
 	Update-UiSoftwareExitAction
+}
+
+function Start-UiOpenCodeInstall {
+	if ( $script:softwareJob -or $script:softwareBatch -or $script:softwareConfirming -or (Test-UiSoftwareGuestBusy) ) {
+		throw 'Wait for the current operation to finish, then choose Install again.'
+	}
+	Start-UiSoftwareWorker OpenCodeCheck
+	Set-UiStatus 'Checking OpenCode...' 'Busy'
+	Refresh-UiHomeApps
+	Update-UiSoftwareExitAction
+}
+
+function Complete-UiOpenCodeInstall ($Job, $Report, [string]$Failure) {
+	if ( $Job['DownloadStatus'] ) { $script:statusRow.SetDownloadProgress('') }
+
+	try {
+		if ( $Failure ) { throw $Failure }
+
+		if ( $Job.Action -eq 'OpenCodeCheck' ) {
+			Set-UiStatus ''
+			if ( $script:exitAfterSoftware -or $script:quitting ) { return }
+			if ( $Report.Rows.Count -ne 1 -or $Report.Rows[0].Id -cne 'opencode' ) {
+				throw 'The OpenCode release check returned an unexpected result.'
+			}
+			$entry = $Report.Rows[0]
+			if ( -not (Test-UiInstallableUpdate $entry) ) {
+				throw "Could not verify the OpenCode release. $($entry.Message)"
+			}
+
+			$script:softwareConfirming = $true
+			try {
+				if ( -not (Confirm-UiSoftwareUpdates @($entry) -FirstInstall) ) { return }
+			} finally {
+				$script:softwareConfirming = $false
+			}
+			if ( $script:softwareJob -or $script:softwareBatch -or $Job['QueuedRestriction'] -or (Test-UiSoftwareGuestBusy) ) {
+				throw 'Wait for the current operation to finish, then choose Install again.'
+			}
+			Start-UiSoftwareWorker OpenCodeInstall $entry
+			Set-UiStatus 'Installing OpenCode...' 'Busy'
+		} else {
+			Set-UiStatus 'OpenCode installed.'
+			$script:softwareNextCheckUtc = [datetime]::MinValue
+			Stop-UiAppProbe
+			Start-UiAppCheck
+		}
+	} catch {
+		Set-UiStatus 'OpenCode installation failed.' 'Error'
+		Show-UiError $_.Exception.Message -Failure $_ -Operation 'Install OpenCode'
+	} finally {
+		Refresh-UiHomeApps
+		Set-UiUpdateSelection
+	}
 }
 
 function Update-UiSoftwareJob {
@@ -980,6 +1060,7 @@ function Update-UiSoftwareJob {
 					$item.Checked = $true
 				}
 			}
+			Sort-UiSoftwareList
 			$script:softwareOffersLive = $live
 			$script:softwareCheckAwaitingInventory = ($report.Inventory.GuestState -eq 'Stopped' -and -not $cached) -or
 				($cached -and @($report.Rows | Where-Object { $_.Status -in 'Available', 'Check installation' }).Count -gt 0)
@@ -1015,6 +1096,8 @@ function Update-UiSoftwareJob {
 		Set-UiUpdateSelection
 		# Software may have opened while the shared worker was still occupied.
 		Start-UiSoftwareInventory
+	} elseif ( $job.Action -in 'OpenCodeCheck', 'OpenCodeInstall' ) {
+		Complete-UiOpenCodeInstall $job $report $failure
 	} elseif ( $job.Action -eq 'Install' ) {
 		if ( $job['DownloadStatus'] ) {
 			$script:statusRow.SetDownloadProgress('')
@@ -1095,8 +1178,7 @@ function New-UiSoftwarePage {
 	foreach ( $heading in 'Software', 'Managed version', 'Latest version', 'Update status', 'Location' ) {
 		[void]$list.Columns.Add($heading)
 	}
-	$script:softwareAgentIds = @('codex', 'grok', 'agy', 'grok-build', 'antigravity', 'node', 'bun', 'lighthouse')
-	$entries                 = @($script:config.Software | Sort-Object @{ Expression = { $script:softwareAgentIds -notcontains $_.Name } }, @{ Expression = { $_.Name } })
+	$script:softwareAgentIds = @('codex', 'grok', 'agy', 'grok-build', 'antigravity', 'node', 'bun', 'lighthouse', 'opencode')
 	$lock                    = Import-PowerShellDataFile -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'config\AgentsWSL.Software.lock.psd1')
 	$artifacts               = @{}
 
@@ -1104,6 +1186,8 @@ function New-UiSoftwarePage {
 		$artifacts[$artifact.Id] = $artifact.Url
 	}
 
+	# Home installs OpenCode on demand. It is not a mandatory setup dependency.
+	$entries = @($script:config.Software) + @(@{ Name = 'opencode'; Version = ''; Path = '/usr/local/bin/opencode' })
 	foreach ( $entry in $entries ) {
 		$item      = [AgentsWSL.SoftwareListItem]::new([string]$entry.Name)
 		$item.Name = [string]$entry.Name
@@ -1122,6 +1206,8 @@ function New-UiSoftwarePage {
 			"Setup source: Ubuntu package $package ($($lock.Apt[$package])) from snapshot $($lock.Snapshot)."
 		} elseif ( $artifacts.ContainsKey($item.Name) ) {
 			'Setup source: ' + $artifacts[$item.Name]
+		} elseif ( $item.Name -ceq 'opencode' ) {
+			'Install source: npm @opencode/cli (Linux x64 baseline).'
 		} elseif ( $item.Name -eq 'powershell-command' ) {
 			'Setup creates this command as a link to /usr/bin/pwsh.'
 		} else {
@@ -1135,9 +1221,11 @@ function New-UiSoftwarePage {
 	}
 	$external = [ordered]@{
 		'Claude Code'              = 'In the Linux shell, run claude update.'
+		'OpenCode (external)'      = 'Update OpenCode with the original Linux installer. Upgrading from 1.x may migrate your session data.'
 		'Antigravity (Windows)'    = 'Use the Windows Antigravity updater. The SSH connection also needs a compatible Linux server.'
 		'Grok Build (Windows)'     = 'Use the Windows Grok Build updater.'
 		'VS Code (Windows)'        = 'Use Check for Updates in the Windows VS Code app or the package manager used to install it.'
+		'T3 Code (Windows)'        = 'Use the T3 Code updater in Windows.'
 		'Codex desktop (Windows)'  = 'Update the Windows Codex app through its installer or the Microsoft Store Library.'
 		'Claude desktop (Windows)' = 'Use the Windows Claude desktop updater.'
 	}
@@ -1152,6 +1240,9 @@ function New-UiSoftwarePage {
 
 		if ( $name -eq 'Claude Code' ) {
 			[void]$item.SubItems.Add('claude update')
+			[void]$item.SubItems.Add('Linux')
+		} elseif ( $name -ceq 'OpenCode (external)' ) {
+			[void]$item.SubItems.Add('External installer')
 			[void]$item.SubItems.Add('Linux')
 		} else {
 			[void]$item.SubItems.Add('Windows app updater')
@@ -1173,14 +1264,9 @@ function New-UiSoftwarePage {
 	$script:softwareNote.AutoSize   = $false
 	$script:softwareNote.ScrollBars = 'Vertical'
 	$script:softwareNote.Text       = $script:softwareSummary
-	$script:softwareNote.Anchor     = 'Left,Right'
-	$script:softwareNote.Height     = $script:softwareNote.PreferredHeight + 2 * $script:softwareNote.Font.Height
-	$script:softwareNote.Add_FontChanged({
-		param($sender, $eventArgs)
-		$sender.Height = $sender.PreferredHeight + 2 * $sender.Font.Height
-	})
+	$script:softwareNote.Dock       = 'Top'
 	$script:softwareNote.AccessibleName = 'Software update details'
-	Add-UiLine $page $script:softwareNote
+	Add-UiLine $page ( [AgentsWSL.TextEditorFrame]::new( $script:softwareNote, 3 ) )
 	$script:softwareSizing        = $false
 	$script:softwareFitPending    = $false
 	$script:softwareColumnMetrics = $null

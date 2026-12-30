@@ -12,7 +12,7 @@ function Invoke-UiHomeVisibilityChecks {
 	$previousAvailable           = $script:homeAvailable
 	$previousDesktop             = $script:claudeDesktopState
 	$previousInstall             = $script:claudeCliInstall
-	$previousEnrollment          = $script:claudeEnrollment
+	$previousEnrollment          = $script:desktopEnrollment
 	$syncs                       = $script:testSyncs
 	$script:testVisibilityProbes = 0
 	$script:testVisibilityWrites = 0
@@ -43,7 +43,7 @@ function Invoke-UiHomeVisibilityChecks {
 		$script:homeChecked      = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 		$script:homeAvailable    = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 
-		foreach ( $command in 'bash', 'grok', 'grok-build', 'antigravity', 'claude' ) {
+		foreach ( $command in 'bash', 'grok', 'grok-build', 'antigravity', 'claude', 'opencode' ) {
 			[void]$script:homeChecked.Add($command)
 		}
 		[void]$script:homeAvailable.Add('bash')
@@ -79,9 +79,9 @@ function Invoke-UiHomeVisibilityChecks {
 		}
 		$catalog = @(Get-UiHomeApps)
 		$missing = @($catalog | Where-Object { $_.Missing })
-		$displayOrder = 'antigravity|agy|claude|ssh:claude|codex|grok|grok-build|'
+		$displayOrder = 'antigravity|agy|claude|ssh:claude|codex|grok|grok-build|opencode|ssh:t3|'
 		Assert-Ui ($displayOrder -ceq ((Get-VisibleHomeCommands) -join '|')) 'the default Home view alphabetizes every display name and puts Shell last'
-		Assert-Ui ((($missing.Command | Sort-Object) -join '|') -ceq 'antigravity|claude|grok|grok-build|ssh:claude') 'the catalog marks only confirmed missing apps'
+		Assert-Ui ((($missing.Command | Sort-Object) -join '|') -ceq 'antigravity|claude|grok|grok-build|opencode|ssh:claude|ssh:t3') 'the catalog marks only confirmed missing apps'
 
 		$shellCard                     = $script:form.Controls.Find('LaunchApp_', $true)[0].Parent
 		$script:testShellParentChanges = 0
@@ -122,11 +122,11 @@ function Invoke-UiHomeVisibilityChecks {
 		}
 		$script:claudeDesktopState = 'Missing'
 		$script:claudeCliInstall   = @{ Process = @{ HasExited = $false } }
-		$script:claudeEnrollment   = @{ Process = @{ HasExited = $false } }
+		$script:desktopEnrollment  = @{ Client = 'claude'; Process = @{ HasExited = $false } }
 		Refresh-UiHomeApps
 		$visible = @(Get-VisibleHomeCommands)
 		Assert-Ui ($visible -ccontains 'claude' -and $visible -ccontains 'ssh:claude') 'active installation and SSH setup remain visible'
-		$script:claudeCliInstall = $script:claudeEnrollment = $null
+		$script:claudeCliInstall = $script:desktopEnrollment = $null
 		Refresh-UiHomeApps
 		$toggle.AccessibilityObject.DoDefaultAction()
 		Assert-Ui ($toggle.Checked -and $true -eq (Read-UiConfig).ShowMissingApps -and
@@ -166,7 +166,7 @@ function Invoke-UiHomeVisibilityChecks {
 			Refresh-UiHomeApps
 			$editors = $script:homeSections['IDE over SSH'].Controls |
 				Where-Object { $_ -is [AgentsWSL.HomeActionTile] } | Sort-Object TabIndex
-			Assert-Ui (($editors.AccessibleName -join '|') -ceq 'Antigravity|Claude desktop|Codex desktop|Grok Build|VS Code') 'all SSH editors use alphabetical keyboard order, including a missing app'
+			Assert-Ui (($editors.AccessibleName -join '|') -ceq 'Antigravity|Claude desktop|Codex desktop|Grok Build|T3 Code|VS Code') 'all SSH editors use alphabetical keyboard order, including a missing app'
 		}
 	} finally {
 		if ( $shellCard ) {
@@ -179,7 +179,7 @@ function Invoke-UiHomeVisibilityChecks {
 		$script:config             = $previousConfig
 		$script:claudeDesktopState = $previousDesktop
 		$script:claudeCliInstall   = $previousInstall
-		$script:claudeEnrollment   = $previousEnrollment
+		$script:desktopEnrollment   = $previousEnrollment
 		$script:homeAvailable      = $previousAvailable
 		$script:homeChecked        = $previousChecked
 		Refresh-UiHomeApps

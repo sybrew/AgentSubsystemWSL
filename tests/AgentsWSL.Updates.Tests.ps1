@@ -70,6 +70,45 @@ function Assert-Throws ([scriptblock]$Action, [string]$Message) {
 	Update-UiSoftwareAges ($launch.AddHours(72))
 	Assert ($row.AgeText -ceq '3 days' -and -not $row.IsRecent -and $item.SubItems[3].Text -ceq 'Available (3 days old)' -and
 		$row.Message -ceq 'Published.' -and $row.ReleaseToken -ceq 'fixture') 'A cached release must cross the age threshold locally while retaining its reviewed identity.'
+
+	# Home uses the same reviewed release and worker protocol, even before a Software row exists.
+	$script:softwareAgentIds = @('opencode', 'codex')
+	$script:softwareJob = $null
+	$script:probeStarts = 0
+	$script:confirmed = $false
+	$script:errors = 0
+	function Refresh-UiHomeApps {}
+	function Update-UiSoftwareExitAction {}
+	function Stop-UiAppProbe {}
+	function Start-UiAppCheck { $script:probeStarts++ }
+	function Set-UiUpdateSelection {}
+	function Show-UiError { $script:errors++ }
+	function Confirm-UiSoftwareUpdates ($Entries, [switch]$FirstInstall) {
+		Assert ($FirstInstall -and $Entries[0].Id -ceq 'opencode') 'Unexpected Home installation offer.'
+		return $script:confirmed
+	}
+	$entry = [pscustomobject]@{
+		Id = 'opencode'; Status = 'Available'; Latest = '2.1.0'; AgeText = '1 day'; IsRecent = $true; ReleaseToken = 'd' * 64
+	}
+	$report = @{ Rows = @($entry) }
+	Start-UiOpenCodeInstall
+	Assert ($script:scheduledCalls[-1] -match '-Action OpenCodeCheck$') 'Home installation must check the release first.'
+	Assert-Throws { Start-UiOpenCodeInstall } 'Two Home installs started at once.'
+	$check = $script:softwareJob
+	$script:softwareJob = $null
+	Complete-UiOpenCodeInstall $check $report ''
+	Assert (-not $script:softwareJob -and -not $script:softwareConfirming) 'Canceling the install started a download.'
+	$script:confirmed = $true
+	$entry.Id = 'codex'
+	Complete-UiOpenCodeInstall $check $report ''
+	Assert ($script:errors -eq 1 -and -not $script:softwareJob) 'A different tool was accepted for Home installation.'
+	$entry.Id = 'opencode'
+	Complete-UiOpenCodeInstall $check $report ''
+	Assert ($script:scheduledCalls[-1] -cmatch '-Action OpenCodeInstall -Id opencode -Version 2\.1\.0 -ExpectedRelease d{64} -AllowRecent$') 'Home did not install exactly the reviewed release.'
+	$installJob = $script:softwareJob
+	$script:softwareJob = $null
+	Complete-UiOpenCodeInstall $installJob @{ Rows = @() } ''
+	Assert ($script:errors -eq 1 -and $script:probeStarts -eq 1 -and $script:softwareNextCheckUtc -eq [datetime]::MinValue) 'An OpenCode install must refresh Home and invalidate the Software cache.'
 }
 $temp = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('agentswsl-releases-' + [guid]::NewGuid().ToString('N'))))
 
@@ -128,7 +167,10 @@ function Invoke-WslRoot ($Bash, $RegistrationId, [switch]$ForwardDownloadProgres
 	} elseif ( $spec.Id -ceq 'agy' ) {
 		Assert ($spec.Id -ceq 'agy' -and $spec.Version -ceq '2.0.0' -and $spec.Artifacts.Count -eq 1) 'Installer received the wrong Antigravity assets.'
 		$executable = 'app/antigravity'
-	} elseif ( $spec.Id -cin 'node', 'bun', 'lighthouse' ) {
+	} elseif ( $spec.Id -cin 'node', 'bun', 'lighthouse', 'opencode' ) {
+		if ( $spec.Id -ceq 'opencode' ) {
+			Assert ($spec.FirstInstall -eq ($spec.Version -ceq '2.1.0')) 'An OpenCode update was confused with an initial installation.'
+		}
 		$expected = if ( $spec.Id -ceq 'node' ) { 'e' * 64 } else { 'ab' * 64 }
 		Assert ($spec.Artifacts.Count -eq 1 -and $spec.Artifacts[0].Size -eq 999 -and $spec.Artifacts[0].Hash -ceq $expected) 'Altered runtime download request.'
 		$executable = "app/bin/$($spec.Id)"
@@ -172,12 +214,16 @@ function Get-AgentsReleaseText ($Url) {
 		}
 		'https://registry.npmjs.org/*/latest' {
 			$name = $Url.Split('/')[3].Replace('%2F', '/')
-			$file = $name.Split('/')[-1] + '-99.1.0.tgz'
+			if ( $name -ceq '@opencode/cli' ) {
+				return (@{ name = $name; version = $cliVersion; optionalDependencies = @{ '@opencode/cli-linux-x64-baseline' = $cliPin } } | ConvertTo-Json)
+			}
+			$version = if ( $name -ceq '@opencode/cli-linux-x64-baseline' ) { $cliVersion } else { '99.1.0' }
+			$file = $name.Split('/')[-1] + "-$version.tgz"
 			$dist = @{
 				tarball   = "https://registry.npmjs.org/$name/-/$file"
 				integrity = 'sha512-' + [Convert]::ToBase64String([byte[]](@(171) * 64))
 			}
-			return (@{ name = $name; version = '99.1.0'; dist = $dist } | ConvertTo-Json)
+			return (@{ name = $name; version = $version; dist = $dist } | ConvertTo-Json)
 		}
 		'*openai/codex/releases/latest' {
 			$assets = foreach ( $name in @("codex-npm-$script:v.tgz", "codex-npm-linux-x64-$script:v.tgz") ) {
@@ -258,7 +304,16 @@ try {
 
 		function Get-AgentsOwner ($Config) { @{ Id = $script:inventoryOwner; Token = 'token' } }
 
-		function Get-AgentsInstalledWindowsSoftware { 'VS Code (Windows)' }
+		function Test-AgentsSshEditorAvailable ($App) { $App -ceq 'vscode' }
+		function Test-AgentsDesktopInstalled { return $false }
+		function Get-AgentsNativeAntigravityExecutable { throw 'Fixture missing.' }
+		function Get-AgentsSshEditorExecutable ($App) {
+			if ( $App -ceq 't3' -and $script:t3Installed ) { return 'T3.exe' }
+			throw 'Fixture missing.'
+		}
+		$script:t3Installed = $true
+		Assert (@(Get-AgentsInstalledWindowsSoftware) -ccontains 'T3 Code (Windows)') 'T3 Code was missing from Windows inventory.'
+		$script:t3Installed = $false
 
 		function Test-AgentsWorkerActive { $script:busy }
 
@@ -287,6 +342,7 @@ try {
 		$script:busy         = $false
 		$script:guestRunning = $false
 		$script:probePaths   = @()
+		$script:managedOpenCode = $false
 
 		function Start-AgentsAppProbe ($Commands, $RegistrationId) {
 			Assert ([guid]$RegistrationId -eq [guid]$script:inventoryOwner) 'The inventory targeted a different distro.'
@@ -295,7 +351,11 @@ try {
 			$process | Add-Member ScriptMethod WaitForExit { param($timeout) $true }
 			$process | Add-Member ScriptMethod Dispose { $this.StandardInput.Dispose() }
 			$output = [Threading.Tasks.TaskCompletionSource[string]]::new()
-			$output.SetResult('{"available":["/usr/bin/curl","/usr/local/bin/grok-build","claude"],"profileIssues":{}}')
+			$output.SetResult((@{
+				available = @('/usr/bin/curl', '/usr/local/bin/grok-build', 'claude', 'opencode')
+				profileIssues = @{}
+				managedOpenCode = $script:managedOpenCode
+			} | ConvertTo-Json))
 			return @{ Process = $process; InputTask = [Threading.Tasks.Task]::FromResult($true); Output = $output.Task }
 		}
 		$state = Get-AgentsSoftwareInventory -StartGuest
@@ -304,6 +364,13 @@ try {
 		Assert ($state.Installed -ccontains 'VS Code (Windows)' -and $state.Installed -ccontains 'curl' -and
 			$state.Installed -ccontains 'Claude Code' -and $state.Installed -cnotcontains 'codex' -and
 			$state.Locations['grok-build'] -ceq '/usr/local/bin/grok-build') 'The actual probe response must preserve verified executable paths, including Linux dependencies and externally updated apps.'
+
+		Assert ($script:probePaths -ccontains 'opencode' -and $state.Installed -ccontains 'OpenCode (external)' -and
+			$state.Installed -cnotcontains 'opencode') 'An external OpenCode must never be treated as managed.'
+		$script:managedOpenCode = $true
+		$state = Get-AgentsSoftwareInventory -StartGuest
+		Assert ($state.Installed -ccontains 'opencode' -and $state.Locations['opencode'] -ceq '/usr/local/bin/opencode' -and
+			$state.Installed -cnotcontains 'OpenCode (external)') 'The managed OpenCode CLI must be eligible for version checks.'
 
 		function Start-AgentsAppProbe { throw 'Fixture transport interruption.' }
 		$script:guestRunning = $true
@@ -326,8 +393,8 @@ try {
 	[IO.File]::WriteAllText((Join-Path $temp.FullName 'AgentsWSL.Portable.ps1'), "function Get-AgentsConfigPath { Join-Path `$PSScriptRoot 'fixture.psd1' }")
 	[IO.File]::WriteAllText((Join-Path $temp.FullName 'AgentsWSL.Apply.ps1'), @'
 function Install-AgentsSoftwareUpdate {
-    param($Id,$Version,$ExpectedRelease,[switch]$AllowRecent,[switch]$AllowPublisherTrust)
-    $call = @{Id=$Id; Version=$Version; Token=$ExpectedRelease; Allowed=$AllowRecent.IsPresent; Trusted=$AllowPublisherTrust.IsPresent}
+    param($Id,$Version,$ExpectedRelease,[switch]$AllowRecent,[switch]$AllowPublisherTrust,[switch]$FirstInstall)
+    $call = @{Id=$Id; Version=$Version; Token=$ExpectedRelease; Allowed=$AllowRecent.IsPresent; Trusted=$AllowPublisherTrust.IsPresent; First=$FirstInstall.IsPresent}
     [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'worker-call.json'),($call | ConvertTo-Json -Compress))
 }
 '@)
@@ -360,18 +427,24 @@ function Get-AgentsSoftwareInventory( [switch]$SkipGuest, [switch]$StartGuest ) 
         return @{ Installed = @('codex','curl'); GuestState = [IO.File]::ReadAllText($fixture); Cached = $true; Message = 'Linux offline.' }
     }
     if (-not $StartGuest) { return @{ Installed = @('VS Code (Windows)'); GuestState = 'Stopped'; Cached = $false; Message = 'WSL stopped.' } }
-    return @{ Installed = @('curl','codex','VS Code (Windows)','node','bun','lighthouse'); GuestState = 'Running'; Cached = $false; Message = '' }
+    return @{ Installed = @('curl','codex','VS Code (Windows)','node','bun','lighthouse','opencode','T3 Code (Windows)'); GuestState = 'Running'; Cached = $false; Message = '' }
 }
-function Get-AgentsSoftwareUpdates( [string[]]$Id, [switch]$Offline, [switch]$ReportPublisherPhase ) {
-    $expected = if ($Offline) { 'codex' } else { 'codex,node,bun,lighthouse' }
+function Get-AgentsSoftwareUpdates( [string[]]$Id, [switch]$Offline, [switch]$ReportPublisherPhase, [switch]$FirstInstall ) {
+    if ($FirstInstall -and $Id.Count -eq 1 -and $Id[0] -ceq 'opencode') { return [pscustomobject]@{ Id = 'opencode'; Latest = '2.1.0' } }
+    $expected = if ($Offline) { 'codex' } else { 'codex,node,bun,lighthouse,opencode' }
     if (($Id -join ',') -cne $expected) { throw 'Unexpected release lookup.' }
     if ($ReportPublisherPhase) { [Console]::WriteLine('publishers-only') }
     if ($Offline) { return [pscustomobject]@{ Id = 'codex'; Status = 'Current'; Latest = '4.1.0' } }
     [pscustomobject]@{ Id = 'codex'; Status = 'Unavailable'; Message = 'Publisher unavailable.' }
-    foreach ($tool in $Id[1..3]) { [pscustomobject]@{ Id = $tool; Status = 'Current' } }
+    foreach ($tool in $Id[1..4]) { [pscustomobject]@{ Id = $tool; Status = 'Current' } }
 }
 '@)
 	$workerArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $worker)
+	$initial = (& $engine @workerArgs -Action OpenCodeCheck) | ConvertFrom-Json
+	Assert ($LASTEXITCODE -eq 0 -and $initial.Rows.Count -eq 1 -and $initial.Rows[0].Latest -ceq '2.1.0') 'Home must check only the requested OpenCode release.'
+	$null = & $engine @workerArgs -Action OpenCodeInstall -Id opencode -Version 2.1.0 -ExpectedRelease $token
+	$observed = [IO.File]::ReadAllText((Join-Path $temp.FullName 'worker-call.json')) | ConvertFrom-Json
+	Assert ($LASTEXITCODE -eq 0 -and $observed.First -and $observed.Id -ceq 'opencode' -and $observed.Token -ceq $token) 'Worker lost the reviewed optional installation.'
 	$passive = (& $engine @workerArgs -Action Inventory) | ConvertFrom-Json
 	Assert ($LASTEXITCODE -eq 0 -and $passive.Inventory.GuestState -ceq 'Stopped' -and -not $passive.Rows.Count) 'A passive Software tab visit should neither wake WSL nor query publishers.'
 	$automatic = (& $engine @workerArgs -Action Check -Background) | ConvertFrom-Json
@@ -380,7 +453,7 @@ function Get-AgentsSoftwareUpdates( [string[]]$Id, [switch]$Offline, [switch]$Re
 	Assert ($LASTEXITCODE -eq 0 -and $blocked.Inventory.GuestState -ceq 'Busy' -and $blocked.Message -and -not $blocked.Rows.Count) 'A blocked version check should report the deferral through the worker protocol.'
 	$checked = (& $engine @workerArgs -Action Check) | ConvertFrom-Json
 	Assert ($LASTEXITCODE -eq 0 -and $checked.Inventory.GuestState -ceq 'Running' -and
-		$checked.Inventory.Installed -ccontains 'curl' -and ($checked.Rows.Id -join ',') -ceq 'codex,node,bun,lighthouse' -and
+		$checked.Inventory.Installed -ccontains 'curl' -and ($checked.Rows.Id -join ',') -ceq 'codex,node,bun,lighthouse,opencode' -and
 		$checked.Rows[0].Status -ceq 'Unavailable' -and $checked.Rows[0].Message -ceq 'Publisher unavailable.') 'An explicit click should inventory installed software and preserve the publisher error on its package.'
 	foreach ( $guestState in 'Stopped', 'Unavailable' ) {
 		[IO.File]::WriteAllText((Join-Path $temp.FullName 'offline.txt'), $guestState)
@@ -540,10 +613,39 @@ function Get-AgentsSoftwareUpdates( [string[]]$Id, [switch]$Offline, [switch]$Re
 		Install-AgentsSoftwareUpdate $id $offer.Latest -AllowRecent -AllowPublisherTrust:([bool]$offer.IsPublisherTrustRequired) -ExpectedRelease $offer.ReleaseToken
 		Assert ((Get-AgentsSoftwareUpdates -Id $id).Status -ceq 'Current') 'Linux application activation was not recorded.'
 	}
+	& {
+		$cliVersion = $cliPin = '1.0.0'
+		Assert-Throws { Get-AgentsNpmArtifact opencode } 'Accepted the legacy OpenCode channel.'
+		$cliVersion = '2.1.0'
+		Assert-Throws { Get-AgentsNpmArtifact opencode } 'Accepted mismatching OpenCode CLI and platform package versions.'
+		$cliPin = $cliVersion
+		Assert-Throws { Get-AgentsSoftwareUpdates -Id bun -FirstInstall } 'A setup dependency accepted the optional installation path.'
+		$missing = Get-AgentsSoftwareUpdates -Id opencode
+		Assert ($missing.Status -ceq 'Check installation' -and $missing.Message -notmatch 'when agents starts') 'A foreign launcher offered an update or a misleading retry.'
+		& {
+			function Get-AgentsActiveUpdateTarget { throw 'Offline recovery started WSL.' }
+			Assert ((Get-AgentsSoftwareUpdates -Id opencode -Offline).Current -ceq 'Unverified') 'An offline check tried to recover the OpenCode launcher.'
+		}
+		& {
+			function Get-AgentsActiveUpdateTarget { return '/opt/agentswsl-tools/updates/opencode-2.0.1-' + ('a' * 64) + '/app/bin/opencode' }
+			$recovered = Get-AgentsSoftwareUpdates -Id opencode
+			Assert ($recovered.Current -ceq '2.0.1' -and $recovered.Status -ceq 'Available') 'The managed OpenCode launcher could not recover a lost local receipt.'
+		}
+		$offer = Get-AgentsSoftwareUpdates -Id opencode -FirstInstall
+		Assert ($offer.Status -ceq 'Available' -and $offer.Artifacts[0].Url -ceq 'https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-2.1.0.tgz') 'Incorrect OpenCode CLI package.'
+		Assert-Throws { Install-AgentsSoftwareUpdate opencode $cliVersion -FirstInstall -AllowRecent } 'Unreviewed OpenCode first install accepted.'
+		Install-AgentsSoftwareUpdate opencode $cliVersion -FirstInstall -ExpectedRelease $offer.ReleaseToken -AllowRecent
+		Assert ((Get-AgentsSoftwareUpdates -Id opencode).Status -ceq 'Current') 'OpenCode install receipt not applied.'
+		$cliVersion = $cliPin = '2.1.1'
+		$update = Get-AgentsSoftwareUpdates -Id opencode
+		Assert ($update.Current -ceq '2.1.0' -and $update.Latest -ceq '2.1.1') 'Missing OpenCode update.'
+		Install-AgentsSoftwareUpdate opencode $cliVersion -ExpectedRelease $update.ReleaseToken -AllowRecent
+		Assert ((Get-AgentsSoftwareUpdates -Id opencode).Status -ceq 'Current') 'OpenCode update receipt not applied.'
+	}
 	$script:v = $savedVersion
 	[IO.File]::WriteAllText((Get-AgentsOwnerPath), '{"Id":"other"}')
 	Assert ((Get-AgentsSoftwareUpdates -Id codex).Status -ceq 'Available') 'Unrelated distro inherited the receipt.'
-	Write-Output 'PASS  Eight software feeds, publication age, digest, failure isolation, ownership, recheck and retry.'
+	Write-Output 'PASS  Nine software feeds, optional install, publication age, digest, failure isolation, ownership, recheck and retry.'
 } finally {
 	foreach ( $entry in $temp.GetFiles() ) {
 		$entry.Delete()

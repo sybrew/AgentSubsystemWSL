@@ -13,6 +13,9 @@ $failed                = New-Object System.Collections.Generic.List[string]
 $suites                = @(
 	@{ Name = 'Application icons'; Desktop = $false; File = 'AgentsWSL.Icons.Tests.ps1'; Args = @() }
 	@{ Name = 'About layout'; Desktop = $false; File = 'AgentsWSL.AboutLayout.Tests.ps1'; Args = @() }
+	@{ Name = 'Services layout'; Desktop = $false; File = 'AgentsWSL.ServicesWindow.Tests.ps1'; Args = @() }
+	@{ Name = 'Service requests'; Desktop = $false; File = 'AgentsWSL.Services.Tests.ps1'; Args = @() }
+	@{ Name = 'Exclusions layout'; Desktop = $false; File = 'AgentsWSL.ExclusionsWindow.Tests.ps1'; Args = @() }
 	@{ Name = 'Instructions layout'; Desktop = $false; File = 'AgentsWSL.InstructionsWindow.Tests.ps1'; Args = @() }
 	@{ Name = 'Windows Forms'; Desktop = $true; File = '..\AgentsWSL.ps1'; Args = @('-SelfTest') }
 	@{ Name = 'Tab navigation and paint'; Desktop = $true; File = 'AgentsWSL.TabNavigation.Tests.ps1'; Args = @() }
@@ -61,6 +64,7 @@ $suites                = @(
 	@{ Name = 'Portable package'; Desktop = $false; File = 'AgentsWSL.Portable.Tests.ps1'; Args = @() }
 	@{ Name = 'Installer integrity'; Desktop = $false; File = 'AgentsWSL.Software.Tests.ps1'; Args = @() }
 	@{ Name = 'Software updates'; Desktop = $false; File = 'AgentsWSL.Updates.Tests.ps1'; Args = @() }
+	@{ Name = 'Software list order'; Desktop = $false; File = 'AgentsWSL.SoftwareOrder.Tests.ps1'; Args = @() }
 )
 
 # Only explicitly non-interactive fixtures may run while someone is working.

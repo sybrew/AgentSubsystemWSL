@@ -154,6 +154,81 @@ function Test-EditorRestrictionChanges ( $Parameters, $SettingsFile ) {
 	[IO.File]::WriteAllText( $policy, '@{}' )
 }
 
+function Test-T3LaunchProfile {
+	. (Join-Path $PSScriptRoot '..\app\AgentsWSL.SshKeys.ps1')
+	$programs = [IO.Directory]::CreateDirectory((Join-Path $fixture 'Programs')).FullName
+	$folder   = [IO.Directory]::CreateDirectory((Join-Path $programs 't3code')).FullName
+	$exe      = Join-Path $folder 'T3 Code (Beta).exe'
+	[IO.File]::WriteAllText((Join-Path $folder 't3.exe'), '')
+	$missing = $false
+
+	try {
+		[void](Get-AgentsT3Executable -Roots $programs)
+	} catch { $missing = $_.Exception.Message -like 'Install T3 Code*' }
+	Assert $missing 'The T3 command-line server was mistaken for a Windows desktop client.'
+	[IO.File]::WriteAllText($exe, '')
+	Assert ((Get-AgentsT3Executable -Roots $programs) -ceq $exe) 'The T3 Code installation was not detected.'
+
+	& {
+		function Get-AgentsT3Executable { return $exe }
+		function Assert-AgentsDesktopSshRoute ($SshConfigPath, $App) {
+			Assert ($App -ceq 't3') 'T3 Code was routed as another client.'
+			if ( $SshConfigPath -cne 'fixture' ) { throw 'Fixture rejected route.' }
+		}
+		Assert (Test-AgentsSshEditorAvailable t3) 'T3 Code was missing from desktop availability.'
+		$root = Join-Path $fixture 'editor-t3'
+
+		try {
+			[void](New-AgentsT3StartInfo -SshConfigPath 'invalid')
+			throw 'T3 Code accepted an unverified SSH route.'
+		} catch { if ( $_.Exception.Message -cne 'Fixture rejected route.' ) { throw } }
+		Assert (-not [IO.Directory]::Exists($root)) 'An invalid T3 connection created a profile.'
+
+		$prior = @{}
+
+		try {
+			foreach ( $key in 'T3CODE_HOME', 'T3CODE_TELEMETRY_ENABLED', 'T3CODE_OTLP_HEADERS', 'VITE_DEV_SERVER_URL' ) {
+				$prior[$key] = [Environment]::GetEnvironmentVariable($key)
+				[Environment]::SetEnvironmentVariable($key, 'fixture')
+			}
+			$roaming = $env:APPDATA
+			$info    = New-AgentsT3StartInfo -SshConfigPath 'fixture'
+			$child   = $info.EnvironmentVariables
+			$openSsh = Join-Path ([Environment]::SystemDirectory) 'OpenSSH'
+			Assert ($child['PATH'].StartsWith($openSsh + ';')) 'T3 may use a different SSH client than the one that verified its route.'
+			Assert ($info.FileName -ceq $exe -and -not $info.Arguments -and -not $info.UseShellExecute) 'T3 used a local folder action.'
+			Assert ($child['T3CODE_HOME'] -ceq $root -and $child['APPDATA'] -ceq (Join-Path $root 'Roaming')) 'T3 used a native profile.'
+			Assert ($child['T3CODE_TELEMETRY_ENABLED'] -ceq 'false' -and $child['DO_NOT_TRACK'] -ceq '1') 'T3 inherited telemetry.'
+			Assert ($child['OTEL_SDK_DISABLED'] -ceq 'true' -and $child['T3CODE_OTEL_SDK_DISABLED'] -ceq '1') 'T3 OTLP defaults changed.'
+			Assert (-not $child['T3CODE_OTLP_HEADERS'] -and -not $child['VITE_DEV_SERVER_URL']) 'T3 inherited a custom destination.'
+			Assert ($env:APPDATA -ceq $roaming) 'The parent process changed its application data folder.'
+
+			foreach ( $key in $prior.Keys ) {
+				Assert ([Environment]::GetEnvironmentVariable($key) -ceq 'fixture') "The parent process changed $key."
+			}
+		} finally {
+			foreach ( $key in $prior.Keys ) { [Environment]::SetEnvironmentVariable($key, $prior[$key]) }
+		}
+
+		$settings = Join-Path $root 'userdata\desktop-settings.json'
+		Assert ([IO.File]::ReadAllText($settings) -ceq '{"localEnvironmentEnabled":false}') 'A new T3 profile permits local projects.'
+		$custom = '{"localEnvironmentEnabled":false,"example":1}'
+		[IO.File]::WriteAllText($settings, $custom)
+		[void](New-AgentsT3StartInfo -SshConfigPath 'fixture')
+		Assert ([IO.File]::ReadAllText($settings) -ceq $custom) 'T3 custom settings were replaced.'
+
+		foreach ( $invalid in '{}', 'bad', '{"localEnvironmentEnabled":true}', '{"localEnvironmentEnabled":"false"}' ) {
+			[IO.File]::WriteAllText($settings, $invalid)
+
+			try {
+				[void](New-AgentsT3StartInfo -SshConfigPath 'fixture')
+				throw 'T3 accepted an invalid remote-only profile.'
+			} catch { if ( $_.Exception.Message -notlike 'Turn off Local environment*' ) { throw } }
+			Assert ([IO.File]::ReadAllText($settings) -ceq $invalid) 'Conflicting T3 preferences were overwritten.'
+		}
+	}
+}
+
 function Test-NamedWorkspaceRoutes {
 
 	function Get-AgentsSshConfigPath ($App) { return $App }
@@ -174,6 +249,10 @@ function Test-NamedWorkspaceRoutes {
 		Assert (-not $args.Count) 'Claude received an unsupported file option.'
 		return "$SshConfigPath $RemoteFolder"
 	}
+	function Start-AgentsSshT3 ($SshConfigPath, $RemoteFolder) {
+		Assert (-not $args.Count) 'T3 received an unsupported file option.'
+		return "$SshConfigPath $RemoteFolder"
+	}
 
 	$folder = '/home/agent/Workspaces/Example-0123456789abcdef'
 	foreach ( $id in 'vscode', 'grok-build', 'antigravity' ) {
@@ -182,7 +261,7 @@ function Test-NamedWorkspaceRoutes {
 		$direct = Invoke-AgentsEditorLaunch $id @{} '/work/project.code-workspace'
 		Assert ($direct -ceq "$id /work/project.code-workspace False") "$id confused a folder with a workspace file."
 	}
-	foreach ( $id in 'codex', 'claude' ) {
+	foreach ( $id in 'codex', 'claude', 't3' ) {
 		$workspace = Invoke-AgentsEditorLaunch $id @{} $folder -NamedWorkspace
 		Assert ($workspace -ceq "$id $folder") "$id did not open the linked folder."
 	}
@@ -198,7 +277,7 @@ function Test-EditorWorker ($FixtureRoot) {
 
 	$appDir = [IO.Directory]::CreateDirectory((Join-Path $FixtureRoot 'Portable app\app')).FullName
 
-	foreach ( $module in 'EditorWorker', 'AppLauncher', 'Apply', 'ExclusionBridge', 'Policy', 'Volume', 'Wsl', 'GitPolicy', 'SshKeys', 'Apps' ) {
+	foreach ( $module in 'EditorWorker', 'AppLauncher', 'Apply', 'ExclusionBridge', 'Policy', 'Volume', 'Wsl', 'GitPolicy', 'SshKeys', 'Apps', 'T3' ) {
 		$name = "AgentsWSL.$module.ps1"
 		[IO.File]::Copy((Join-Path $PSScriptRoot "..\app\$name"), (Join-Path $appDir $name))
 	}
@@ -213,10 +292,20 @@ function Test-EditorWorker ($FixtureRoot) {
 	foreach ( $module in 'Software', 'NativeIDE', 'SshCodex' ) {
 		[IO.File]::WriteAllText((Join-Path $appDir "AgentsWSL.$module.ps1"), '')
 	}
+	[IO.File]::WriteAllText((Join-Path $appDir 'AgentsWSL.Workspaces.ps1'), @'
+function Initialize-AgentsDefaultEditor ($Config,$App,$PolicyHash,[switch]$OpenAnyway,$RemoteFolder) {
+    [IO.File]::AppendAllLines((Join-Path $PSScriptRoot 'prepared.txt'),[string[]]@("$App $RemoteFolder"))
+}
+'@)
 	[IO.File]::WriteAllText((Join-Path $appDir 'AgentsWSL.SshEditors.ps1'), @'
 . (Join-Path $PSScriptRoot 'AgentsWSL.Apps.ps1')
+. (Join-Path $PSScriptRoot 'AgentsWSL.T3.ps1')
+function New-AgentsT3StartInfo ($SshConfigPath) {
+    New-AgentsProcessStartInfo -Program (Join-Path $PSHOME 'powershell.exe') -Arguments '-NoProfile -NonInteractive -Command "Write-Output fixture"'
+}
 function Invoke-AgentsEditorLaunch ($App,$Config,$RemoteFolder) {
     $folder = if ($RemoteFolder) { $RemoteFolder } else { Get-AgentsRemoteWorkspace $Config $App }
+    if ($App -eq 't3') { Start-AgentsSshT3 -SshConfigPath 'fixture' -RemoteFolder $folder; return }
     [IO.File]::AppendAllLines((Join-Path $PSScriptRoot 'handoffs.txt'),[string[]]@("$App $folder"))
 }
 '@)
@@ -240,10 +329,10 @@ function Invoke-AgentsEditorLaunch ($App,$Config,$RemoteFolder) {
 
 	function Set-UiLaunchAvailability ($Ready) { Assert $Ready 'Finishing an editor handoff changed folder readiness.' }
 
-	function Check-Handoff ($PolicyHash, [string]$ExpectedError, [switch]$OpenAnyway) {
+	function Check-Handoff ($PolicyHash, [string]$ExpectedError, [switch]$OpenAnyway, [string]$App = 'vscode') {
 
-		$key = 'ssh:vscode'
-		$job = Start-UiEditorWorker 'vscode' $PolicyHash -OpenAnyway:$OpenAnyway
+		$key = 'ssh:' + $App
+		$job = Start-UiEditorWorker $App $PolicyHash -OpenAnyway:$OpenAnyway
 		$script:editorLaunchJobs[$key] = $job
 
 		try {
@@ -317,6 +406,25 @@ function Invoke-AgentsEditorLaunch ($App,$Config,$RemoteFolder) {
 	$launches = [IO.File]::ReadAllLines((Join-Path $appDir 'handoffs.txt'))
 	$expected = 'vscode /work/fixture project', 'vscode /home/agent/Workspace', 'vscode /work/pending-other', 'vscode /work/pending/nested'
 	Assert (($launches -join '|') -ceq ($expected -join '|')) 'The worker opened an unverified workspace or ignored the selected workspace.'
+	$prepared = [IO.File]::ReadAllLines((Join-Path $appDir 'prepared.txt'))
+	Assert (($prepared -join '|') -ceq ($expected -join '|')) 'VS Code prepared permissions for a different folder or a rejected launch.'
+
+	# The Windows client must not see the Linux path as a local argument.
+	# Exercise the real worker response and capture the dialog without showing it.
+	$paths = [Collections.Generic.List[string]]::new()
+	function Show-AgentsT3Connection ($RemoteFolder) { $paths.Add($RemoteFolder) }
+	$request.EditorWorkspaces.t3 = '/work/project ' + [char]0x65e5
+	Save-SandboxConfig $request $settings
+	$t3 = [IO.Directory]::CreateDirectory((Join-Path $appDir 'ssh-t3')).FullName
+
+	foreach ( $name in 'config', 'known_hosts', 'id_ed25519', '.ready' ) {
+		[IO.File]::WriteAllText((Join-Path $t3 $name), 'fixture')
+	}
+	Check-Handoff $requestHash 'The editor SSH connection needs setup' -App t3
+	Assert ($paths.Count -eq 0) 'T3 connection instructions appeared without a registered host.'
+	[IO.File]::WriteAllText((Join-Path $t3 'host.conf'), 'fixture')
+	Check-Handoff $requestHash '' -App t3
+	Assert ($paths.Count -eq 1 -and $paths[0] -ceq $request.EditorWorkspaces.t3) 'T3 lost the selected Linux folder in the worker handoff.'
 }
 $base    = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
 $fixture = Join-Path $base ('agentswsl-editor-' + [guid]::NewGuid().ToString('N'))
@@ -446,9 +554,10 @@ try {
 		}
 		Assert $refused 'Launcher accepted a changed SSH route.'
 	}
+	Test-T3LaunchProfile
 	Test-NamedWorkspaceRoutes
 	Test-EditorWorker $fixture
-	'PASS Native editor identity, resolver, workspace, opt-in restrictions, profile repair, worker handoff, failure reporting and cleanup.'
+	'PASS Native editor identity, T3 remote profile, resolver, workspace, opt-in restrictions, profile repair, worker handoff, failure reporting and cleanup.'
 } finally {
 	foreach ( $name in $inherited.Keys ) {
 		[Environment]::SetEnvironmentVariable($name, $inherited[$name])

@@ -219,7 +219,7 @@ if ( $Repair ) {
 		}
 		. (Join-Path $PSScriptRoot 'app\AgentsWSL.SshKeys.ps1')
 
-		$enrolled = @(foreach ( $app in 'antigravity', 'vscode', 'grok-build', 'codex', 'claude' ) {
+		$enrolled = @(foreach ( $app in 'antigravity', 'vscode', 'grok-build', 'codex', 'claude', 't3' ) {
 			if ( [IO.File]::Exists((Get-AgentsSshConfigPath $app)) ) {
 				$app
 			}

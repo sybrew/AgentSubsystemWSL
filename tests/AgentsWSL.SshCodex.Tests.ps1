@@ -137,10 +137,18 @@ function Invoke-WslRoot ($Bash, $TimeoutSeconds, $RegistrationId) {
 	Register-AgentsDesktopSshAlias $claudeProfile $file claude
 	Assert-AgentsDesktopSshRoute $claudeProfile $file claude
 	Assert-AgentsDesktopSshRoute $profile $file codex
-	$both = [IO.File]::ReadAllText($file)
+	$t3Dir     = $root.CreateSubdirectory('t3').FullName
+	$t3Profile = Join-Path $t3Dir 'config'
+	$t3Block   = $block.Replace('agentswsl-codex', 'agentswsl-t3').Replace('fixture-id', 'fixture-t3-id')
+	[IO.File]::WriteAllText((Join-Path $t3Dir 'host.conf'), $t3Block + "`n", $utf8)
+	[IO.File]::WriteAllText($t3Profile, $t3Block + "`nHost *`n  ProxyCommand never-contact-any-other-host`n", $utf8)
+	Register-AgentsDesktopSshAlias $t3Profile $file t3
+	Assert-AgentsDesktopSshRoute $t3Profile $file t3
+	$allHosts = [IO.File]::ReadAllText($file)
+	Register-AgentsDesktopSshAlias $t3Profile $file t3
 	Register-AgentsDesktopSshAlias $claudeProfile $file claude
 	Register-AgentsDesktopSshAlias $profile $file codex
-	Assert-Codex ([IO.File]::ReadAllText($file) -ceq $both -and $both.EndsWith($personal) -and (Get-TestRoute) -ceq $oldRoute) 'Enrolling both desktop apps affects personal hosts or the existing desktop include.'
+	Assert-Codex ([IO.File]::ReadAllText($file) -ceq $allHosts -and $allHosts.EndsWith($personal) -and (Get-TestRoute) -ceq $oldRoute) 'Enrolling the desktop apps affected personal hosts or an existing include.'
 	[IO.File]::WriteAllText($file, "Host agentswsl-claude`n  User other`n", $utf8)
 	$refused = $false
 
@@ -216,7 +224,7 @@ function Invoke-WslRoot ($Bash, $TimeoutSeconds, $RegistrationId) {
 		$refused = $true
 	}
 	Assert-Codex $refused 'The managed include may only define the Codex host.'
-	'PASS  Codex and Claude desktop SSH routes, missing and incompatible apps, scoped protocol activation, repeat enrollment and personal host preservation.'
+	'PASS  Codex, Claude and T3 desktop SSH routes, missing and incompatible apps, scoped protocol activation, repeat enrollment and personal host preservation.'
 } finally {
 	$parent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
 

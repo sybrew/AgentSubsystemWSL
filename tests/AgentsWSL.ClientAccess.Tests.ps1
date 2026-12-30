@@ -29,6 +29,7 @@ function Set-UiStatus ( $Message ) { $script:notice = $Message }
 function Test-UiProtectionReady { return $true }
 function Test-UiSshEnrolled { return $true }
 function Test-UiNativeAntigravity { return $true }
+function Get-UiT3DesktopState { return 'Installed' }
 function Get-UiClaudeDesktopState { return 'Installed' }
 function Set-UiHomeIcon {}
 function Update-UiExplorerDiscoveryStatus {}
@@ -68,7 +69,7 @@ try {
 	$panel = Add-UiSshClientPermissions $list
 	$list.PerformLayout()
 	$group = $panel.Group
-	if ( $group.Controls.Count -ne 5 -or $panel.Risk.Text -notmatch 'chat history' ) { throw 'Missing client controls or Windows history notice.' }
+	if ( $group.Controls.Count -ne 6 -or -not $group.Controls['AllowSsh_t3'] -or $panel.Risk.Text -notmatch 'chat history' ) { throw 'Missing client controls or Windows history notice.' }
 
 	foreach ( $box in $group.Controls ) {
 		if ( -not $box.Checked -or $box.Right -gt $group.Width -or $box.Bottom -gt $group.Height ) {
@@ -174,7 +175,7 @@ try {
 			throw "Home or tray allowed $name."
 		}
 		Assert-Denied { Get-AgentsSshLaunchConfig @{} -TimeoutSeconds 0 -Client $name }
-		Assert-Denied { Invoke-AgentsExplorerLaunch ('ssh:' + $name) $root }
+		if ( $name -ne 't3' ) { Assert-Denied { Invoke-AgentsExplorerLaunch ('ssh:' + $name) $root } }
 		Set-UiSshClientAccess $name $true
 		Set-UiLaunchAvailability $true
 		if ( -not $tile.Launch.Enabled -or -not $item.Enabled ) { throw "Home or tray kept $name disabled." }
@@ -197,6 +198,8 @@ try {
 		$script:softwareJob = $null
 		$chat = Add-UiCodexChatAccess $list
 		if ( $chat.Box.Enabled -or $chat.Box.CheckState -ne 'Indeterminate' ) { throw 'Missing guest policy appeared verified.' }
+		if ( $chat.Commands.Text -notlike '*blocked*no one-time approval*by ID*Windows chats*' -or
+			$chat.Box.AccessibleDescription -cne $chat.Commands.Text ) { throw 'The Codex control must explain both states and the lack of a one-time exception.' }
 
 		foreach ( $state in 'managed', 'allowed', 'preserved' ) {
 			Write-AgentsAtomicText (Get-AgentsCodexPolicyPath) (@{ Owner = $id; State = $state } | ConvertTo-Json)

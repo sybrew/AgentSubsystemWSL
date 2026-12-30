@@ -341,39 +341,11 @@ namespace AgentsWSL {
 		}
 	}
 
-	// The access selector and Remove action occupy stable columns throughout verification.
-	public sealed class FolderGrid : DataGridView {
-		public event EventHandler<FolderActionEventArgs> AccessChanged;
-		public event EventHandler<FolderActionEventArgs> RemoveRequested;
-		public event Action<string> CopyPathRequested;
-		private readonly ThemeChoiceBox access      = new ThemeChoiceBox();
-		private readonly ContextMenuStrip pathMenu  = new ContextMenuStrip();
-		private readonly ToolStripMenuItem copyItem = new ToolStripMenuItem();
-		private bool darkMode;
-		private int hotRow = -1;
+	// Both tables use the same Windows palette and defer scrolling on hidden tabs.
+	public abstract class WorkspaceGrid : DataGridView {
 		private int pendingFirstRow = -1;
-		private DataGridViewRow editing;
-		private DataGridViewRow pressedSelector;
 
-		public string EditingMount {
-			get { return editing == null ? null : (string)editing.Tag; }
-		}
-
-		public ComboBox AccessEditor {
-			get { return access; }
-		}
-
-		public void SetDarkMode( bool dark ) {
-
-			dark = dark && !SystemInformation.HighContrast;
-
-			if ( darkMode == dark ) return;
-
-			darkMode = dark;
-			ApplyGridColors();
-		}
-
-		private void ApplyGridColors() {
+		protected void ApplyGridPalette( bool darkMode ) {
 
 			Color surface       = darkMode ? AppTheme.Raised : SystemColors.Window;
 			Color header        = darkMode ? AppTheme.Surface : SystemColors.Control;
@@ -399,6 +371,247 @@ namespace AgentsWSL {
 			ColumnHeadersDefaultCellStyle.ForeColor          = text;
 			ColumnHeadersDefaultCellStyle.SelectionBackColor = darkMode ? header : SystemColors.Highlight;
 			ColumnHeadersDefaultCellStyle.SelectionForeColor = darkMode ? text : SystemColors.HighlightText;
+		}
+
+		// A second scale change or a row rebuild can arrive before the folder
+		// tab is shown. Carry the original position through the whole change.
+		public int CaptureScrollPosition() {
+
+			int first = pendingFirstRow >= 0 ? pendingFirstRow : FirstDisplayedScrollingRowIndex;
+			pendingFirstRow = -1;
+
+			return first;
+		}
+
+		public void RestoreScrollPosition( int first ) {
+
+			pendingFirstRow = Math.Min( first, Rows.Count - 1 );
+			ApplyPendingScroll();
+		}
+
+		private void ApplyPendingScroll() {
+
+			// A hidden tab can have rows but no space below its column headers.
+			if ( pendingFirstRow < 0 || !IsHandleCreated || Disposing || IsDisposed || !Visible )
+				return;
+
+			if ( ClientSize.Height <= ColumnHeadersHeight || DisplayedRowCount( false ) == 0 )
+				return;
+
+			// Scrolling can trigger layout again. Consume the request first.
+			int first = pendingFirstRow;
+			pendingFirstRow = -1;
+
+			if ( first != FirstDisplayedScrollingRowIndex )
+				FirstDisplayedScrollingRowIndex = first;
+		}
+
+		protected override void OnVisibleChanged( EventArgs e ) {
+
+			base.OnVisibleChanged( e );
+			ApplyPendingScroll();
+		}
+
+		protected override void OnResize( EventArgs e ) {
+
+			base.OnResize( e );
+			ApplyPendingScroll();
+		}
+	}
+
+	// Keep links in the native grid so keyboard and accessibility clients can
+	// activate the same cell as a mouse user. Unavailable sites are plain text.
+	public sealed class ServiceGrid : WorkspaceGrid {
+		private bool dark;
+		private bool sizing;
+		private DataGridViewLinkCell highlighted;
+
+		public ServiceGrid() {
+
+			AccessibleName        = "Sites by environment";
+			AccessibleDescription = "Select a site with the arrow keys. Press Enter to open its preview.";
+			DoubleBuffered        = true;
+			Dock                  = DockStyle.Fill;
+			ReadOnly              = true;
+			StandardTab           = true;
+			MultiSelect           = false;
+			RowHeadersVisible     = false;
+			AllowUserToResizeColumns = AllowUserToResizeRows = false;
+			AllowUserToAddRows = AllowUserToDeleteRows = false;
+			CellBorderStyle    = DataGridViewCellBorderStyle.None;
+			SelectionMode      = DataGridViewSelectionMode.FullRowSelect;
+			ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize;
+			ColumnHeadersDefaultCellStyle.WrapMode = DataGridViewTriState.False;
+			ClipboardCopyMode = DataGridViewClipboardCopyMode.Disable;
+
+			foreach ( string title in new[] { "Workspace", "Session", "Worker", "Site", "Tables", "Size", "State" } ) {
+				var column = new DataGridViewTextBoxColumn {
+					Name = title, HeaderText = title, SortMode = DataGridViewColumnSortMode.NotSortable
+				};
+
+				if ( title == "Worker" || title == "Tables" || title == "Size" )
+					column.HeaderCell.Style.Alignment = column.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
+				Columns.Add( column );
+			}
+			Columns["Workspace"].HeaderText   = "Environment";
+			Columns["Session"].HeaderText     = "ID";
+			Columns["Worker"].HeaderText      = "Site";
+			Columns["Site"].HeaderText        = "Preview";
+			Columns["Workspace"].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+			Columns["Session"].ToolTipText    = "First eight characters of the environment ID.";
+			Columns["Site"].ToolTipText       = "Open a running HTTP site in your Windows browser.";
+			SetDarkMode( false );
+			FitColumns();
+		}
+
+		private void SetLinkColor( DataGridViewLinkCell link ) {
+
+			if ( link == null || link.DataGridView != this ) return;
+
+			Color normal = dark ? AppTheme.Accent : SystemColors.HotTrack;
+			Color color  = link.Selected ? DefaultCellStyle.SelectionForeColor : normal;
+			link.LinkColor = link.ActiveLinkColor = link.VisitedLinkColor = color;
+		}
+
+		public void SetDarkMode( bool value ) {
+
+			dark = value && !SystemInformation.HighContrast;
+			ApplyGridPalette( dark );
+
+			foreach ( DataGridViewRow row in Rows )
+				SetLinkColor( row.Cells["Site"] as DataGridViewLinkCell );
+		}
+
+		protected override void OnSelectionChanged( EventArgs e ) {
+
+			base.OnSelectionChanged( e );
+			if ( !Columns.Contains( "Site" ) ) return;
+
+			SetLinkColor( highlighted );
+			highlighted = SelectedRows.Count == 0 ? null : SelectedRows[0].Cells["Site"] as DataGridViewLinkCell;
+			SetLinkColor( highlighted );
+		}
+
+		public void SetSite( DataGridViewRow row, string text, bool available ) {
+
+			var cell = row.Cells["Site"];
+
+			if ( available != ( cell is DataGridViewLinkCell ) ) {
+				cell = available
+					? (DataGridViewCell)new DataGridViewLinkCell { TrackVisitedState = false, LinkBehavior = LinkBehavior.AlwaysUnderline }
+					: new DataGridViewTextBoxCell();
+				row.Cells["Site"] = cell;
+			}
+			cell.Value = text;
+			var link = cell as DataGridViewLinkCell;
+
+			if ( row.Selected )
+				highlighted = link;
+			SetLinkColor( link );
+		}
+
+		protected override bool ProcessCmdKey( ref Message message, Keys keys ) {
+
+			if ( keys == Keys.Enter && CurrentRow != null && CurrentRow.Selected ) {
+				var cell = CurrentRow.Cells["Site"] as DataGridViewLinkCell;
+
+				if ( cell != null )
+					OnCellContentClick( new DataGridViewCellEventArgs( cell.ColumnIndex, cell.RowIndex ) );
+
+				return true;
+			}
+
+			return base.ProcessCmdKey( ref message, keys );
+		}
+
+		private int Measure( string text ) {
+			return TextRenderer.MeasureText( text, Font ).Width + Font.Height;
+		}
+
+		private void FitColumns() {
+
+			if ( sizing || Columns.Count != 7 || ClientSize.Width < 1 ) return;
+
+			sizing = true;
+
+			try {
+				int height = Font.Height + Math.Max( 6, Font.Height / 2 );
+				int gap    = Math.Max( 2, Font.Height / 5 );
+				DefaultCellStyle.Padding = ColumnHeadersDefaultCellStyle.Padding = new Padding( gap, 0, gap, 0 );
+
+				if ( RowTemplate.Height != height ) {
+					RowTemplate.Height = height;
+
+					foreach ( DataGridViewRow row in Rows )
+						row.Height = height;
+				}
+
+				int room = ClientSize.Width - VerticalScrollBar.Width;
+				string[] samples = { "", "00000000", "8", "http://127.0.0.1:55555/", "Tables", "888 MiB", "Stopped" };
+
+				for ( int i = 1; i < samples.Length; ++i ) {
+					int width = Math.Max( Measure( samples[i] ), Measure( Columns[i].HeaderText ) ) + gap;
+
+					if ( Columns[i].Width != width )
+						Columns[i].Width = width;
+					room -= width;
+				}
+				// Full environment and database identifiers remain in the details below.
+				Columns["Session"].Visible = room >= Measure( Columns["Workspace"].HeaderText );
+			} finally {
+				sizing = false;
+			}
+		}
+
+		protected override void OnResize( EventArgs e ) {
+
+			base.OnResize( e );
+			FitColumns();
+		}
+
+		protected override void OnFontChanged( EventArgs e ) {
+
+			base.OnFontChanged( e );
+			FitColumns();
+		}
+	}
+
+	// The access selector and Remove action occupy stable columns throughout verification.
+	public sealed class FolderGrid : WorkspaceGrid {
+		public event EventHandler<FolderActionEventArgs> AccessChanged;
+		public event EventHandler<FolderActionEventArgs> RemoveRequested;
+		public event Action<string> CopyPathRequested;
+		private readonly ThemeChoiceBox access      = new ThemeChoiceBox();
+		private readonly ContextMenuStrip pathMenu  = new ContextMenuStrip();
+		private readonly ToolStripMenuItem copyItem = new ToolStripMenuItem();
+		private bool darkMode;
+		private int hotRow = -1;
+		private DataGridViewRow editing;
+		private DataGridViewRow pressedSelector;
+
+		public string EditingMount {
+			get { return editing == null ? null : (string)editing.Tag; }
+		}
+
+		public ComboBox AccessEditor {
+			get { return access; }
+		}
+
+		public void SetDarkMode( bool dark ) {
+
+			dark = dark && !SystemInformation.HighContrast;
+
+			if ( darkMode == dark ) return;
+
+			darkMode = dark;
+			ApplyGridColors();
+		}
+
+		private void ApplyGridColors() {
+
+			ApplyGridPalette( darkMode );
+			Color surface = DefaultCellStyle.BackColor;
+			Color text    = DefaultCellStyle.ForeColor;
 			var flat = darkMode ? FlatStyle.Flat : FlatStyle.Standard;
 			( (DataGridViewButtonColumn)Columns["Remove"] ).FlatStyle      = flat;
 			( (DataGridViewComboBoxColumn)Columns["Requested"] ).FlatStyle = flat;
@@ -706,39 +919,6 @@ namespace AgentsWSL {
 			Columns.Add( column );
 		}
 
-		// A second scale change or a row rebuild can arrive before the folder
-		// tab is shown. Carry the original position through the whole change.
-		public int CaptureScrollPosition() {
-
-			int first = pendingFirstRow >= 0 ? pendingFirstRow : FirstDisplayedScrollingRowIndex;
-			pendingFirstRow = -1;
-
-			return first;
-		}
-
-		public void RestoreScrollPosition( int first ) {
-
-			pendingFirstRow = Math.Min( first, Rows.Count - 1 );
-			ApplyPendingScroll();
-		}
-
-		private void ApplyPendingScroll() {
-
-			// A hidden tab can have rows but no space below its column headers.
-			if ( pendingFirstRow < 0 || !IsHandleCreated || Disposing || IsDisposed || !Visible )
-				return;
-
-			if ( ClientSize.Height <= ColumnHeadersHeight || DisplayedRowCount( false ) == 0 )
-				return;
-
-			// Scrolling can trigger layout again. Consume the request first.
-			int first = pendingFirstRow;
-			pendingFirstRow = -1;
-
-			if ( first != FirstDisplayedScrollingRowIndex )
-				FirstDisplayedScrollingRowIndex = first;
-		}
-
 		public void UpdateMetrics( int dpi ) {
 
 			if ( Columns.Count < 5 ) return;
@@ -1005,16 +1185,9 @@ namespace AgentsWSL {
 			SetEditorBounds();
 		}
 
-		protected override void OnVisibleChanged( EventArgs e ) {
-
-			base.OnVisibleChanged( e );
-			ApplyPendingScroll();
-		}
-
 		protected override void OnResize( EventArgs e ) {
 
 			base.OnResize( e );
-			ApplyPendingScroll();
 			SetEditorBounds();
 		}
 

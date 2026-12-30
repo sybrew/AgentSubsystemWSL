@@ -213,6 +213,20 @@ function Get-AgentsWorkspaceKey ($Workspace) {
 	return $Workspace.Key
 }
 
+function Get-AgentsWriteRoots ($Config) {
+
+	# Launch workers pass the verified configuration, or the previous set
+	# during a live addition. Linux also checks the actual mounted shares.
+	foreach ( $entry in $Config['Folders'] ) {
+		if ( -not $entry -or (Get-ToolField $entry 'Access') -cne 'read-write' ) { continue }
+		$root = Get-ToolField $entry 'Mount'
+		if ( $root -cnotlike '/work/*' -or -not (Test-AgentsLinuxPath $root) ) {
+			throw 'Review the WSL path in Folder access.'
+		}
+		$root
+	}
+}
+
 function Get-AgentsWorkspacePlan ($Config, $Workspace, [switch] $CheckLocation, [switch] $ReadPreferences, [string] $ForApp = 'sync') {
 
 	$folders = foreach ( $member in Get-AgentsWorkspaceMembers $Workspace ) {
@@ -228,6 +242,7 @@ function Get-AgentsWorkspacePlan ($Config, $Workspace, [switch] $CheckLocation, 
 		key          = $Workspace.Key
 		original     = $Workspace.OriginalDigest
 		folders      = @($folders)
+		writeRoots   = @(Get-AgentsWriteRoots $Config)
 		permissions  = Get-AgentsClientPreferences $Config -ReadPreferences:$ReadPreferences -ForApp $ForApp
 	}
 }
@@ -283,19 +298,35 @@ function Set-AgentsDirectTerminalPreferences ($Config, $StartInfo, [string] $Cli
 
 	# Direct terminals have no generated project. Pass a single client's
 	# preferences as data and leave stdin connected to the interactive shell.
-	if ( $Client -cnotin 'codex', 'grok' -or
-		-not $StartInfo.Arguments.EndsWith(" $Client", [StringComparison]::Ordinal) ) {
+	if ( $Client -cnotin 'codex', 'grok', 'agy', 'claude' ) {
+		throw 'Unexpected terminal client.'
+	}
+	$tail = Get-AgentsGuestAppArguments $Client
+	if ( -not $StartInfo.Arguments.EndsWith($tail, [StringComparison]::Ordinal) ) {
 		throw 'Unexpected terminal client.'
 	}
 	$preferences = Get-AgentsClientPreferences $Config -ReadPreferences -ForApp $Client
-	if ( -not $preferences.Count ) { return }
-	$json = $preferences | ConvertTo-Json -Compress -Depth 4
+	$roots = @(Get-AgentsWriteRoots $Config)
+	if ( -not ($preferences.Count -or $roots.Count) ) { return }
+	$json = @{
+		client      = $Client
+		permissions = $preferences
+		writeRoots  = $roots
+	} | ConvertTo-Json -Compress -Depth 5
 	$data = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
-	$prefix = $StartInfo.Arguments.Substring(0, $StartInfo.Arguments.Length - $Client.Length)
-	$StartInfo.Arguments = $prefix + (Get-AgentsWorkspaceHelper) + ' --terminal ' + $data
+	$prefix = $StartInfo.Arguments.Substring(0, $StartInfo.Arguments.Length - $tail.Length)
+	if ( $Client -ceq 'claude' ) {
+		$prefix += ' /usr/bin/env -S "PATH=${HOME}/.local/bin:${PATH}"'
+	}
+	$arguments = $prefix + ' ' + (Get-AgentsWorkspaceHelper) + ' --terminal ' + $data
+	if ( $data.Length -gt 16000 -or $arguments.Length -gt 32000 ) {
+		throw 'Too many shared paths for a single terminal command. Open a named workspace instead.'
+	}
+	$StartInfo.Arguments = $arguments
 }
 
-function Initialize-AgentsDefaultEditor ($Config, [string] $App, [string] $PolicyHash, [switch] $OpenAnyway) {
+function Initialize-AgentsDefaultEditor {
+	param($Config, [string] $App, [string] $PolicyHash, [switch] $OpenAnyway, [string] $RemoteFolder)
 
 	# Only the fixed SSH landing directory is managed. Never write settings
 	# into a user-selected project, even when it is on a writable share.
@@ -303,16 +334,22 @@ function Initialize-AgentsDefaultEditor ($Config, [string] $App, [string] $Polic
 	$plan = @{
 		defaultEditor = $true
 		launcher      = if ( $App -ceq 'codex' ) { 'codex-desktop' } else { $App }
+		writeRoots    = @(Get-AgentsWriteRoots $Config)
 		permissions   = Get-AgentsClientPreferences $Config -ReadPreferences -ForApp $App
 	}
 	[void](Invoke-AgentsWorkspaceHelper $owner $plan)
 
 	$latest = Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)
 	$changed = 'The workspace or folder access changed. Check the selection on Home and try again.'
-	if ( $latest['ActiveWorkspace'] -or (Get-AgentsPolicyHash $latest) -cne $PolicyHash -or
+	if ( (Get-AgentsPolicyHash $latest) -cne $PolicyHash -or
 		(Get-AgentsPermissionRevision $latest) -cne (Get-AgentsPermissionRevision $Config) -or
 		(Get-AgentsOwner $latest).Id -ne $owner.Id ) { throw $changed }
 
+	if ( $App -ceq 'sync' ) {
+		if ( -not (Test-AgentsLaunchPolicy $latest) ) { throw $changed }
+		return
+	}
+	if ( $latest['ActiveWorkspace'] ) { throw $changed }
 	$folder = Get-AgentsRemoteWorkspace $latest $App
 	if ( -not (Test-AgentsLaunchPolicy $latest) ) {
 		if ( -not $OpenAnyway ) { throw $changed }
@@ -320,7 +357,8 @@ function Initialize-AgentsDefaultEditor ($Config, [string] $App, [string] $Polic
 		if ( -not $effective ) { throw $changed }
 		$folder = Get-AgentsAddingWorkspace $latest $effective $App
 	}
-	if ( $folder -cne (Get-AgentsRemoteWorkspace @{} $App) ) { throw $changed }
+	if ( $App -cne 'vscode' ) { $RemoteFolder = Get-AgentsRemoteWorkspace @{} $App }
+	if ( $folder -cne $RemoteFolder ) { throw $changed }
 }
 
 function Initialize-AgentsNamedWorkspace {

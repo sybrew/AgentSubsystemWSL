@@ -15,6 +15,7 @@ IMAGES = (
     '.github/assets/home.png',
     '.github/assets/folder-access.png',
     '.github/assets/inbox.png',
+    '.github/assets/servers.png',
     '.github/assets/wsl-resources.png',
 )
 INPUTS = (
@@ -22,11 +23,14 @@ INPUTS = (
     'app/AgentsWSL.Apps.ps1',
     'app/AgentsWSL.AppLauncher.ps1',
     'app/AgentsWSL.HomeWindow.ps1',
+    'app/AgentsWSL.Services.ps1',
+    'app/AgentsWSL.ServicesWindow.ps1',
     'app/AgentsWSL.WorkspaceDialog.ps1',
     'app/AgentsWSL.Workspaces.ps1',
     'app/AgentsWSL.NativeIDE.ps1',
     'app/AgentsWSL.ResourceWindow.ps1',
     'app/AgentsWSL.SshEditors.ps1',
+    'app/AgentsWSL.T3.ps1',
     'app/AgentsWSL.ExplorerMenu.ps1',
     'app/AgentsWSL.Status.ps1',
     'app/AgentsWSL.UiControls.ps1',
@@ -45,7 +49,7 @@ def verify(record):
     images = re.findall(r'!\[[^\]\n]+\]\(([^)\n]+\.png)\)', (ROOT / 'README.md').read_text('utf-8'))
 
     if sorted(images) != sorted(IMAGES):
-        raise SystemExit('README.md must embed the Home, Folder access, Inbox and WSL resources example images.')
+        raise SystemExit('README.md must embed the Home, Folder access, Inbox, Servers and WSL resources example images.')
 
     rows = []
 

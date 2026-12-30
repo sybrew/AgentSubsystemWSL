@@ -151,12 +151,17 @@ sandbox_workspace_write.network_access = false
 
 	Set-PermissionFixture '.grok\sandbox.toml' ( $grok + [Environment]::NewLine + 'deny = ["**/*.example"]' )
 
+	foreach ( $source in 'sandbox_mode = "read-only"', $codex.Replace( 'extends = '':workspace''', 'extends = '':read-only''' ) ) {
+		Set-PermissionFixture '.codex\config.toml' $source
+		$readOnly = (Read-PermissionFixture).codex
+		Assert-Permission ( $readOnly.preset -ceq ':read-only' -and -not $readOnly.ContainsKey('network') ) 'A read-only profile lost its restriction.'
+	}
+
 	$unsafe = @(
 		'approval_policy = "never"'
 		'default_permissions = ":danger-full-access"'
 		'sandbox_mode = "workspace-write"'
 		('sandbox_mode = "read-only"' + [Environment]::NewLine + $codex)
-		$codex.Replace( 'extends = '':workspace''', 'extends = '':read-only''' )
 		$codex.Replace( 'network.enabled = true', 'network.enabled = true # invalid duplicate' + [Environment]::NewLine + 'network.enabled = false' )
 		$codex.Replace( 'network.enabled = true', 'network.enabled = true' + [Environment]::NewLine + 'network.domains."example.invalid" = "deny"' )
 		$codex.Replace( 'network.enabled = true', 'network.enabled = true' + [Environment]::NewLine + 'filesystem."/private" = "deny"' )

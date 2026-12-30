@@ -287,7 +287,7 @@ function Invoke-AgentsExplorerLaunch( [string] $App, [string] $Folder ) {
 	$script:WorkPrefix = '/work'
 	$ssh = $App -cin @( 'ssh:antigravity', 'ssh:codex', 'ssh:claude', 'ssh:grok-build', 'ssh:vscode' )
 
-	if ( -not $ssh -and $App -cnotin @( 'grok', 'codex', 'agy', 'claude', 'bash' ) ) {
+	if ( -not $ssh -and $App -cnotin @( 'grok', 'codex', 'agy', 'claude', 'opencode', 'bash' ) ) {
 		throw 'Unknown Explorer command. Open Home to review the folder menu.'
 	}
 	$path          = Get-AgentsConfigPath
@@ -400,6 +400,23 @@ function Invoke-AgentsExplorerLaunch( [string] $App, [string] $Folder ) {
 	if ( $deferred ) { Open-AgentsDeferredExplorerFolder $App $Folder $deferred $owner }
 }
 
+function Get-AgentsExplorerHandoff( [string] $App, [string] $Folder, [string] $FolderPath, [string] $Hash, [guid] $Owner ) {
+
+	$requested = Import-PowerShellDataFile -LiteralPath ( Get-AgentsConfigPath )
+	$config = Get-AgentsVerifiedLaunchConfig $requested
+
+	if ( ( Test-AgentsWorkerActive ) -or -not $config -or
+		( Get-AgentsPolicyHash $config ) -cne $Hash -or [guid]( Get-AgentsOwner $config ).Id -ne $Owner -or
+		( Get-AgentsExplorerWorkspace $config $Folder ) -cne $FolderPath ) {
+		throw 'Folder access changed while the app was opening. Try the folder menu again.'
+	}
+
+	if ( $App.StartsWith( 'ssh:', [StringComparison]::Ordinal ) ) {
+		Assert-AgentsSshAllowed $requested $App.Substring( 4 )
+	}
+	return $config
+}
+
 function Invoke-AgentsExplorerApp( [string] $App, [string] $Folder, [string] $FolderPath, $Config, [guid] $Owner ) {
 
 	$hash = Get-AgentsPolicyHash $Config
@@ -423,17 +440,22 @@ function Invoke-AgentsExplorerApp( [string] $App, [string] $Folder, [string] $Fo
 	}
 
 	# A cold boot can take time. Recheck the selection, owner and policy at handoff.
-	$requested = Import-PowerShellDataFile -LiteralPath ( Get-AgentsConfigPath )
-	$config = Get-AgentsVerifiedLaunchConfig $requested
-
-	if ( ( Test-AgentsWorkerActive ) -or -not $config -or
-		( Get-AgentsPolicyHash $config ) -cne $hash -or [guid]( Get-AgentsOwner $config ).Id -ne $owner -or
-		( Get-AgentsExplorerWorkspace $config $Folder ) -cne $folderPath ) {
-		throw 'Folder access changed while the app was opening. Try the folder menu again.'
+	$config = Get-AgentsExplorerHandoff $App $Folder $FolderPath $hash $Owner
+	if ( $App -ceq 'ssh:vscode' ) {
+		# Explorer can be the first launch, with no tray running. VS Code
+		# stores these settings on the remote host, outside the selected folder.
+		. ( Join-Path $PSScriptRoot 'AgentsWSL.Workspaces.ps1' )
+		$plan = @{
+			defaultEditor = $true
+			launcher      = 'vscode'
+			writeRoots    = @( Get-AgentsWriteRoots $config )
+			permissions   = @{}
+		}
+		[void]( Invoke-AgentsWorkspaceHelper ( Get-AgentsOwner $config ) $plan )
+		$config = Get-AgentsExplorerHandoff $App $Folder $FolderPath $hash $Owner
 	}
 
 	if ( $ssh ) {
-		Assert-AgentsSshAllowed $requested $App.Substring( 4 )
 		Invoke-AgentsEditorLaunch $App.Substring( 4 ) $config $folderPath
 		return
 	}

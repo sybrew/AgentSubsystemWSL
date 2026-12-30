@@ -117,6 +117,8 @@ function Test-UiSshEnrolled ( $App ) { return $App -in 'grok-build','codex','vsc
 
 function Test-UiNativeAntigravity { return $true }
 
+function Get-UiT3DesktopState { return 'Missing' }
+
 function Get-UiClaudeDesktopState { return 'Missing' }
 
 function Get-UiHostMemoryBytes { return 16GB }
@@ -161,12 +163,56 @@ function Test-UiProtectionReady { return $true }
 
 function Start-UiSoftwareInventory {}
 
+# Never read live environments or open a connection while capturing examples.
+function New-UiServiceReader { throw 'README images must use example servers.' }
+
+function Set-ReadmeServers {
+
+	$session = '0123456789abcdef'
+	$sites   = foreach ( $number in 1, 2 ) {
+		@{
+			Workspace = 'WordPress comparison'
+			Session   = $session
+			Worker    = $number
+			State     = 'Running'
+			Site      = "/home/agent/.local/share/agentswsl/services/$session/$number/site"
+			Url       = "http://127.0.0.1:$( 41000 + $number )/"
+			Database  = "agents${session}w$number"
+			Tables    = 12
+			Bytes     = ( 2MB + $number * 256KB )
+			Mysql     = $true
+			Php       = $true
+			Http      = $true
+			Redis     = $false
+			Keep      = $true
+		}
+	}
+	Set-UiServicesView -Rows $sites -Tools @( 'mysql', 'php', 'nginx', 'phpmyadmin' ) -ServersEnabled $true -SelectSession $session
+
+	$view = $script:servicesView
+
+	if ( $view.List.Rows.Count -ne $sites.Count -or $view.Path.Text -cne $sites[0].Site -or
+		$view.Database.Text -cne $sites[0].Database -or -not $view.Inspect.Enabled ) {
+		throw 'The Servers page does not match the example environment.'
+	}
+
+	foreach ( $item in $view.List.Rows ) {
+		$site = $sites[$item.Index]
+
+		if ( $item.Tag -ne $site -or $item.Cells['Site'].Value -cne $site.Url -or
+			$item.Cells['Site'] -isnot [Windows.Forms.DataGridViewLinkCell] ) {
+			throw 'Unexpected site on the Servers page.'
+		}
+	}
+}
+
 function Get-UiThemeMode { return 'Dark' }
 
 $pages = [ordered]@{
 	'Home'          = 'home.png'
 	'Folder access' = 'folder-access.png'
 	'Inbox'         = 'inbox.png'
+	'Servers'       = 'servers.png'
 	'WSL resources' = 'wsl-resources.png'
 }
 $script:config              = Import-PowerShellDataFile -LiteralPath ( Join-Path $root 'config/sandbox.psd1' )
@@ -186,7 +232,7 @@ $script:mountBusy       = $false
 $script:protectionState = 'Ready'
 $script:uiFont          = [Drawing.Font]::new( 'Segoe UI', 9 )
 
-foreach ( $command in 'grok','codex','agy','bash','claude' ) {
+foreach ( $command in 'grok','codex','agy','bash','claude','opencode' ) {
 	[void] $script:homeChecked.Add( $command )
 
 	if ( $command -ne 'claude' ) {
@@ -235,7 +281,15 @@ try {
 			throw "Could not render $($entry.Key)."
 		}
 
-		if ( $entry.Key -eq 'WSL resources' ) {
+		if ( $entry.Key -eq 'Servers' ) {
+			Set-ReadmeServers
+			[Windows.Forms.Application]::DoEvents()
+			foreach ( $field in 'Database', 'Detail', 'Storage' ) {
+				if ( $script:servicesView[$field].Left -ne $script:servicesView.Path.Left ) {
+					throw "Misaligned Servers detail ($field) in the example window."
+				}
+			}
+		} elseif ( $entry.Key -eq 'WSL resources' ) {
 			$script:form.ClientSize = [Drawing.Size]::new( [int]( 840 * $scale ), [int]( 630 * $scale ) )
 			$samples = @( Get-ReadmeResourceSamples )
 			Update-UiResourceCharts @{ Now = 60; State = 'Running'; Samples = $samples }

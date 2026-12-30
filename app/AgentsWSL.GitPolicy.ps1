@@ -7,7 +7,7 @@ function Get-AgentsInstructionPath ([string] $ConfigPath = (Get-AgentsConfigPath
 }
 
 function Get-AgentsDefaultInstruction {
-	param([ValidateSet('Dependency', 'Git')][string] $Name)
+	param([ValidateSet('Dependency', 'Git', 'Services')][string] $Name)
 
 	$path = Join-Path (Split-Path -Parent $PSScriptRoot) 'config\instructions.json'
 	$defaults = [IO.File]::ReadAllText($path) | ConvertFrom-Json -ErrorAction Stop
@@ -18,13 +18,16 @@ function Get-AgentsDefaultInstruction {
 function ConvertTo-AgentsInstructionSettingsJson ($Settings) {
 
 	$record = [ordered]@{}
+	$Settings = $Settings.Clone()
+	if ( -not $Settings.ContainsKey('ServicesEnabled') ) { $Settings.ServicesEnabled = $true }
+	if ( -not $Settings.ContainsKey('ServicesText') ) { $Settings.ServicesText = '' }
 
-	foreach ( $field in 'DependencyEnabled', 'GitEnabled' ) {
+	foreach ( $field in 'DependencyEnabled', 'GitEnabled', 'ServicesEnabled' ) {
 		if ( $Settings[$field] -isnot [bool] ) { throw 'Expected an on or off choice for each instruction.' }
 		$record[$field] = $Settings[$field]
 	}
 
-	foreach ( $name in 'Dependency', 'Git', 'Custom' ) {
+	foreach ( $name in 'Dependency', 'Git', 'Services', 'Custom' ) {
 		$field = $name + 'Text'
 		$value = $Settings[$field]
 
@@ -51,7 +54,11 @@ function ConvertFrom-AgentsInstructionSettingsJson ([string] $Json) {
 
 	try {
 		$data = ConvertFrom-Json -InputObject $Json -ErrorAction Stop
-		$settings = @{}
+		$settings = @{ ServicesEnabled = $true; ServicesText = '' }
+
+		foreach ( $field in 'ServicesEnabled', 'ServicesText' ) {
+			if ( $data.PSObject.Properties[$field] ) { $settings[$field] = $data.$field }
+		}
 
 		foreach ( $field in 'DependencyEnabled', 'GitEnabled', 'DependencyText', 'GitText', 'CustomText' ) {
 			$settings[$field] = $data.$field
@@ -75,7 +82,7 @@ function Get-AgentsInstructionSettings ([string] $ConfigPath = (Get-AgentsConfig
 
 	# Keep existing Markdown intact until the operator explicitly saves a draft.
 	$legacy = [IO.Path]::ChangeExtension($path, 'md')
-	$settings = @{ DependencyEnabled = $true; GitEnabled = $true; DependencyText = ''; GitText = ''; CustomText = '' }
+	$settings = @{ DependencyEnabled = $true; GitEnabled = $true; ServicesEnabled = $true; ServicesText = ''; DependencyText = ''; GitText = ''; CustomText = '' }
 
 	if ( [IO.File]::Exists($legacy) ) {
 		$settings.CustomText = [IO.File]::ReadAllText($legacy, $utf8)
@@ -86,9 +93,9 @@ function Get-AgentsInstructionSettings ([string] $ConfigPath = (Get-AgentsConfig
 
 function Get-AgentsInstructionPayload ($Settings = (Get-AgentsInstructionSettings), [string] $WorkspaceDescription) {
 
-	$document = @{ custom = $Settings.CustomText; dependency = ''; git = '' }
+	$document = @{ custom = $Settings.CustomText; dependency = ''; git = ''; services = '' }
 
-	foreach ( $name in 'Dependency', 'Git' ) {
+	foreach ( $name in 'Dependency', 'Git', 'Services' ) {
 		if ( $Settings[$name + 'Enabled'] ) {
 			$text = $Settings[$name + 'Text']
 			if ( [string]::IsNullOrWhiteSpace($text) ) { $text = Get-AgentsDefaultInstruction $name }

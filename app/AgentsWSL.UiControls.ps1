@@ -84,6 +84,48 @@ function New-UiIcon ( $Owner, [string] $Mode ) {
 	return $icon
 }
 
+# Named actions on the left. Keep the two utility groups and switch
+# together on the right, wrapping them as a unit on narrower windows.
+function New-UiCommandToolbar ( [string] $Name ) {
+
+	$bar             = [AgentsWSL.CommandToolbar]::new()
+	$bar.Name        = $Name
+	$bar.ColumnCount = 4
+	$bar.RowCount    = 2
+	$bar.AutoSize    = $true
+	$bar.Dock        = 'Fill'
+	[void] $bar.RowStyles.Add( [Windows.Forms.RowStyle]::new( 'AutoSize' ) )
+	[void] $bar.RowStyles.Add( [Windows.Forms.RowStyle]::new( 'AutoSize' ) )
+	[void] $bar.ColumnStyles.Add( [Windows.Forms.ColumnStyle]::new( 'Percent', 100 ) )
+	[void] $bar.ColumnStyles.Add( [Windows.Forms.ColumnStyle]::new( 'AutoSize' ) )
+	[void] $bar.ColumnStyles.Add( [Windows.Forms.ColumnStyle]::new( 'AutoSize' ) )
+	[void] $bar.ColumnStyles.Add( [Windows.Forms.ColumnStyle]::new( 'AutoSize' ) )
+
+	return $bar
+}
+
+function Register-UiButtonMenu ( $Button, $Menu ) {
+
+	$Button.ContextMenuStrip = $Menu
+	$Button.Add_Click({
+		param( $sender, $eventArgs )
+		$origin = [Drawing.Point]::new( $sender.Width, $sender.Height )
+		$sender.ContextMenuStrip.Show( $sender, $origin, 'BelowLeft' )
+	})
+	$Button.Add_PreviewKeyDown({
+		param( $sender, $eventArgs )
+		if ( $eventArgs.KeyCode -eq 'Down' ) { $eventArgs.IsInputKey = $true }
+	})
+	$Button.Add_KeyDown({
+		param( $sender, $eventArgs )
+		if ( $eventArgs.KeyCode -eq 'Down' ) {
+			$eventArgs.SuppressKeyPress = $true
+			$sender.PerformClick()
+		}
+	})
+	$Button.Add_Disposed({ $Menu.Dispose() }.GetNewClosure())
+}
+
 function New-UiButton {
 	param([string] $Text, [string] $Name)
 
@@ -204,20 +246,34 @@ function Set-UiSettingsLayout ( $Dialog, [Drawing.Rectangle] $WorkingArea ) {
 		$Dialog.Width = $width
 		$list.MinimumSize = [Drawing.Size]::Empty
 
-		if ( $editor ) {
-			$editor.MinimumSize = [Drawing.Size]::new( 0, $editor.PreferredHeight + 4 * $line )
-			$editor.Height = $editor.MinimumSize.Height
+		# Native single-line inputs keep their old row height when a monitor
+		# scales down. Measure the current font before sizing the dialog.
+		foreach ( $field in $state['SingleLineFields'] ) {
+			$row          = $list.RowStyles[$list.GetRow( $field )]
+			$row.SizeType = 'Absolute'
+			$row.Height   = $field.PreferredHeight + $field.Margin.Vertical
+		}
 
-			foreach ( $rule in $state.Rules ) {
-				$rule.Editor.Height = $rule.Editor.PreferredHeight + 4 * $line
-			}
-		} else {
+		if ( $state['Feedback'] -and -not $state['EditorFrame'] ) {
 			Set-UiRestrictionStatusSize $state
 		}
+		$extra = if ( $editor ) { 2 * $line } else { 0 }
+
+		if ( $state['EditorFrame'] ) {
+			# Keep the editor usable at minimum width. The body only needs a
+			# second scrollbar if the monitor cannot fit even five text lines.
+			$panel = $state.EditorFrame
+			$panel.MinimumSize = [Drawing.Size]::new( 0, $panel.PreferredHeight )
+			$narrow = [Drawing.Size]::new( $minWidth - $outer, 0 )
+			$minimum = $fixed + $list.GetPreferredSize( $narrow ).Height
+			$list.Parent.AutoScroll = $minimum -gt $WorkingArea.Height
+			$Dialog.MinimumSize = [Drawing.Size]::new( $Dialog.MinimumSize.Width, [Math]::Min( $WorkingArea.Height, $minimum ) )
+			$extra = 10 * $line
+		}
+
 		$height = if ( $state.Resized ) {
 			$Dialog.Height
 		} else {
-			$extra = if ( $editor ) { 2 * $line } else { 0 }
 			$fixed + $list.GetPreferredSize( $space ).Height + $extra
 		}
 		$Dialog.Height = [Math]::Min( $WorkingArea.Height, $height )
@@ -229,6 +285,27 @@ function Set-UiSettingsLayout ( $Dialog, [Drawing.Rectangle] $WorkingArea ) {
 	$list.MinimumSize = [Drawing.Size]::new( 0, $list.Parent.ClientSize.Height )
 }
 
+function Set-UiDialogTheme ( $Dialog, [bool] $Dark ) {
+
+	$Dialog.DarkTitleBar = $Dark
+	[AgentsWSL.AppTheme]::Apply( $Dialog, $Dark )
+	$state = $Dialog.Tag
+	if ( $state -isnot [hashtable] -or -not $state['FitSettings'] ) { return }
+
+	if ( -not [Windows.Forms.SystemInformation]::HighContrast ) {
+		$tone = if ( $Dark ) { 199 } else { 77 }
+
+		foreach ( $label in $state['Descriptions'] ) {
+			$label.ForeColor = [Drawing.Color]::FromArgb( $tone, $tone, $tone )
+		}
+	}
+
+	# Flat and standard buttons have different preferred heights.
+	if ( $Dialog.Visible -and -not $state.Fitting ) {
+		& $state.FitSettings $Dialog
+	}
+}
+
 function Register-UiSettingsLayout ( $Dialog ) {
 
 	$viewport = $Dialog.Tag.List.Parent
@@ -236,6 +313,7 @@ function Register-UiSettingsLayout ( $Dialog ) {
 		param( $owner, $eventArgs )
 		Set-UiSettingsLayout $owner ( [Windows.Forms.Screen]::GetWorkingArea( $owner ) )
 	}
+	$Dialog.Tag.FitSettings = $fit
 	$Dialog.Add_Load( $fit )
 	$Dialog.Add_MonitorMetricsChanging({ param( $owner, $eventArgs ) $owner.Tag.Fitting = $true })
 	$Dialog.Add_MonitorMetricsChanged( $fit )

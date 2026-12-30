@@ -121,7 +121,7 @@ function Add-UiAgentPermissions ( $List ) {
 	$title.Text   = 'Agent permissions'
 	$title.Margin = [Windows.Forms.Padding]::new( 0, 24, 0, 4 )
 	Add-UiLine $List $title
-	$scope        = New-UiLabel 'Applies to all workspaces. Linked projects follow Folder access.'
+	$scope        = New-UiLabel 'All workspaces use the permissions in Folder access.'
 	$scope.Name   = 'PermissionScope'
 	$scope.Dock   = 'Top'
 	$scope.Margin = [Windows.Forms.Padding]::new( 0, 0, 0, 12 )
@@ -225,7 +225,7 @@ function Update-UiCodexChatAccess ( $Chat, [bool] $Busy ) {
 function Add-UiCodexChatAccess ( $List ) {
 
 	$row = New-UiRestrictionRow 'AllowCodexReads' 'Allow Codex to read other chats' '' (
-		'Allow reads by ID across workspaces, including Windows chats, without asking each time.'
+		'When off, reads are blocked. There is no one-time approval. When on, Codex can read chats by ID across workspaces, including Windows chats.'
 	)
 	$row.Margin = [Windows.Forms.Padding]::new( 0, 16, 0, 0 )
 	Add-UiLine $List $row
@@ -257,7 +257,8 @@ function Update-UiRestrictionsDialog {
 	$state  = $script:restrictionsDialog.Tag
 	$action = if ( $script:softwareJob ) { $script:softwareJob.Action }
 	$queued = $script:softwareJob -and $script:softwareJob['QueuedRestriction']
-	$busy   = $queued -or $action -in 'Install', 'GitOn', 'GitOff', 'GitStatus', 'Instructions', 'AllowCodexReads', 'BlockCodexReads' -or
+	$busy   = $queued -or $action -in 'Install', 'OpenCodeCheck', 'OpenCodeInstall',
+		'GitOn', 'GitOff', 'GitStatus', 'Instructions', 'AllowCodexReads', 'BlockCodexReads' -or
 		$script:softwareBatch -or (Test-UiSoftwareGuestBusy)
 
 	if ( $state.NeedsRead -and -not $busy -and -not $action ) {

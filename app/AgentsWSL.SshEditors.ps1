@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 . (Join-Path $PSScriptRoot 'AgentsWSL.Apps.ps1')
+. (Join-Path $PSScriptRoot 'AgentsWSL.T3.ps1')
 
 function Invoke-AgentsEditorLaunch ($App, $Config, [string] $RemoteFolder, [switch] $NamedWorkspace) {
 
@@ -24,6 +25,9 @@ function Invoke-AgentsEditorLaunch ($App, $Config, [string] $RemoteFolder, [swit
 		'claude' {
 			Start-AgentsSshClaude -SshConfigPath $connection -RemoteFolder $folder
 		}
+		't3' {
+			Start-AgentsSshT3 -SshConfigPath $connection -RemoteFolder $folder
+		}
 		default {
 			Start-AgentsSshEditor -App $App -SshConfigPath $connection -RemoteFolder $folder -NamedWorkspace:$NamedWorkspace
 		}
@@ -43,7 +47,9 @@ function Get-AgentsSshEditorDefinition {
 }
 
 function Get-AgentsSshEditorExecutable {
-	param([Parameter(Mandatory)][ValidateSet('vscode', 'grok-build')][string]$App)
+	param([Parameter(Mandatory)][ValidateSet('vscode', 'grok-build', 't3')][string]$App)
+
+	if ( $App -eq 't3' ) { return Get-AgentsT3Executable }
 
 	$definition = Get-AgentsSshEditorDefinition $App
 
@@ -58,7 +64,7 @@ function Get-AgentsSshEditorExecutable {
 }
 
 function Test-AgentsSshEditorAvailable {
-	param([Parameter(Mandatory)][ValidateSet('vscode', 'grok-build')][string]$App)
+	param([Parameter(Mandatory)][ValidateSet('vscode', 'grok-build', 't3')][string]$App)
 	try {
 		[void](Get-AgentsSshEditorExecutable $App)
 		return $true

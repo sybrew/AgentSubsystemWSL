@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 # Private stdout protocol used by Software and Restrictions. All network and guest I/O happens off the UI thread.
-param([ValidateSet('Inventory', 'Check', 'Install', 'GitOn', 'GitOff', 'GitStatus', 'Instructions', 'AllowCodexReads', 'BlockCodexReads')]
+param([ValidateSet('Inventory', 'Check', 'Install', 'OpenCodeCheck', 'OpenCodeInstall', 'GitOn', 'GitOff', 'GitStatus', 'Instructions', 'AllowCodexReads', 'BlockCodexReads')]
 	  [string] $Action = 'Check', [string] $Id, [string] $Version,
 	  [string] $ExpectedRelease, [switch] $AllowRecent, [switch] $AllowPublisherTrust, [switch] $SkipGuest, [switch] $Background)
 $ErrorActionPreference = 'Stop'
@@ -27,9 +27,13 @@ try {
 		$bytes = [Convert]::FromBase64String($line)
 		Set-AgentsInstructionSettings ([Text.UTF8Encoding]::new($false, $true).GetString($bytes))
 		$result = @{ Message = 'Agent instructions saved.'; Rows = @() }
-	} elseif ( $Action -eq 'Install' ) {
-		Install-AgentsSoftwareUpdate -Id $Id -Version $Version -ExpectedRelease $ExpectedRelease -AllowRecent:$AllowRecent -AllowPublisherTrust:$AllowPublisherTrust -ReportProgress 6>$null
-		$result = @{ Message = "Updated $Id to $Version."; Rows = @() }
+	} elseif ( $Action -eq 'OpenCodeCheck' ) {
+		$result = @{ Message = 'Checked OpenCode.'; Rows = @(Get-AgentsSoftwareUpdates -Id opencode -FirstInstall 6>$null) }
+	} elseif ( $Action -in 'Install', 'OpenCodeInstall' ) {
+		$first = $Action -eq 'OpenCodeInstall'
+		Install-AgentsSoftwareUpdate -Id $Id -Version $Version -ExpectedRelease $ExpectedRelease -AllowRecent:$AllowRecent -AllowPublisherTrust:$AllowPublisherTrust -FirstInstall:$first -ReportProgress 6>$null
+		$message = if ( $first ) { "Installed OpenCode $Version." } else { "Updated $Id to $Version." }
+		$result = @{ Message = $message; Rows = @() }
 	} else {
 		foreach ( $module in 'NativeIDE', 'SshEditors', 'AppLauncher', 'Telemetry', 'WorkspacePower' ) {
 			. (Join-Path $PSScriptRoot ("AgentsWSL.$module.ps1"))
@@ -49,7 +53,7 @@ try {
 		$offline = $inventory.Cached -and $inventory.GuestState -in 'Stopped', 'Unavailable'
 
 		if ( $Action -eq 'Check' -and ($inventory.GuestState -eq 'Running' -or $offline) ) {
-			$ids = @($inventory.Installed | Where-Object { $_ -cin @('codex', 'grok', 'grok-build', 'agy', 'antigravity', 'node', 'bun', 'lighthouse') })
+			$ids = @($inventory.Installed | Where-Object { $_ -cin @('codex', 'grok', 'grok-build', 'agy', 'antigravity', 'node', 'bun', 'lighthouse', 'opencode') })
 
 			if ( $ids.Count ) {
 				$result.Rows = @(Get-AgentsSoftwareUpdates -Id $ids -Offline:$offline -ReportPublisherPhase:$Background 6>$null)

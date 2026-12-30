@@ -48,8 +48,8 @@ def mounted_roots(declared, mountinfo, writable_only=False):
         if root not in declared:
             continue
         kind, _, options = after.split()[:3]
-        windows = kind == 'drvfs' or (kind == '9p' and 'aname=drvfs' in options)
-        writable = 'rw' in fields[5].split(',') and 'rw' in options.split(',')
+        windows = kind == 'drvfs' or (kind == '9p' and re.search(r'(?:^|,)aname=drvfs(?:[;,]|$)', options))
+        writable = fields[5].split(',', 1)[0] == options.split(',', 1)[0] == 'rw'
         if root in seen or fields[3] != '/' or not windows or (writable_only and not writable):
             available.discard(root)
         else:
@@ -110,6 +110,21 @@ def workspace(request, available):
     return key, folders
 
 
+def verified_write_roots(request, writable):
+    # Workspace members choose which projects to open. Only Folder access
+    # chooses write roots, including projects outside the current workspace.
+    requested = request.get('writeRoots')
+    if not isinstance(requested, list):
+        raise ValueError('Expected a list of writable shares.')
+    seen = set()
+    for root in requested:
+        if (not isinstance(root, str) or not re.fullmatch(r'/work/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+', root)
+                or any(part in ('.', '..') for part in root.split('/')) or root in seen):
+            raise ValueError('Invalid writable share.')
+        seen.add(root)
+    return [root for root in requested if root in writable]
+
+
 def workspace_grants(request, writable):
     """Use only the intersection of requested access and live writable mounts."""
     clients = request.get('permissions', {})
@@ -122,8 +137,7 @@ def workspace_grants(request, writable):
                 or ('network' in settings and not isinstance(settings['network'], bool))):
             raise ValueError('Invalid agent permissions.')
 
-    members = [item['path'] for item in request['folders']
-               if item.get('writable') is True and item['root'] in writable]
+    verified = verified_write_roots(request, writable)
     grants = {}
     launcher = request.get('launcher', 'sync')
     if launcher == 'codex-desktop':
@@ -134,7 +148,7 @@ def workspace_grants(request, writable):
             continue
         settings = clients.get(app, {})
         network = settings.get('network')
-        paths = members
+        paths = verified
         options = {}
         if app == 'codex':
             if 'preset' in settings:
@@ -151,10 +165,6 @@ def workspace_grants(request, writable):
                 if settings['reviewer'] not in ('user', 'auto_review'):
                     raise ValueError('Invalid approval reviewer.')
                 options['reviewer'] = settings['reviewer']
-        elif app == 'grok-build' and network is None:
-            # The editor opens the real member roots in its multi-root file.
-            # Only the sandbox override uses the generated link directory.
-            continue
         if paths or network is not None or options:
             grants[app] = {'network': network, 'paths': paths, **options}
     return grants
@@ -308,7 +318,14 @@ def codex_home_settings(home, handles):
 
 
 def codex_read_only(current):
-    return current.get('default_permissions') == ':read-only' or current.get('sandbox_mode') == 'read-only'
+    name = current.get('default_permissions')
+    if name == ':read-only' or current.get('sandbox_mode') == 'read-only':
+        return True
+    profiles = current.get('permissions')
+    if isinstance(name, str) and isinstance(profiles, dict):
+        profile = profiles.get(name)
+        return isinstance(profile, dict) and profile.get('extends') == ':read-only'
+    return False
 
 
 def check_codex_profile(home, profile, desktop, undo, handles):
@@ -389,6 +406,26 @@ def sync_profile(links, filename, profile, undo, handles):
         undo.callback(write_profile, path, after, before, mark)
 
 
+def sync_profiles(home, links, profiles, handles, *, desktop=False, transaction=None):
+    """Keep edits atomic, but refresh independent clients even if one has custom settings."""
+    errors = []
+    for filename, profile in profiles.items():
+        try:
+            with contextlib.ExitStack() as undo:
+                if filename == CODEX:
+                    profile = check_codex_profile(home, profile, desktop, undo, handles)
+                sync_profile(links, filename, profile, undo, handles)
+                rollback = undo.pop_all()
+                if transaction is not None:
+                    transaction.callback(rollback.close)
+        except (OSError, ValueError) as error:
+            if transaction is not None:
+                raise
+            errors.append(error)
+    if errors:
+        raise errors[0]
+
+
 def fingerprint(folders):
     # The editor document is user-editable. Validate even previously generated
     # entries before using a name as a path or a field in the host digest.
@@ -451,7 +488,7 @@ def remove_link(link, target):
     link.unlink()
 
 
-def reconcile(descriptor, key, folders, original, saved, before, document, created, profiles):
+def reconcile(descriptor, key, folders, original, saved, before, document, created, profiles, home, launcher):
     links = Path('/proc/self/fd') / str(descriptor)
     prior = saved['folders'] if before is not None else folders
     previous = fingerprint(prior)
@@ -493,8 +530,11 @@ def reconcile(descriptor, key, folders, original, saved, before, document, creat
                 link.symlink_to(target, target_is_directory=True)
                 undo.callback(remove_link, link, target)
 
-        for filename, content in profiles.items():
-            sync_profile(links, filename, content, undo, handles)
+        # A permissions refresh must not retain stale grants in other clients
+        # when one profile was customized. Changing links remains all or nothing.
+        refresh = launcher == 'sync' and not created and before is not None and prior == folders
+        sync_profiles(home, links, profiles, handles, desktop=launcher == 'codex-desktop',
+                      transaction=None if refresh else undo)
         updated = f'{key}:{current}'.encode('ascii')
         if marker != updated:
             os.setxattr(descriptor, MARKER, updated)
@@ -508,7 +548,7 @@ def reconcile(descriptor, key, folders, original, saved, before, document, creat
         undo.pop_all()
 
 
-def publish(directory, key, folders, original=None, profiles=None):
+def publish(directory, key, folders, original=None, profiles=None, *, home=None, launcher='sync'):
     links = directory / key
     document = directory / (key + '.code-workspace')
     saved, before = read_document(document)
@@ -524,7 +564,7 @@ def publish(directory, key, folders, original=None, profiles=None):
     try:
         descriptor = os.open(links, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            reconcile(descriptor, key, folders, original, saved, before, document, created, profiles or {})
+            reconcile(descriptor, key, folders, original, saved, before, document, created, profiles or {}, home, launcher)
         finally:
             os.close(descriptor)
     except BaseException:
@@ -551,74 +591,131 @@ def prepare(home, key, folders, original=None, profiles=None, launcher='sync'):
         client = 'codex' if launcher == 'codex-desktop' else launcher
         updates = {name: (profiles or {}).get(name, b'') for name in CLIENT_FILES
                    if launcher == 'sync' or CLIENT_FILE.get(client) == name}
-        with contextlib.ExitStack() as handles, contextlib.ExitStack() as undo:
-            if CODEX in updates:
-                updates[CODEX] = check_codex_profile(home, updates[CODEX], launcher == 'codex-desktop', undo, handles)
-            publish(Path('/proc/self/fd') / str(descriptor), key, folders, original, updates)
-            undo.pop_all()
+        publish(Path('/proc/self/fd') / str(descriptor), key, folders, original, updates,
+                home=home, launcher=launcher)
     finally:
         os.close(descriptor)
 
 
-def prepare_default_editor(home, request):
-    """Apply one client's preferences to the existing SSH landing folder only."""
-    if (not isinstance(request, dict) or set(request) != {'defaultEditor', 'launcher', 'permissions'}
-            or request['defaultEditor'] is not True or request['launcher'] not in ('codex-desktop', 'grok-build')):
+def prepare_default_editor(home, request, writable):
+    """Refresh managed profiles only in the existing SSH landing folder."""
+    if (not isinstance(request, dict) or set(request) != {'defaultEditor', 'launcher', 'permissions', 'writeRoots'}
+            or request['defaultEditor'] is not True
+            or request['launcher'] not in ('codex-desktop', 'grok-build', 'claude', 'sync')):
         raise ValueError('Invalid default editor request.')
-    client = 'codex' if request['launcher'] == 'codex-desktop' else 'grok-build'
-    if not isinstance(request['permissions'], dict) or request['permissions'].keys() - {client}:
+    client = 'codex' if request['launcher'] == 'codex-desktop' else request['launcher']
+    if (not isinstance(request['permissions'], dict)
+            or (client != 'sync' and request['permissions'].keys() - {client})):
         raise ValueError('Invalid default editor permissions.')
-    grants = workspace_grants(request | {'folders': []}, set())
-    filename = CLIENT_FILE[client]
-    profile = permission_files(grants).get(filename, b'')
+    profiles = permission_files(workspace_grants(request, writable))
+    clients = ('codex', 'grok-build', 'claude') if client == 'sync' else (client,)
 
     import fcntl
 
     # SSH enrollment owns creation. Pin both directories before checking any
     # settings, so even a concurrent rename cannot redirect a write to a share.
     flags = os.O_DIRECTORY | os.O_NOFOLLOW
-    with contextlib.ExitStack() as handles, contextlib.ExitStack() as undo:
+    with contextlib.ExitStack() as handles:
+        # Remote VS Code settings are independent of the landing folder.
+        # Refresh them even if a different client owns a custom profile.
+        if client == 'sync':
+            handles.callback(sync_vscode, home, verified_write_roots(request, writable))
         parent = os.open(home, flags)
         handles.callback(os.close, parent)
         if os.fstat(parent).st_uid != os.geteuid():
             raise ValueError('Check ownership of the Linux home directory.')
-        descriptor = os.open('Workspace', flags, dir_fd=parent)
+        try:
+            descriptor = os.open('Workspace', flags, dir_fd=parent)
+        except FileNotFoundError:
+            if client == 'sync':
+                return
+            raise
         handles.callback(os.close, descriptor)
         info = os.fstat(descriptor)
         if info.st_uid != os.geteuid() or info.st_mode & 0o022:
             raise ValueError('Check ownership and permissions on ~/Workspace.')
         fcntl.flock(descriptor, fcntl.LOCK_EX)
         directory = Path('/proc/self/fd')
-        if filename == CODEX:
-            profile = check_codex_profile(directory / str(parent), profile, True, undo, handles)
-        sync_profile(directory / str(descriptor), filename, profile, undo, handles)
-        undo.pop_all()
+        updates = {CLIENT_FILE[app]: profiles.get(CLIENT_FILE[app], b'') for app in clients}
+        sync_profiles(directory / str(parent), directory / str(descriptor), updates, handles,
+                      desktop=client == 'codex')
 
 
-def terminal_arguments(home, preferences):
-    """Direct launches never need linked roots or settings files in the project."""
-    if not isinstance(preferences, dict) or len(preferences) != 1:
+def terminal_arguments(home, request, writable):
+    """Pass verified paths as separate arguments without writing into a project."""
+    if not isinstance(request, dict) or set(request) != {'client', 'permissions', 'writeRoots'}:
         raise ValueError('Expected settings for one terminal.')
-    client = next(iter(preferences))
-    if client not in ('codex', 'grok'):
+    client = request['client']
+    if (client not in ('codex', 'grok', 'agy', 'claude') or not isinstance(request['permissions'], dict)
+            or request['permissions'].keys() - {client}):
         raise ValueError('Invalid terminal client.')
-    grants = workspace_grants({'permissions': preferences, 'folders': [], 'launcher': client}, set())
+    grants = workspace_grants(request | {'launcher': client}, writable)
     if client not in grants:
         return [client]
     rules = grants[client]
-    if client == 'grok':
-        return [client, '--sandbox', 'workspace' if rules['network'] else 'strict']
-
-    with contextlib.ExitStack() as handles:
-        _, _, current = codex_home_settings(home, handles)
-    if codex_read_only(current):
-        return [client]
-    # A unique name avoids merging another profile's roots into this launch.
-    key = 'agentsubsystem_direct_' + os.urandom(8).hex()
     args = [client]
-    for line in codex_settings(**rules, name=key):
-        args.extend(['-c', line])
+    if client == 'claude':
+        # --add-dir can also load skills and plugins from those locations.
+        settings = permission_files(grants)[CLIENT_FILE[client]]
+        return [client, '--settings', settings.decode()]
+    if client == 'grok' and rules['network'] is not None:
+        args.extend(['--sandbox', 'workspace' if rules['network'] else 'strict'])
+    if client == 'codex':
+        with contextlib.ExitStack() as handles:
+            _, _, current = codex_home_settings(home, handles)
+        if codex_read_only(current):
+            return args
+        if rules['network'] is not None or 'preset' in rules or 'reviewer' in rules:
+            # Use a unique selector for overrides. Directory arguments alone
+            # must leave the client's profile and network defaults intact.
+            key = 'agentsubsystem_direct_' + os.urandom(8).hex()
+            for line in codex_settings(**(rules | {'paths': []}), name=key):
+                args.extend(['-c', line])
+    for path in rules['paths']:
+        args.extend(['--add-dir', path])
     return args
+
+
+def sync_vscode(home, roots, *, launching=False):
+    """Remote VS Code reads guest paths from its own Machine settings."""
+    import fcntl
+
+    with contextlib.ExitStack() as handles, contextlib.ExitStack() as undo:
+        directory = home
+        # Do not follow redirects into a share or create profiles for absent
+        # editors during a background refresh.
+        for component in ('.vscode-server', 'data', 'Machine'):
+            child = directory / component
+            if not os.path.lexists(child):
+                if not launching or not roots:
+                    return
+                child.mkdir(mode=0o700)
+                undo.callback(child.rmdir)
+            descriptor = os.open(child, os.O_DIRECTORY | os.O_NOFOLLOW)
+            handles.callback(os.close, descriptor)
+            info = os.fstat(descriptor)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise ValueError('Check ownership and permissions on the VS Code server settings.')
+            directory = Path('/proc/self/fd') / str(descriptor)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        path = directory / 'settings.json'
+        before = read_profile(path)
+        if before is not None:
+            # User settings may contain JSONC and explicit restrictions.
+            # Only replace an unedited file generated by AgentSubSystem.
+            try:
+                digest = os.getxattr(path, OWNED, follow_symlinks=False)
+            except OSError as error:
+                if error.errno == errno.ENODATA:
+                    return
+                raise
+            if digest != hashlib.sha256(before).digest():
+                return
+        settings = {'chat.agent.sandbox.fileSystem.userConfiguredPaths': {'readwritePaths': roots}}
+        after = (json.dumps(settings, indent=2) + '\n').encode() if roots else None
+        if before != after:
+            write_profile(path, before, after, mark=True)
+        undo.pop_all()
 
 
 def main():
@@ -630,27 +727,38 @@ def main():
     receipt = Path('/run/agentswsl-mask-ready')
     if not receipt.is_file() or not receipt.stat().st_size:
         raise ValueError('Wait for the folder protection check to finish.')
-    if sys.argv[1:2] == ['--terminal']:
-        if len(sys.argv) != 3 or len(sys.argv[2]) > 1024:
+    terminal = sys.argv[1:2] == ['--terminal']
+    if terminal:
+        if len(sys.argv) != 3 or len(sys.argv[2]) > 16000:
             raise ValueError('Invalid terminal preferences.')
-        preferences = json.loads(base64.b64decode(sys.argv[2], validate=True))
-        args = terminal_arguments(home, preferences)
-        os.execvp(args[0], args)
-        return
-    request = json.load(sys.stdin.buffer)
-    if isinstance(request, dict) and 'defaultEditor' in request:
-        prepare_default_editor(home, request)
-        return
+        request = json.loads(base64.b64decode(sys.argv[2], validate=True))
+    else:
+        request = json.load(sys.stdin.buffer)
     declared = set(Path('/etc/agentswsl-hide-roots').read_text(encoding='utf-8').splitlines())
     pending = Path('/run/agentswsl-pending-folders')
     if pending.is_file():
         declared.difference_update(pending.read_text(encoding='utf-8').splitlines())
     with Path('/proc/self/mountinfo').open(encoding='utf-8', errors='replace') as mounts:
         table = mounts.readlines()
+    writable = mounted_roots(declared, table, writable_only=True)
+    if terminal:
+        args = terminal_arguments(home, request, writable)
+        os.execvp(args[0], args)
+        return
+    if isinstance(request, dict) and request.get('defaultEditor') is True and request.get('launcher') == 'vscode':
+        if set(request) != {'defaultEditor', 'launcher', 'permissions', 'writeRoots'} or request['permissions'] != {}:
+            raise ValueError('Invalid VS Code preferences.')
+        sync_vscode(home, verified_write_roots(request, writable), launching=True)
+        return
+    if isinstance(request, dict) and 'defaultEditor' in request:
+        prepare_default_editor(home, request, writable)
+        return
     key, folders = workspace(request, mounted_roots(declared, table))
-    grants = workspace_grants(request, mounted_roots(declared, table, writable_only=True))
+    grants = workspace_grants(request, writable)
     launcher = request.get('launcher', 'sync')
     prepare(home, key, folders, request.get('original'), permission_files(grants), launcher=launcher)
+    if launcher == 'vscode':
+        sync_vscode(home, verified_write_roots(request, writable), launching=True)
     hint = launch_hint(launcher, grants)
     if hint:
         print(hint)

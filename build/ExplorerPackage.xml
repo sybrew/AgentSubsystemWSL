@@ -40,6 +40,7 @@
               <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78108" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
               <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78109" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
               <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c7810a" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c7810b" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
               <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78201" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
               <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78202" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
               <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78203" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
@@ -50,6 +51,7 @@
               <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78208" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
               <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78209" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
               <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c7820a" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
+              <com:Class Id="bf9c9c4b-cdd1-42ac-8b1b-3920b2c7820b" Path="ExplorerCommand.dll" ThreadingModel="STA"/>
             </com:SurrogateServer>
           </com:ComServer>
         </com:Extension>
@@ -65,6 +67,7 @@
               <desktop5:Verb Id="Codex" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78107"/>
               <desktop5:Verb Id="Antigravity" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78108"/>
               <desktop5:Verb Id="Claude" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78109"/>
+              <desktop5:Verb Id="OpenCode" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c7810b"/>
               <desktop5:Verb Id="Terminal" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c7810a"/>
             </desktop5:ItemType>
             <desktop5:ItemType Type="Directory\Background">
@@ -77,6 +80,7 @@
               <desktop5:Verb Id="CodexBackground" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78207"/>
               <desktop5:Verb Id="AntigravityBackground" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78208"/>
               <desktop5:Verb Id="ClaudeBackground" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c78209"/>
+              <desktop5:Verb Id="OpenCodeBackground" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c7820b"/>
               <desktop5:Verb Id="TerminalBackground" Clsid="bf9c9c4b-cdd1-42ac-8b1b-3920b2c7820a"/>
             </desktop5:ItemType>
           </desktop4:FileExplorerContextMenus>

@@ -20,6 +20,7 @@ APPS = (
     ('ClaudeSsh', 'ssh.claude', 'Claude desktop'), ('Grok', 'grok', 'Grok'),
     ('Codex', 'codex', 'Codex'), ('Antigravity', 'agy', 'Antigravity CLI'),
     ('Claude', 'claude', 'Claude Code'), ('Terminal', 'bash', 'Shell'),
+    ('OpenCode', 'opencode', 'OpenCode'),
 )
 FACTORY = uuid.UUID('00000001-0000-0000-c000-000000000046')
 COMMAND = uuid.UUID('a08ce4d0-fa25-44ab-b57c-c7b1c323e0b9')
@@ -287,7 +288,7 @@ def verify_dll(path):
                     key = rf'Software\Classes\Directory\shell\AgentsSubsystem.{suffix}'
                     unsupported = (None, file, multiple, zip_file)
                     app = suffix.replace('.', ':')
-                    inspect_command(command, key, 'Open with ASS - ' + name, clsid, selected, unsupported, launcher, app, folder, free)
+                    inspect_command(command, key, 'Open with AgentSubSystem - ' + name, clsid, selected, unsupported, launcher, app, folder, free)
 
                     if index == 1:
                         # Shell returns a trailing backslash for a volume root.
@@ -372,6 +373,6 @@ if __name__ == '__main__':
 
     if source.suffix.lower() == '.dll':
         verify_dll(source)
-        print('PASS  Ten Explorer commands on selected folders and folder backgrounds, including real folder-view sites.')
+        print(f'PASS  {len(APPS)} Explorer commands on selected folders and folder backgrounds, including real folder-view sites.')
     else:
         verify_package(source)

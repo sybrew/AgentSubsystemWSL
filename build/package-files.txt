@@ -4,6 +4,7 @@
 .github/assets/folder-access.png
 .github/assets/home.png
 .github/assets/inbox.png
+.github/assets/servers.png
 .github/assets/wsl-resources.png
 .github/FUNDING.yml
 .github/workflows/release.yml
@@ -39,10 +40,14 @@ app/AgentsWSL.Portable.ps1
 app/AgentsWSL.Readiness.ps1
 app/AgentsWSL.ResourceWindow.ps1
 app/AgentsWSL.RestrictionsWindow.ps1
+app/AgentsWSL.Services.ps1
+app/AgentsWSL.ServiceWorker.ps1
+app/AgentsWSL.ServicesWindow.ps1
 app/AgentsWSL.Software.ps1
 app/AgentsWSL.SoftwareWindow.ps1
 app/AgentsWSL.SshCodex.ps1
 app/AgentsWSL.SshEditors.ps1
+app/AgentsWSL.T3.ps1
 app/AgentsWSL.SshKeys.ps1
 app/AgentsWSL.Status.ps1
 app/AgentsWSL.Telemetry.ps1
@@ -95,6 +100,8 @@ docs/readme-images.sha256
 docs/Verification.md
 guest/activate-agent-update.py
 guest/app-inventory.py
+guest/ass_runtime.py
+guest/ass_services.py
 guest/check-folders.py
 guest/codex-thread-policy.py
 guest/clipboard.sh
@@ -105,6 +112,7 @@ guest/gui-mode.py
 guest/hide-secrets.sh
 guest/install-claude-code.py
 guest/install-native-antigravity-server.py
+guest/install-services.sh
 guest/install-software.sh
 guest/live-folders.py
 guest/native-ssh-guest.sh
@@ -113,6 +121,7 @@ guest/provision-guest.sh
 guest/repair-agent-profile.py
 guest/repair-exclusions.py
 guest/resource-telemetry.py
+guest/service-monitor.py
 guest/watch-exclusions.py
 guest/workspace.py
 LICENSE
@@ -140,6 +149,7 @@ tests/AgentsWSL.ExclusionIndex.Tests.ps1
 tests/AgentsWSL.ExclusionRepair.Tests.py
 tests/AgentsWSL.Exclusions.Tests.ps1
 tests/AgentsWSL.Exclusions.Tests.py
+tests/AgentsWSL.ExclusionsWindow.Tests.ps1
 tests/AgentsWSL.ExclusionWatcher.Tests.ps1
 tests/AgentsWSL.ExplorerLaunch.Tests.ps1
 tests/AgentsWSL.ExplorerMenu.Tests.ps1
@@ -170,7 +180,13 @@ tests/AgentsWSL.Readiness.Tests.ps1
 tests/AgentsWSL.ReleaseMsi.Tests.ps1
 tests/AgentsWSL.ResourceCharts.Tests.ps1
 tests/AgentsWSL.Scrollbars.Tests.ps1
+tests/AgentsWSL.ServiceInstaller.Tests.py
+tests/AgentsWSL.ServiceRuntime.Tests.py
+tests/AgentsWSL.Services.Tests.py
+tests/AgentsWSL.Services.Tests.ps1
+tests/AgentsWSL.ServicesWindow.Tests.ps1
 tests/AgentsWSL.Software.Tests.ps1
+tests/AgentsWSL.SoftwareOrder.Tests.ps1
 tests/AgentsWSL.SshCodex.Tests.ps1
 tests/AgentsWSL.SshEditors.Tests.ps1
 tests/AgentsWSL.SshKeys.Tests.ps1
@@ -214,6 +230,7 @@ tests/Test-Release.py
 tests/Test-ReleaseDownloads.ps1
 tests/Test-ReleaseDraft.py
 tests/Test-ReleaseWorkflow.py
+tests/Test-WordPressPreview.py
 windows/AgentsWSL-OpenSSH.cs
 windows/AgentsWSL.CodexPreferences.cs
 windows/AgentsWSL.ExclusionCache.cs

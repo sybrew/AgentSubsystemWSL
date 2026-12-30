@@ -39,7 +39,7 @@ Omit `-FolderMap` to import preferences without granting folder access. If the i
 
 ## Connect a Windows editor
 
-All five editors require the **OpenSSH Client** optional feature in Windows. Install it if it’s missing, then install your editor and complete workspace setup.
+The Windows editors require the **OpenSSH Client** optional feature. Install it if it’s missing, then install your editor and complete workspace setup.
 
 Once **Folder access** shows verified permissions, open PowerShell in the installation folder and follow the steps for your editor.
 
@@ -48,6 +48,7 @@ Once **Folder access** shows verified permissions, open PowerShell in the instal
 | Grok Build, VS Code or Codex desktop | Run `.\setup\Enable-AgentsSSH.ps1 -App vscode`, substituting `grok-build` or `codex` as appropriate. To enroll all three, run `.\Setup.cmd -EnableAppSSH`. |
 | Antigravity | Install the stable Windows IDE and run `.\Setup.cmd -EnableAntigravitySSH`. On the first launch of each build, AgentSubSystem prepares the matching Linux server over SSH. **Software** updates the separate Linux desktop app. |
 | Claude desktop | Use Anthropic’s direct-download Windows app and Microsoft OpenSSH 9.4 or newer. Choose **Refresh** on Home, then **Set up SSH** on the Claude desktop button. On first connection Claude asks you to confirm the host and workspace. |
+| T3 Code | Install [T3 Code for Windows](https://t3.codes/download), then choose **Refresh → Set up SSH** on Home. Open T3 Code and follow the [connection steps](#use-t3-code). |
 
 On Home, launch the editor under **IDE over SSH**. Use **Refresh** (the circular arrow beside the power menu) after installing or removing an app outside AgentSubSystem, or to retry a failed check. Refresh can start `agents` to check its installed apps. To select a starting directory for each client, choose **Workspaces → Editor defaults**. The first launch may install the editor’s remote helper in Linux. Sign in to your provider when its app asks. **Claude Code** under **CLI** has its own **Install** action for the Linux command-line tool.
 
@@ -61,19 +62,33 @@ File links normally open over SSH. To use your regular Windows VS Code window, t
 
 If a file link still fails, check which editor Codex saved. The built-in **VS Code** command bypasses AgentSubSystem. In a changed file, right-click a line and choose **Open with → VS Code (AgentSubSystem)** to update the choice.
 
-**Preview links open on a different port?** An SSH client can open a Windows loopback port and forward requests to the preview in Linux. The browser sends the Windows address in its `Host` header. The tunnel can stay open after the preview stops.
+**Preview links open on a different port?** An SSH client such as Codex can open a Windows loopback port and forward requests to the preview in Linux. [Servers](#preview-addresses) accepts the assigned numeric URL and the browser's forwarded `localhost` URL. The tunnel can stay open after the preview stops.
 
 1. Check that the server is still listening on the original port in `agents`. Restart the preview if it stopped.
 2. Compare the same page through [WSL’s direct localhost connection](https://learn.microsoft.com/en-us/windows/wsl/networking#accessing-linux-networking-apps-from-windows-localhost) and through the forwarded address. A 404 only on the forwarded address can mean the server rejected the host. A 3xx response with a `Location` header identifies a server redirect.
-3. If the client requires forwarding, configure the preview to accept the verified loopback address and generate links for that origin. Keep host checks enabled. The forwarded port can change on reconnect.
+3. If the client reconnects, reopen the original preview link to get the current forwarded port. For servers you run yourself, configure the application to accept the verified loopback address and generate links for that origin. Keep host checks enabled.
 
 **Files missing in Grok Build after a restart?** Restarting the distro ends its editor server and terminal sessions. In the affected editor press **Ctrl+Shift+P** and choose **Developer: Reload Window** to start a fresh workspace session. Your enrolled key survives the restart.
+
+### Use T3 Code
+
+1. Launch **T3 Code** from Home. AgentSubSystem opens a dedicated Windows profile with **Local environment** off. Leave it off to use this launcher.
+2. In T3 Code, open **Settings → Environments → Add environment → SSH** and enter `agentswsl-t3` once. T3 downloads and runs its server inside `agents` and manages the tunnel.
+3. Choose that environment and open the **Linux folder** shown by AgentSubSystem. Use **Copy path and close** to paste the selected path into T3. After changing workspaces, select the new folder in T3. The [desktop SSH flow](https://t3.codes/docs/remote-access#desktop-managed-ssh) requires this manual step, so T3 has no Explorer folder command.
+
+AgentSubSystem requests [telemetry opt-out](https://t3.codes/docs/telemetry) for the managed desktop and new T3 SSH sessions. It creates no links to other environments. Linking is a separate choice in **Settings → Environments → Linked environments**. Review existing links before reuse. They can let agents on one host [read or manage threads on another](https://t3.codes/docs/remote-access#link-another-environment). The separate profile does not restrict Windows file access or change your provider’s data retention.
+
+### Use OpenCode
+
+On **Home**, turn on **Show missing apps**, then choose **Install** beside **OpenCode** under **CLI**. Review the Linux package and confirm. Start OpenCode in your selected workspace or enable its Explorer command under **Folder menu**. Choose your provider, sign in and select a model in [OpenCode](https://opencode.ai/docs/cli/).
+
+**Software** updates managed OpenCode 2.x installations. An existing Linux installation can launch from Home, but stays with its original updater. Setup leaves existing installs and databases alone. Review your provider’s retention policy before sharing code.
 
 ## Limit Windows client access
 
 **Folder access** controls Windows mounts in Linux. A desktop app can supply additional tools. For example, Codex desktop can read a Windows chat from an SSH session by ID. Each editor controls its own chat history.
 
-In **Home → Restrictions → Windows clients over SSH**, clear any connections you do not need. All five start enabled for compatibility. Changes apply immediately to new launches and connections through AgentSubSystem, including Explorer commands and SSH proxy reconnects. Close existing windows and sessions separately. The managed Codex → VS Code file handler needs both connections enabled for remote requests, even if you normally open shared files locally.
+In **Home → Restrictions → Windows clients over SSH**, clear any connections you do not need. Connections are allowed by default. Each editor still needs its own SSH setup. Changes apply immediately to new launches and connections through AgentSubSystem, including Explorer commands and SSH proxy reconnects. Close existing windows and sessions separately. The managed Codex → VS Code file handler needs both connections enabled for remote requests, even if you normally open shared files locally.
 
 Each checkbox controls an SSH profile. A program running under your Windows account could use another enabled profile. The checkboxes cannot revoke a running connection, disable a provider account or limit the files a Windows extension can open.
 
@@ -86,12 +101,16 @@ Under **Desktop tools**, the Grok Build and VS Code restrictions start **off**. 
 | Antigravity IDE | The managed launcher uses separate settings and extension directories. | Review [permissions](https://antigravity.google/docs/permissions/?app=antigravity-ide). Consider turning off **Conversation History**, **Agent Non-Workspace File Access** and **Enable Browser Tools**. These preferences can affect other sessions. |
 | VS Code | **Limit VS Code history and tools** disables Copilot’s [local session index and sync](https://code.visualstudio.com/docs/agents/run/sessions/session-history) and the editor’s automatic discovery of external MCP servers. | Prior history remains. In the remote Copilot session, use [Chat: Open Customizations → Tools](https://code.visualstudio.com/docs/agents/run/tools) to review extension tools. Other agents can load their own MCP servers. |
 | Claude desktop | You can block its managed SSH connection separately from Claude Code. | No desktop history isolation is assumed. |
+| T3 Code | You can block its SSH connection. The managed profile starts in remote-only mode. | Review linked environments and provider permissions in T3. |
 
 If your managed VS Code profile already has a conflicting setting, AgentSubSystem stops and identifies it. Turning the option off removes only unchanged settings marked as added by AgentSubSystem on the next launch or repair. Settings you supplied yourself stay in place.
 
 ### Codex chat access
 
-**Allow Codex to read other chats** permits the desktop `read_thread` tool to read a known chat ID without a separate prompt for each read. This applies to every workspace in `agents`. The ID alone does not distinguish a local chat from a remote one. Any ID available to the agent can be used, including one found in a file.
+**Allow Codex to read other chats** applies to every workspace in `agents`.
+
+- **Off by default.** AgentSubSystem blocks the desktop `read_thread` tool, even if you paste a chat link. There is no one-time approval. To share just an excerpt, paste the text into the current chat.
+- **On.** Codex can read Windows and Linux chats by ID. This includes IDs it finds in files. AgentSubSystem does not prompt before each read.
 
 The hook sets `includeOutputs` to `false` to exclude separate command and tool results. The messages themselves can still contain private information, including pasted results. Once the managed policy is installed, changing the setting takes effect on the next tool call. Opening Restrictions reads the last confirmed choice without starting WSL.
 
@@ -119,9 +138,11 @@ Renaming a group keeps its Linux paths and editor settings. Removing a folder fr
 
 ### Choose agent permissions
 
-Under **Home → Restrictions → Agent permissions**, choose where apps get their settings. Changes save immediately for all workspaces. Relaunch the client from Home and start a new session to pick them up.
+Under **Home → Restrictions → Agent permissions**, choose where apps get their settings. Changes save immediately for all workspaces.
 
-**Linked projects follow Folder access.** A verified read-write share lets the launcher include its selected projects in the agent’s writable folders. Read-only shares stay read-only. You don’t need to enable editing separately. An app can still enforce a stricter policy.
+**Folder access applies across workspaces.** A workspace selects what opens. Every verified read-write share can be used from the default workspace or any named workspace, even if the share is outside the project list. Read-only, offline and pending folders receive no write permission. Apps can impose stricter limits.
+
+The tray updates managed settings in the running Linux workspace after verification. A workspace with an unavailable project updates when that project returns. If a chat keeps its previous permissions, reselect the managed profile if available or open a new chat. Relaunch command-line tools to receive updated paths.
 
 | Settings source | What happens |
 | --- | --- |
@@ -139,10 +160,13 @@ For private scratch space in Linux, run `mktemp -d /tmp/agent.XXXXXXXX`.
 | Codex desktop and CLI | Reads workspace and read-only presets, simple workspace network settings and the on-request reviewer from Windows `.codex/config.toml`. Honors explicit read-only defaults in Linux. |
 | Grok Build | Reads the network default in Windows `.cursor/sandbox.json`. |
 | Grok CLI | Reads the selected workspace profile’s network setting from Windows `.grok/config.toml` and `.grok/sandbox.toml`. Direct launches use Grok’s [workspace or strict profile](https://docs.grok.com/build/features/sandbox). Strict also limits reads outside the project. |
-| Claude, Antigravity and VS Code | The launcher passes the project folders to the app. Each app or extension manages its own network access and approvals. |
+| Claude | Supplies additional directories through Claude Code settings. The desktop client decides which project settings it uses. |
+| Antigravity | Supplies additional directories to the CLI. The IDE manages its own approvals. |
+| VS Code | Supplies writable paths to the remote agent terminal sandbox when AgentSubSystem can manage the remote settings file. Existing user settings and other extensions keep their own rules. |
 | Shell | Uses the Linux account and shared folder permissions directly. |
+| OpenCode and T3 Code | The Linux folder permissions still apply. OpenCode and the provider selected in T3 control their own approvals. |
 
-AgentSubSystem applies editor preferences in named workspaces and the default SSH folder. If you open an individual project directly in an editor, the editor controls its settings. CLI launches from Home and Explorer can use the shared preferences without creating files in the project.
+AgentSubSystem writes editor profiles only in managed Linux workspaces and the default SSH folder. VS Code uses remote machine settings. Opening an individual project directly leaves that project’s settings intact. CLI launches from Home and Explorer pass permissions without creating files in the project.
 
 Unsupported policies, including domain-specific network rules, stay with the app. AgentSubSystem never imports Windows write paths, credentials, chat history, full-access modes or command allowlists.
 
@@ -190,7 +214,7 @@ The Linux `agent` account has network access and can read anything you grant. Re
 
 ## Use Explorer and the tray
 
-In **Home → Folder menu**, check the installed apps you want. Explorer's classic folder menu also appears under **Show more options** on Windows 11. When the modern menu is active, you can optionally enable its first-level commands. An unsigned development package needs administrator consent for this integration.
+In **Home → Folder menu**, check the installed apps you want. Right-click a folder or its background and choose a command such as **Open with AgentSubSystem - VS Code**. Explorer's classic folder menu also appears under **Show more options** on Windows 11. When the modern menu is active, you can optionally enable its first-level commands. An unsigned development package needs administrator consent for this integration.
 
 The tray provides the same launchers and **Open inbox**. On Home, **Show missing apps** controls whether to display optional apps awaiting installation. The VM icon in the status row shows whether the guest is online, starting or offline. The eye summarizes the last folder check. Hover over either icon, or focus it and press **F1**, for details.
 
@@ -208,12 +232,142 @@ On older installs, the first change may need to restore files from the original 
 
 The switch helps prevent accidental changes through the standard Git commands. The wrapper runs with the agent's own permissions so it works in sandboxed terminals. Calling the underlying executable directly, using a different client or writing files directly can bypass the restriction. Choose **Read-only** under **Folder access** to prevent writes through a share. To control who can publish to a remote repository, set permissions on its host.
 
+## Development servers
+
+Use **Servers** to run local test sites in WSL. You or your agent can create an **environment** on demand. It groups one to eight **sites** that start and stop together. For example, compare two versions of a project side by side. Each site has its own folder. You choose which services run for the group.
+
+**Enable servers** is on by default for all workspaces. Turn it off to stop every managed environment and keep all site files and databases, including temporary ones. AgentSubSystem and `agents-services` then block new environments, starts and database inspections. Turn it back on and choose **Start** for each environment you want to resume.
+
+This switch controls only AgentSubSystem's servers. Other programs can still run their own servers in WSL.
+
+Choose **Servers → Tools** and select what you need. No downloads start until you confirm. AgentSubSystem reuses verified downloads, leaves system packages in place and starts no servers during installation.
+
+| Task | Tools to select |
+|---|---|
+| Preview a static site | nginx |
+| Run a PHP script | PHP, which includes the CLI and PHP-FPM |
+| Preview a PHP site | PHP and nginx |
+| Test a database on its own | MySQL |
+| Run WordPress | MySQL, PHP and nginx |
+| Test object caching | Redis, alone or with your site |
+| Inspect databases in a browser | phpMyAdmin, which also selects MySQL, PHP and nginx |
+
+### Change installed tools
+
+Open **Servers → Tools**. Select a tool to install it or clear its checkbox to remove it. If an update is required, choose **Update** to refresh your installed tools.
+
+phpMyAdmin needs MySQL, PHP and nginx. If you clear any of those tools, AgentSubSystem also clears phpMyAdmin and asks you to confirm the removals. Removing just phpMyAdmin closes its inspector and leaves the sites running.
+
+If a tool is marked **In use**, AgentSubSystem asks you to confirm before stopping the environments that need it. Other environments keep running.
+
+Both temporary and persistent environments keep their site files and databases. To restart an affected environment, reinstall its missing tools under **Tools**, then choose **Start**.
+
+### Ask an agent
+
+Select **?** at the top of **Servers** for setup tips and a sample prompt. Select the text you want, press **Ctrl+C** and paste it into your WSL chat.
+
+> Create two local WordPress sites with AgentSubSystem. Install my current project on one and the previous release on the other. Leave both running and send me the preview URLs.
+
+While **Servers** is visible, the list checks for changes once a second. You can see existing sites while an agent starts another environment. **Pending** means a change is underway. The preview link appears when the site is ready. Switching tabs or minimizing the window pauses monitoring and keeps the last list in view when you return.
+
+**Tables** and **Size** show the last reported database totals. Choose **Refresh** for current figures. Automatic checks leave MySQL idle so they don’t extend an environment’s lifetime.
+
+Edit the guidance for new chats under **Home → Instructions → Development servers**.
+
+### Create an environment yourself
+
+Choose **+ Create environment**. The name starts at **Environment 1** and skips numbers already in use. You can type a more descriptive name. Creating an environment leaves your Home workspace and folder permissions unchanged.
+
+- **Number of sites** sets how many empty site folders to create. Use **Copy path** to tell your agent where to install the project. AgentSubSystem doesn't copy project files or install WordPress.
+- **Services** lists the installed servers. Choose at least one. MySQL creates a separate database and login per site. PHP-FPM provides a private PHP socket for each site.
+- **nginx web server** enables browser previews. Once the site files are in place, click the link under **Preview** or select the row and press **Enter**. **Copy URL** copies the address.
+- **Redis object cache** starts a temporary cache per site. Connect your application to the assigned Redis socket. Each cache has a 64 MiB limit and evicts less recently used keys when full. Leave it off unless you need to test caching.
+
+### Choose storage
+
+Choose **Stop** to keep all site files and databases for later, even in a temporary environment. Choose **Start** to resume all its sites together. Redis caches are temporary.
+
+If the agent runs `agents-services finish` or the environment is idle for 30 minutes, **Storage** determines what happens to every site in the environment.
+
+| Storage | After finish or timeout | When to use it |
+|---|---|---|
+| **Temporary** (default) | Deletes files and databases | Everyday tests |
+| **Temporary (fast tests)** | Deletes files and databases | Repeatable tests with disposable data |
+| **Persistent** | Keeps files and databases | Work you want to resume |
+
+Fast tests are available when you select MySQL. They let MySQL flush its transaction log roughly once a second. **A crash can lose recent transactions.** Other environments flush at each commit. Choose fast tests at creation only. You can switch between ordinary temporary and persistent storage later.
+
+An unexpected shutdown leaves the files in place. Stop a failed environment before trying to start it again.
+
+### Server memory
+
+Run `agents-services memory` in WSL before large or parallel tests. Compare available WSL memory (`AvailableMiB`) with the usable server budget (`HeadroomMiB`). `EstimatedSites` and `EstimatedSitesWithRedis` estimate how many PHP and MySQL sites fit in one new environment. Actual use depends on the workload. If either is low, run fewer sites at once or stop unused environments. Leave room for your editor and browser.
+
+New and restarted environments share one memory budget. Above 50% of WSL RAM, Linux slows managed servers to reclaim memory. At the 60% limit, Linux may terminate a server process. The limit applies to managed servers and database inspectors. It leaves Windows and WSL settings unchanged and does not limit other processes such as an agent's browser or standalone `agents-php` commands. Environments running before the upgrade join the budget when you stop and start them.
+
+If AgentSubSystem cannot apply the limit, it refuses new starts. You can still list environments, export a running database or stop an environment.
+
+### From a Linux terminal
+
+Run `agents-services tools` to list installed tools and check `ServersEnabled`. If it is false, turn on **Servers → Enable servers** before creating or starting an environment.
+
+If you selected PHP, use `agents-php` to run a script with the bundled PHP CLI, including mysqli, PDO MySQL, DOM and XML. It leaves the system `php` command unchanged.
+
+```sh
+agents-php -m
+agents-services memory
+agents-services create --workspace "Example site" --tools mysql,php,nginx --workers 2 --keep
+agents-services list
+```
+
+Save the returned `Session` ID. It identifies the environment even if two names match. The `--workspace` option names the environment and `--workers` sets the number of sites. Both example sites share a MySQL server but have separate databases and logins. Use the paths in `Rows`.
+
+Use `--tools` with a comma-separated selection of `mysql`, `php`, `nginx` and `redis`. For example, `--tools nginx` starts only a static web server. Omitting `--tools` selects MySQL and PHP for compatibility. `--http` adds nginx and `--redis` adds Redis.
+
+| Field | How to use it |
+|---|---|
+| `Site` | Put the site's public files here. Keep configuration and dumps outside the web root. |
+| `Config` | Read this private JSON file for the selected services. MySQL adds `database`, `user`, `password`, `host` and `socket`. The `php_fpm` and `redis` sockets are empty when disabled. PHP-FPM exposes its path as `AGENTS_CONNECTION`. Keep credentials out of prompts and project files. |
+| `Url` | With nginx, open this loopback address in Windows or click the link under **Preview**. A site may get a new port when you restart its environment. |
+
+Replace `SESSION` with that ID. Starting again checks the environment and database credentials before reusing data.
+
+```sh
+agents-services touch SESSION
+agents-services stop SESSION
+agents-services start SESSION
+agents-services finish SESSION
+```
+
+Use `--keep` at creation or `agents-services keep SESSION` to retain the databases and sites on `finish` or timeout. Run `agents-services touch SESSION` before the 30-minute timeout during long pauses or file-only builds.
+
+For disposable regression tests, use `--fast-tests` instead of `--keep`. Fast environments reject both `--keep` and subsequent `keep` requests. The profile survives a stop and start. Each row reports `FastTests` and the verified MySQL setting `InnodbFlushLogAtTrxCommit` (`2` for fast tests, `1` for standard MySQL, `null` without MySQL).
+
+### Preview addresses
+
+Share the assigned `http://127.0.0.1:PORT/` link. Codex may open it as `http://localhost:FORWARDED_PORT/` in its browser. Both work. Stay on the same address during sign-in because browsers keep separate cookies for the two hosts.
+
+The preview still listens on IPv4 loopback only. It accepts the assigned numeric address or `localhost` with an explicit port from 1024 through 65535. PHP receives the validated browser origin in `$_SERVER['AGENTS_PREVIEW_ORIGIN']`. The database inspector accepts only its assigned numeric address.
+
+For WordPress installed at the site root, the preview adjusts the local HTTP `home` and `siteurl` options for each request. Login redirects and admin assets follow the browser address. This leaves the database, site files, CLI and external URLs unchanged. For custom links, use WordPress URL helpers. Hardcoded links in page content keep their original address.
+
+After updating **Servers → Tools**, use **Stop** and **Start** on an older environment to load the new preview settings. This keeps its files and databases. Reopen the current preview link.
+
+### Inspect, export or delete data
+
+- With phpMyAdmin installed, select a running MySQL site and choose **Inspect**. Use the displayed login to open phpMyAdmin in your Windows browser. The read-only account is specific to that database and expires after ten minutes.
+- Choose **Export** to save one running site's database as a new SQL file in Windows. Save any site files you need separately.
+- In the **Environment** row, open **Delete**. Choose **Delete selected environment** to remove one stopped environment, including persistent data. Choose **Delete inactive environments** to review all stopped temporary environments. Both actions ask for confirmation.
+
+All agents share one Linux account. Database grants help prevent accidental changes to another site's database. Other code running under that account can still read environment files, including credentials. Local previews are accessible to other programs on the machine. Use test data.
+
 ## Agent instructions
 
 Open **Home → Instructions** to set guidance for new chats across all workspaces. Select a heading to view or edit the instruction. Use its switch to turn it off without losing your edits. Clear a predefined instruction and choose **Save instructions** to restore its default.
 
 - **Dependencies** asks the agent to check with you before installing or rebuilding platform-specific dependencies in a shared project. A Linux working copy keeps generated files such as `node_modules` separate. Working directly in the share may require reinstalling dependencies on Windows. The prompt asks agents to remember your choice for that project. AgentSubSystem itself never copies the project or remaps its folders.
 - **Git restrictions** explains which operations to leave to you when **Restrict Git commands** is on. Editing or disabling the instruction leaves command enforcement unchanged.
+- **Development servers** asks agents to respect **Enable servers**, check memory before parallel tests, choose storage and clean up temporary environments. Changing this instruction leaves the switch on **Servers** unchanged.
 - **Custom instructions** lets you add your own guidance. For example, “Run the relevant tests and summarize any failures.” Clear this field and save to remove your text.
 
 Choose **Save instructions** and start a new chat. Each client decides which instruction files it loads.
@@ -225,6 +379,8 @@ Choose **Save instructions** and start a new chat. Each client decides which ins
 | Antigravity CLI and Antigravity IDE over SSH | The CLI reads `~/.gemini/GEMINI.md`. The IDE's Linux backend lists it as a global user rule. [Antigravity rules](https://antigravity.google/docs/rules/) |
 | VS Code over SSH | The remote Copilot agent reads `~/.copilot/copilot-instructions.md`. Other extensions use their own instruction settings. [VS Code instruction formats](https://code.visualstudio.com/docs/agents/reference/custom-instructions-reference) |
 | Claude Code and Claude desktop over SSH | AgentSubSystem writes the documented `~/.claude/CLAUDE.md` for sessions running in Linux. [Claude Code instructions](https://code.claude.com/docs/en/memory) |
+| OpenCode | AgentSubSystem adds the instructions to [`~/.config/opencode/AGENTS.md`](https://opencode.ai/docs/instructions/). When this file exists, OpenCode uses it instead of the global Claude fallback. |
+| T3 Code | The underlying provider loads its own instructions. AgentSubSystem does not inject a second prompt into T3. |
 | Grok Build | The managed `.cursor/rules/agentswsl.mdc` is a project rule for the Linux home workspace. A shared folder opened as its own project has its own rules. [Grok Build rules](https://docs.grok.com/build/agents-window/rules) |
 
 These files live in the Linux agent's home directory. Saving instructions preserves existing user text and leaves your shared projects untouched.

@@ -4,13 +4,13 @@ Run the test commands from the source distribution. The release builder verifies
 
 ## Offline checks
 
-Refresh the README screenshots after changing Home, Folder access, Inbox, WSL resources or their shared controls. From the source root on Windows 11, run:
+Refresh the README screenshots after changing Home, Folder access, Inbox, Servers, WSL resources or their shared controls. From the source root on Windows 11, run:
 
 ```powershell
 powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\build\Export-ReadmeImages.ps1
 ```
 
-The capture uses example folders, a fixed app list and a minute of sample resource readings. Home gets its icons from locally installed apps and uses its standard symbols when an icon is unavailable. Review all four PNGs in `.github/assets/` with the UI change. Run `python -B build/readme-images.py` to check the captured inputs and images. The release workflow runs the same check.
+The capture uses example folders, a fixed app list, two fictional WordPress sites and a minute of sample resource readings. Home gets its icons from locally installed apps and uses its standard symbols when an icon is unavailable. Review all five PNGs in `.github/assets/` with the UI change. Check that the Servers tab shows only the example sites. Run `python -B build/readme-images.py` to check the captured inputs and images. The release workflow runs the same check.
 
 Run the test driver in Windows PowerShell 5.1. It runs up to eight independent suites at a time in separate processes, leaving two logical processors available where possible. The log groups output and timing by suite. Install Python 3.11 or later to include the Python checks.
 
@@ -45,6 +45,17 @@ On a disposable installation, enable **Shell** and an enrolled SSH editor. Right
 The offline driver includes the Linux installer fixtures. To run them separately on Linux, use `python3 -IB tests/AgentsWSL.Installer.Tests.py`. They exercise cached setup, newer Ubuntu patches, package repair and download failures with temporary files and stand-ins for the package manager and network.
 
 Run `python3 -IB tests/AgentsWSL.GitPolicy.Tests.py` as an ordinary Linux user, then run `sudo python3 -IB tests/AgentsWSL.GitPolicy.Tests.py GateCredentialTests`. The latter uses a temporary directory on a Linux filesystem with set-ID support. An inert executable reports the credentials it receives when the restriction is enabled and after a simulated package upgrade. Neither test runs Git or changes the system installation.
+
+## WordPress previews
+
+Run the optional integration test as the Linux agent with Servers enabled, managed MySQL, PHP and nginx installed, and a clean, unpacked WordPress release with built assets. From the project root run both variants.
+
+```sh
+python3 -IB tests/Test-WordPressPreview.py /path/to/wordpress
+python3 -IB tests/Test-WordPressPreview.py /path/to/wordpress --fixed-url
+```
+
+Each run copies WordPress to a disposable environment. It checks the numeric URL, simulates a forwarded browser address with a different port, then returns to the numeric URL. Check that the home page, redirects, login cookies, dashboard, styles and scripts pass on both hosts. The second run pins `WP_HOME` and `WP_SITEURL` to the numeric URL. Both runs check the host filter and, if installed, phpMyAdmin's separate access controls.
 
 ## Interface checks
 

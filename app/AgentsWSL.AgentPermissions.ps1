@@ -202,7 +202,11 @@ function Get-AgentsAppPermissions ( [string] $Client, [string] $Directory ) {
 
 				if ( -not (Test-AgentsPermissionFields $profile 'extends', 'description', 'network', 'workspace_roots') ) { return }
 
-				if ( -not ':workspace'.Equals( $profile['extends'] ) ) { return }
+				if ( ':read-only'.Equals( $profile['extends'] ) ) {
+					# Preserve the narrower file policy. Do not copy any
+					# custom roots or expand its network permissions.
+					$preferences.preset = ':read-only'
+				} elseif ( -not ':workspace'.Equals( $profile['extends'] ) ) { return }
 
 				if ( $profile.ContainsKey( 'description' ) -and $profile['description'] -isnot [string] ) { return }
 
@@ -210,7 +214,7 @@ function Get-AgentsAppPermissions ( [string] $Client, [string] $Directory ) {
 					$net = $profile['network']
 
 					if ( -not (Test-AgentsPermissionFields $net 'enabled') -or $net['enabled'] -isnot [bool] ) { return }
-					$preferences.network = $net['enabled']
+					if ( -not $preferences.ContainsKey( 'preset' ) ) { $preferences.network = $net['enabled'] }
 				}
 
 				if ( $profile.ContainsKey( 'workspace_roots' ) ) {
@@ -222,6 +226,9 @@ function Get-AgentsAppPermissions ( [string] $Client, [string] $Directory ) {
 						if ( $enabled -isnot [bool] -or -not $enabled ) { return }
 					}
 				}
+			} elseif ( -not $config.ContainsKey( 'default_permissions' ) -and -not $config.ContainsKey( 'permissions' ) -and
+				'read-only'.Equals( $config['sandbox_mode'] ) ) {
+				$preferences.preset = ':read-only'
 			} elseif ( -not $config.ContainsKey( 'default_permissions' ) -and -not $config.ContainsKey( 'permissions' ) -and
 				'workspace-write'.Equals( $config['sandbox_mode'] ) ) {
 				$policy = $config['sandbox_workspace_write']

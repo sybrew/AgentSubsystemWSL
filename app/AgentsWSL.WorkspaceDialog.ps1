@@ -263,7 +263,7 @@ function Show-UiNamedWorkspaces {
 		$name.AccessibleName = $label.Text
 		$name.Dock           = 'Fill'
 		$name.Margin         = [Windows.Forms.Padding]::new( 0, 0, 0, 12 )
-		Add-UiLine $right $name
+		Add-UiLine $right ( [AgentsWSL.TextEditorFrame]::new( $name, 1 ) )
 		Add-UiLine $right $members -Fill
 
 		$new      = New-UiButton '+ New' 'NewWorkspace'

@@ -140,10 +140,12 @@ if ( $TestDistro ) {
 	$command = '--distribution-id {0:B} -u agent --cd / --exec /usr/local/bin/agentswsl-launch /usr/bin/env --chdir "/work/{1} & ; %path%" /bin/bash -l' -f [guid]::NewGuid(), [char]0x03a9
 	$expectTerminal = $false
 	Start-AgentsWslTerminal $command
-	$command = $command.Replace('/bin/bash -l', 'grok')
-	$expectedClient = 'grok'
-	Start-AgentsWslTerminal $command -DirectClient grok
-	Assert-Environment ( $script:launchCount -eq 5 ) 'Missing terminal launch.'
+	$baseCommand = $command
+	foreach ( $expectedClient in 'grok', 'agy', 'claude' ) {
+		$command = $baseCommand.Replace('/bin/bash -l', $expectedClient)
+		Start-AgentsWslTerminal $command -DirectClient $expectedClient
+	}
+	Assert-Environment ( $script:launchCount -eq 7 ) 'Missing terminal launch.'
 }
 
 & {

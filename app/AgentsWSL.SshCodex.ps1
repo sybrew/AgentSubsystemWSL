@@ -4,9 +4,9 @@
 . (Join-Path $PSScriptRoot 'AgentsWSL.Apps.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.CodexPreferences.ps1')
 
-# Codex and Claude desktop discover their named hosts in the user's Windows OpenSSH config.
+# Codex, T3 Code and Claude desktop discover their named hosts in the user's Windows OpenSSH config.
 function Assert-AgentsDesktopSshRoute {
-	param([string]$SshConfigPath, [string]$UserConfig, [ValidateSet('codex', 'claude')][string]$App = 'codex')
+	param([string]$SshConfigPath, [string]$UserConfig, [ValidateSet('codex', 'claude', 't3')][string]$App = 'codex')
 
 	$hostAlias = 'agentswsl-' + $App
 
@@ -41,10 +41,10 @@ function Assert-AgentsDesktopSshRoute {
 function Register-AgentsDesktopSshAlias {
 	param([Parameter(Mandatory)][string]$SshConfigPath,
 		  [string]$UserConfig = (Join-Path ([Environment]::GetFolderPath('UserProfile')) '.ssh\config'),
-		  [ValidateSet('codex', 'claude')][string]$App = 'codex')
+		  [ValidateSet('codex', 'claude', 't3')][string]$App = 'codex')
 
 	$hostAlias = 'agentswsl-' + $App
-	$title     = if ( $App -eq 'claude' ) { 'Claude' } else { 'Codex' }
+	$title     = if ( $App -eq 'claude' ) { 'Claude' } elseif ( $App -eq 't3' ) { 'T3 Code' } else { 'Codex' }
 	$fragment  = Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($SshConfigPath))) 'host.conf'
 
 	if ( -not [IO.File]::Exists($fragment) ) {

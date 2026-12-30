@@ -462,6 +462,41 @@ class PolicyTests(unittest.TestCase):
         self.assertIn('Continue independent authorized work unless', rule)
         self.assertNotIn('If a command is refused, stop', rule)
 
+    def test_service_guidance_is_independent_of_version_control(self):
+        for enabled in (False, True):
+            policy.sync_rules(self.root, enabled, 'other guidance', services=DEFAULTS['Services'])
+            for name in ('.codex/AGENTS.md', '.grok/AGENTS.md', '.config/opencode/AGENTS.md',
+                         '.claude/CLAUDE.md', '.gemini/GEMINI.md', '.copilot/copilot-instructions.md'):
+                text = (self.root / name).read_text()
+                self.assertIn('Servers > Tools', text)
+                self.assertIn('install only the missing tools', text)
+                self.assertIn('Leave existing tools selected', text)
+                self.assertIn('agents-php', text)
+                self.assertIn('agents-services memory', text)
+                self.assertIn('remaining server budget', text)
+                self.assertIn('Reduce concurrency', text)
+                self.assertIn('agents-services tools', text)
+                self.assertIn('If `ServersEnabled` is false', text)
+                self.assertIn('Do not start a replacement server', text)
+                self.assertIn('Servers > Enable servers', text)
+                self.assertIn('agents-services create --workspace "<environment name>" --tools mysql,php,nginx', text)
+                self.assertIn('--tools nginx for static previews', text)
+                self.assertIn('--tools mysql for database-only tests', text)
+                self.assertIn('--fast-tests only for reproducible tests with disposable data', text)
+                self.assertIn('Never combine fast tests with --keep', text)
+                self.assertIn('returned Session ID', text)
+                self.assertIn('share the assigned numeric URL', text)
+                self.assertIn('AGENTS_PREVIEW_ORIGIN', text)
+                self.assertIn('Never save a forwarded port', text)
+                self.assertIn('agents-services finish', text)
+                self.assertIn('other guidance', text)
+            policy.sync_rules(self.root, enabled, 'other guidance', services='')
+            text = (self.root / '.codex/AGENTS.md').read_text()
+            self.assertNotIn('agents-services', text)
+            self.assertNotIn('ServersEnabled', text)
+            self.assertNotIn('agents-php', text)
+            self.assertNotIn('--fast-tests', text)
+
     def test_independent_instruction_choices_and_effective_restriction(self):
         path = self.root / '.codex/AGENTS.md'
         self.assertIn('at most once per session', DEFAULTS['Dependency'])
@@ -512,7 +547,7 @@ class PolicyTests(unittest.TestCase):
         override.write_bytes(b'\xef\xbb\xbfkeep this override')
         custom = "Keep the operator's `$notes` in order.\n\n\u8c22\u8c22."
         paths = [cursor, override, *(self.root / path for path in
-                 ('.codex/AGENTS.md', '.grok/AGENTS.md', '.claude/CLAUDE.md',
+                 ('.codex/AGENTS.md', '.grok/AGENTS.md', '.claude/CLAUDE.md', '.config/opencode/AGENTS.md',
                   '.gemini/GEMINI.md', '.copilot/copilot-instructions.md'))]
         for enabled in (True, False, True):
             policy.sync_rules(self.root, enabled, custom, git=GIT_INSTRUCTION)

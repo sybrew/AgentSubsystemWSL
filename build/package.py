@@ -20,7 +20,7 @@ SOURCE_METADATA = {
 }
 README_IMAGES = {
     f'.github/assets/{name}.png': f'docs/{name}.png'
-    for name in ('home', 'folder-access', 'inbox', 'wsl-resources')
+    for name in ('home', 'folder-access', 'inbox', 'servers', 'wsl-resources')
 }
 RUNTIME_FILES = BUILD_PRODUCTS | {
     'AgentsWSL.ps1', 'AgentsWSL.SshProxy.ps1', 'LICENSE', 'README.md', 'Setup.cmd', 'Setup.ps1',
@@ -39,7 +39,7 @@ def package_members(source_only=False):
         raise ValueError('The package file list is empty or contains duplicates')
 
     members = []
-    public_path = r'[A-Za-z0-9][A-Za-z0-9.-]*(?:/[A-Za-z0-9][A-Za-z0-9.-]*)*'
+    public_path = r'[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*'
 
     for name in names:
         if name not in SOURCE_METADATA and name not in README_IMAGES and not re.fullmatch(public_path, name):

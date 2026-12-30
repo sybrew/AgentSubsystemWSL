@@ -19,9 +19,10 @@ using Microsoft::WRL::ClassicCom;
 namespace {
 	constexpr GUID firstCommand = { 0xbf9c9c4b, 0xcdd1, 0x42ac, { 0x8b, 0x1b, 0x39, 0x20, 0xb2, 0xc7, 0x81, 1 } };
 	constexpr BYTE backgroundGroup = 0x82;
+	// Each index maps to a saved COM class ID. Append new apps to keep existing verbs stable.
 	const wchar_t* const apps[] = {
 		L"ssh:grok-build", L"ssh:antigravity", L"ssh:vscode", L"ssh:codex", L"ssh:claude",
-		L"grok", L"codex", L"agy", L"claude", L"bash"
+		L"grok", L"codex", L"agy", L"claude", L"bash", L"opencode"
 	};
 	LONG references = 0;
 

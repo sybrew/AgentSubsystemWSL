@@ -57,7 +57,7 @@ class WorkspaceTests(unittest.TestCase):
         paths['/proc/self/mountinfo'].write_text('\n'.join(TABLE))
         paths['/etc/agentswsl-hide-roots'].write_text('/work/web\n')
         marker, pending = self.home / 'marker', self.home / 'pending'
-        payload = json.dumps({'key': KEY, 'folders': [MEMBER], 'original': 'b' * 64}).encode()
+        payload = json.dumps({'key': KEY, 'folders': [MEMBER], 'original': 'b' * 64, 'writeRoots': []}).encode()
         stream = io.BytesIO(payload)
         launch = GUEST['main']
         publish = Mock()
@@ -82,62 +82,113 @@ class WorkspaceTests(unittest.TestCase):
             publish.assert_called_once_with(self.home, KEY, [{'name': MEMBER['name'], 'path': MEMBER['path']}],
                                             'b' * 64, {}, launcher='sync')
 
-    def test_direct_terminal_inherits_no_additional_project_paths(self):
+    def test_direct_terminals_use_only_verified_shares_and_preserve_network_preferences(self):
         terminal = GUEST['terminal_arguments']
+        request = {'permissions': {}, 'writeRoots': ['/work/web', '/work/docs', '/work/late', '/work/other']}
+        mounts = {'/work/web', '/work/other', '/work/unrequested'}
+        extra = ['--add-dir', '/work/web', '--add-dir', '/work/other']
+        for client in ('codex', 'grok', 'agy', 'claude'):
+            plan = request | {'client': client}
+            self.assertEqual(terminal(self.home, plan, set()), [client])
+            args = terminal(self.home, plan, mounts)
+            if client == 'claude':
+                self.assertEqual(args[:2], ['claude', '--settings'])
+                self.assertEqual(json.loads(args[2]), {'permissions': {'additionalDirectories': extra[1::2]}})
+            else:
+                self.assertEqual(args, [client, *extra])
+
         for enabled, profile in ((True, 'workspace'), (False, 'strict')):
-            self.assertEqual(terminal(self.home, {'grok': {'network': enabled}}), ['grok', '--sandbox', profile])
-            args = terminal(self.home, {'codex': {'network': enabled, 'reviewer': 'auto_review'}})
+            plan = request | {'client': 'grok', 'permissions': {'grok': {'network': enabled}}}
+            self.assertEqual(terminal(self.home, plan, mounts), ['grok', '--sandbox', profile, *extra])
+            plan = request | {'client': 'codex', 'permissions': {'codex': {'network': enabled, 'reviewer': 'auto_review'}}}
+            args = terminal(self.home, plan, mounts)
             self.assertEqual(args[0], 'codex')
-            self.assertEqual(args[1::2], ['-c'] * 5)
-            settings = tomllib.loads('\n'.join(args[2::2]))
+            self.assertEqual(args[-4:], extra)
+            self.assertEqual(args[1:-4:2], ['-c'] * 5)
+            settings = tomllib.loads('\n'.join(args[2:-4:2]))
             self.assertEqual(settings['approvals_reviewer'], 'auto_review')
             self.assertEqual(settings['approval_policy'], 'on-request')
             self.assertEqual(settings['permissions'][settings['default_permissions']],
                              {'extends': ':workspace', 'network': {'enabled': enabled}})
-        self.assertEqual(terminal(self.home, {'codex': {'preset': ':read-only'}}),
-                         ['codex', '-c', 'default_permissions = ":read-only"'])
+        plan = request | {'client': 'codex', 'permissions': {'codex': {'preset': ':read-only'}}}
+        self.assertEqual(terminal(self.home, plan, mounts), ['codex', '-c', 'default_permissions = ":read-only"'])
         self.assertFalse(any(self.home.iterdir()))
-        for invalid in ({}, {'bash': {}}, {'codex': {}, 'grok': {}}, {'codex': {'paths': ['/']}},
-                        {'grok': {'network': 'true'}}, {'codex': {'reviewer': 'never'}}):
-            with self.assertRaises(ValueError):
-                terminal(self.home, invalid)
+        for invalid in ({}, {'bash': {}}, plan | {'client': 'bash'}, plan | {'permissions': {'grok': {}}},
+                        plan | {'permissions': {'codex': {'paths': ['/']}}}, plan | {'path': '/tmp'},
+                        plan | {'permissions': {'codex': {'reviewer': 'never'}}}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                terminal(self.home, invalid, mounts)
 
-    def test_default_editor_accepts_only_one_client_without_project_paths(self):
-        request = {'defaultEditor': True, 'launcher': 'codex-desktop', 'permissions': {}}
+    def test_default_editor_rejects_foreign_paths_and_client_preferences(self):
+        request = {'defaultEditor': True, 'launcher': 'codex-desktop', 'permissions': {}, 'writeRoots': ['/work/web']}
         prepare = GUEST['prepare_default_editor']
-        for extra in ({'defaultEditor': 1}, {'launcher': 'sync'}, {'launcher': 'codex'}, {'folders': [MEMBER]},
+        for extra in ({'defaultEditor': 1}, {'launcher': 'shell'}, {'launcher': 'codex'}, {'folders': [MEMBER]},
                       {'key': KEY}, {'original': 'b' * 64}, {'path': '/tmp'}, {'permissions': None},
                       {'permissions': {'codex': {'paths': [MEMBER['path']]}}},
                       {'permissions': {'grok-build': {'network': True}}}):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
-                prepare(self.home, request | extra)
+                prepare(self.home, request | extra, {'/work/web'})
         self.assertFalse((self.home / 'Workspace').exists())
 
-    def test_default_editor_still_requires_protection_receipt(self):
+    def test_default_editor_and_terminal_require_receipt_and_exclude_pending_roots(self):
         receipt = self.home / 'marker'
-        paths = {'/home/agent': self.home, '/run/agentswsl-mask-ready': receipt}
-        request = {'defaultEditor': True, 'launcher': 'grok-build', 'permissions': {}}
+        roots, pending, mounts = (self.home / name for name in ('roots', 'pending', 'mountinfo'))
+        paths = {
+            '/home/agent': self.home, '/run/agentswsl-mask-ready': receipt,
+            '/etc/agentswsl-hide-roots': roots, '/run/agentswsl-pending-folders': pending,
+            '/proc/self/mountinfo': mounts,
+        }
+        request = {'defaultEditor': True, 'launcher': 'grok-build', 'permissions': {}, 'writeRoots': ['/work/web']}
         stream = io.BytesIO(json.dumps(request).encode())
         launch = GUEST['main']
         prepare = Mock()
         account = SimpleNamespace(pw_name='agent')
+        roots.write_text('/work/web\n')
+        pending.write_text('/work/web\n')
+        mounts.write_text('\n'.join(TABLE))
+        plan = {'client': 'codex', 'permissions': {}, 'writeRoots': ['/work/web']}
+        argv = ['fixture', '--terminal', base64.b64encode(json.dumps(plan).encode()).decode()]
         with (patch.dict(launch.__globals__, Path=paths.__getitem__, prepare_default_editor=prepare),
               patch.dict(sys.modules, pwd=SimpleNamespace(getpwuid=lambda _: account)),
               patch.object(sys, 'stdin', SimpleNamespace(buffer=stream)),
+              patch.object(os, 'execvp') as execute,
               patch.object(os, 'geteuid', create=True, return_value=1000)):
             with self.assertRaisesRegex(ValueError, 'protection check'):
                 launch()
+            with patch.object(sys, 'argv', argv), self.assertRaisesRegex(ValueError, 'protection check'):
+                launch()
             prepare.assert_not_called()
+            execute.assert_not_called()
             receipt.write_text('fixture')
             launch()
-            prepare.assert_called_once_with(self.home, request)
+            prepare.assert_called_once_with(self.home, request, set())
+            with patch.object(sys, 'argv', argv), patch.dict(launch.__globals__, codex_home_settings=Mock(return_value=(None, None, {}))):
+                launch()
+                execute.assert_called_once_with('codex', ['codex'])
+                pending.unlink()
+                launch()
+                execute.assert_called_with('codex', ['codex', '--add-dir', '/work/web'])
+                roots.write_text('/work/other\n')
+                launch()
+                execute.assert_called_with('codex', ['codex'])
+                argv[-1] = 'A' * 16001
+                with self.assertRaisesRegex(ValueError, 'Invalid terminal preferences'):
+                    launch()
+
+    def test_reject_invalid_or_duplicate_write_roots(self):
+        grants = GUEST['workspace_grants']
+        for invalid in (None, '', '/work/web', {}, [None], [1], ['/'], ['/work'], ['/dump'], ['/tmp/a'],
+                        ['/work/web', '/work/web'], ['/work/./web'], ['/work/..'], ['/work/../web'],
+                        ['/work/web/'], ['/work//web'], ['/work/web\n'], ['/work/w é'], ['/work/web\\a']):
+            with self.subTest(roots=invalid), self.assertRaises(ValueError):
+                grants({'writeRoots': invalid}, {'/work/web'})
+        with self.assertRaises(ValueError):
+            grants({'folders': [MEMBER | {'writable': True}]}, {'/work/web'})
+        valid = ['/work/team/project-1.0', '/work/A___', '/work/Z']
+        self.assertEqual(grants({'writeRoots': valid}, set(valid))['codex']['paths'], valid)
 
     def test_codex_roots_require_requested_and_mounted_write_access(self):
-        copies = [MEMBER | {'name': 'Project', 'path': '/work/web/Client "A" & Ω', 'writable': True},
-                  {'root': '/work/docs', 'path': '/work/docs', 'name': 'Docs', 'writable': True},
-                  MEMBER | {'writable': False},
-                  MEMBER | {'name': 'Malformed', 'path': '/work/web/Test', 'writable': 'true'}]
-        request = {'key': KEY, 'folders': copies}
+        request = {'key': KEY, 'folders': [MEMBER], 'writeRoots': ['/work/web', '/work/docs']}
         roots = GUEST['mounted_roots']({'/work/web', '/work/docs'}, TABLE, writable_only=True)
         self.assertEqual(roots, {'/work/web'})
         grants = GUEST['workspace_grants']
@@ -145,16 +196,18 @@ class WorkspaceTests(unittest.TestCase):
         data = tomllib.loads(files(grants(request, roots))[GUEST['CODEX']].decode())
         self.assertEqual(data['default_permissions'], 'agentsubsystem')
         self.assertEqual(data['permissions']['agentsubsystem'],
-                         {'extends': ':workspace', 'workspace_roots': {copies[0]['path']: True}})
+                         {'extends': ':workspace', 'workspace_roots': {'/work/web': True}})
         self.assertNotIn('approval_policy', data)
-        for row in (TABLE[0].replace('rw,aname', 'ro,aname'), TABLE[0].replace('rw,nosuid', 'ro,nosuid')):
+        for row in (TABLE[0].replace('rw,aname', 'ro,aname'), TABLE[0].replace('rw,nosuid', 'ro,nosuid'),
+                    TABLE[0].replace('drvfs', 'drvfs-extra'), TABLE[0].replace(' / /work', ' /sub /work')):
             self.assertFalse(GUEST['mounted_roots'](roots, [row], writable_only=True))
         self.assertFalse(GUEST['mounted_roots'](roots, TABLE + [TABLE[0]], writable_only=True))
         self.assertEqual(grants(request, set()), {})
+        self.assertEqual(grants(request | {'writeRoots': []}, roots), {})
 
     def test_client_permissions_are_independent_and_require_explicit_booleans(self):
         grants = GUEST['workspace_grants']
-        request = {'folders': [MEMBER | {'writable': False}]}
+        request = {'folders': [MEMBER | {'writable': False}], 'writeRoots': []}
         self.assertEqual(grants(request, {'/work/web'}), {})
         request['permissions'] = {'codex': {'network': True}}
         files = GUEST['permission_files'](grants(request, {'/work/web'}))
@@ -174,7 +227,7 @@ class WorkspaceTests(unittest.TestCase):
         for mode in (':read-only', ':workspace'):
             for reviewer in ('user', 'auto_review'):
                 prefs = {'preset': mode, 'reviewer': reviewer}
-                selected = grants({'folders': [], 'permissions': {'codex': prefs}}, set())
+                selected = grants({'writeRoots': [], 'permissions': {'codex': prefs}}, set())
                 block = GUEST['permission_files'](selected)[GUEST['CODEX']]
                 expected = {'default_permissions': mode, 'approval_policy': 'on-request', 'approvals_reviewer': reviewer}
                 self.assertEqual(tomllib.loads(block.decode()), expected)
@@ -183,18 +236,18 @@ class WorkspaceTests(unittest.TestCase):
         for prefs in ({'preset': ':danger-full-access'}, {'reviewer': 'never'},
                       {'preset': ':read-only', 'paths': ['/work/other']}, {'preset': ':read-only', 'network': True}):
             with self.assertRaises(ValueError):
-                grants({'folders': [], 'permissions': {'codex': prefs}}, set())
+                grants({'writeRoots': [], 'permissions': {'codex': prefs}}, set())
 
-    def test_client_adapters_preserve_network_scope_and_exact_member_paths(self):
-        path = '/work/web/Client "A" & Ω'
-        folders = [MEMBER | {'path': path, 'writable': True},
-                   {'path': '/work/docs', 'root': '/work/docs', 'writable': True}]
+    def test_client_adapters_preserve_network_scope_and_exact_share_paths(self):
+        path = '/work/web'
+        folders = [MEMBER | {'path': '/work/web/Client "A" & Ω', 'writable': True}]
         for network in (True, False, None):
             policy = {}
             if network is not None:
                 policy['network'] = network
             clients = dict.fromkeys(('codex', 'grok', 'grok-build'), policy)
-            grants = GUEST['workspace_grants']({'folders': folders, 'permissions': clients}, {'/work/web'})
+            request = {'folders': folders, 'permissions': clients, 'writeRoots': [path, '/work/docs']}
+            grants = GUEST['workspace_grants'](request, {path})
             files = GUEST['permission_files'](grants)
             for app in grants:
                 self.assertEqual(grants[app]['paths'], [path])
@@ -208,45 +261,55 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(hint('shell', grants), '')
             arg = hint('agy', grants)
             self.assertEqual(json.loads(zlib.decompress(base64.b64decode(arg))), [path])
+            self.assertEqual(hint('grok-build', grants), 'folder')
+            build = json.loads(files['.cursor/sandbox.json'])
+            self.assertEqual(build['additionalReadwritePaths'], [path])
             if network is None:
                 self.assertEqual(hint('grok', grants), arg)
                 self.assertNotIn('.grok/sandbox.toml', files)
-                self.assertNotIn('.cursor/sandbox.json', files)
-                self.assertEqual(hint('grok-build', grants), '')
+                self.assertNotIn('networkPolicy', build)
             else:
-                self.assertEqual(hint('grok-build', grants), 'folder')
-                build = json.loads(files['.cursor/sandbox.json'])
-                self.assertEqual(build['additionalReadwritePaths'], [path])
                 self.assertEqual(build['networkPolicy']['default'], 'allow' if network else 'deny')
                 self.assertEqual(hint('grok', grants), 'profile')
                 grok = tomllib.loads(files['.grok/sandbox.toml'].decode())['profiles']['agentsubsystem']
                 self.assertEqual(grok, {'extends': 'workspace', 'restrict_network': not network, 'read_write': [path]})
 
-    def test_write_access_follows_verified_members_across_global_modes(self):
+    def test_write_access_follows_verified_shares_across_global_modes(self):
         grants = GUEST['workspace_grants']
-        member = MEMBER | {'writable': True}
-        request = {'folders': [member], 'launcher': 'codex-desktop'}
+        request = {'folders': [MEMBER], 'launcher': 'codex-desktop', 'writeRoots': ['/work/web']}
         for preferences in ({}, {'preset': ':workspace', 'reviewer': 'user'}, {'network': True}, {'network': False}):
             request['permissions'] = {'codex': preferences}
             current = grants(request, {'/work/web'})
-            self.assertEqual(current['codex']['paths'], [member['path']])
+            self.assertEqual(current['codex']['paths'], ['/work/web'])
             content = GUEST['permission_files'](current)[GUEST['CODEX']]
             profile = tomllib.loads(content.decode())
             self.assertEqual(profile['default_permissions'], 'agentsubsystem')
-            self.assertEqual(profile['permissions']['agentsubsystem']['workspace_roots'], {member['path']: True})
-            for revoked in (grants(request, set()), grants(request | {'folders': [MEMBER]}, {'/work/web'})):
+            self.assertEqual(profile['permissions']['agentsubsystem']['workspace_roots'], {'/work/web': True})
+            for revoked in (grants(request, set()), grants(request | {'writeRoots': []}, {'/work/web'})):
                 self.assertFalse(revoked.get('codex', {}).get('paths'))
         request['permissions'] = {'codex': {'preset': ':read-only'}}
         self.assertFalse(grants(request, {'/work/web'})['codex']['paths'])
 
-    def test_workspace_launch_only_provides_its_own_writable_members(self):
+    def test_workspace_membership_does_not_change_permissions(self):
         grants = GUEST['workspace_grants']
-        for path in ('/work/web/A', '/work/web/B'):
-            request = {'folders': [MEMBER | {'path': path, 'writable': True}]}
-            for app in ('codex', 'claude', 'grok', 'agy'):
-                prefs = grants(request | {'launcher': app}, {'/work/web'})
-                self.assertEqual(prefs, {app: {'paths': [path], 'network': None}})
-            self.assertEqual(grants(request | {'launcher': 'shell'}, {'/work/web'}), {})
+        paths = ['/work/web', '/work/other']
+        for folders in ([], [MEMBER], [MEMBER | {'path': '/work/web/B', 'writable': False}]):
+            request = {'folders': folders, 'writeRoots': paths}
+            for app in ('codex', 'claude', 'grok', 'grok-build', 'agy'):
+                prefs = grants(request | {'launcher': app}, set(paths))
+                self.assertEqual(prefs, {app: {'paths': paths, 'network': None}})
+            self.assertEqual(grants(request | {'launcher': 'shell'}, set(paths)), {})
+
+    def test_custom_read_only_profile_precedes_workspace_and_terminal_grants(self):
+        current = {'default_permissions': 'restricted', 'permissions': {'restricted': {'extends': ':read-only'}}}
+        request = {'client': 'codex', 'permissions': {'codex': {'network': True}}, 'writeRoots': ['/work/web']}
+        args = GUEST['terminal_arguments']
+        profile = GUEST['codex_profile'](True, ['/work/web'])
+        with patch.dict(args.__globals__, codex_home_settings=Mock(return_value=(None, None, current))):
+            self.assertEqual(args(self.home, request, {'/work/web'}), ['codex'])
+            self.assertEqual(GUEST['check_codex_profile'](self.home, profile, True, None, None), b'')
+        current['default_permissions'] = ':workspace'
+        self.assertFalse(GUEST['codex_read_only'](current))
 
     def test_project_profile_preserves_unrelated_preferences_and_rejects_conflicts(self):
         profile = GUEST['codex_profile'](True, [])
@@ -335,6 +398,49 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(list((self.home / KEY).iterdir()), [])
 
 
+@unittest.skipUnless(os.name == 'posix', 'uses the Linux VS Code server and file attributes')
+class RemoteSettingsTests(unittest.TestCase):
+    def setUp(self):
+        area = tempfile.TemporaryDirectory()
+        self.addCleanup(area.cleanup)
+        self.home = Path(area.name)
+        self.server = self.home / '.vscode-server'
+        self.settings = self.server / 'data/Machine/settings.json'
+        self.sync = GUEST['sync_vscode']
+
+    def test_only_manage_the_remote_sandbox_paths(self):
+        paths = ['/work/tools', '/work/shared']
+        self.sync(self.home, paths)
+        self.assertFalse(self.server.exists())
+        self.sync(self.home, paths, launching=True)
+        key = 'chat.agent.sandbox.fileSystem.userConfiguredPaths'
+        self.assertEqual(json.loads(self.settings.read_bytes()), {key: {'readwritePaths': paths}})
+        self.sync(self.home, paths[:1])
+        self.assertEqual(json.loads(self.settings.read_bytes())[key]['readwritePaths'], paths[:1])
+        self.sync(self.home, [])
+        self.assertFalse(self.settings.exists())
+
+    def test_existing_settings_and_later_edits_survive(self):
+        self.settings.parent.mkdir(parents=True)
+        custom = b'{ /* user settings */ "chat.agent.sandbox.enabled": "on" }'
+        self.settings.write_bytes(custom)
+        self.sync(self.home, ['/work/web'], launching=True)
+        self.assertEqual(self.settings.read_bytes(), custom)
+        self.settings.unlink()
+        self.sync(self.home, ['/work/web'])
+        self.settings.write_bytes(custom)
+        self.sync(self.home, [])
+        self.assertEqual(self.settings.read_bytes(), custom)
+
+    def test_never_follow_a_redirected_server_directory(self):
+        other = self.home / 'elsewhere'
+        other.mkdir()
+        self.server.symlink_to(other)
+        with self.assertRaises(OSError):
+            self.sync(self.home, ['/work/web'], launching=True)
+        self.assertEqual(list(other.iterdir()), [])
+
+
 @unittest.skipUnless(os.name == 'posix', 'uses the Linux workspace filesystem and advisory lock')
 class LinuxWorkspaceTests(unittest.TestCase):
     def setUp(self):
@@ -358,8 +464,63 @@ class LinuxWorkspaceTests(unittest.TestCase):
         profiles = {GUEST['CODEX']: GUEST['codex_profile'](network or None, paths)} if network or paths else {}
         GUEST['prepare'](self.home, KEY, folders, profiles=profiles)
 
-    def test_default_editor_applies_and_removes_only_the_selected_app_settings(self):
+    def test_default_refresh_grants_and_revokes_writes_without_changing_client_preferences(self):
         prepare = GUEST['prepare_default_editor']
+        landing = self.home / 'Workspace'
+        request = {'defaultEditor': True, 'launcher': 'sync', 'permissions': {'codex': {'network': True}},
+                   'writeRoots': ['/work/web', '/work/docs']}
+        prepare(self.home, request, {'/work/web'})
+        self.assertFalse(landing.exists())
+        landing.mkdir(mode=0o700)
+        config = landing / GUEST['CODEX']
+        config.parent.mkdir(mode=0o700)
+        custom = b'# my preference\nmodel = "sample"\n'
+        config.write_bytes(custom)
+        grok = landing / '.cursor/sandbox.json'
+        claude = landing / '.claude/settings.local.json'
+        for writable in (set(), {'/work/web'}, {'/work/docs', '/work/web'}, set()):
+            prepare(self.home, request, writable)
+            settings = tomllib.loads(config.read_text())
+            self.assertEqual(settings['model'], 'sample')
+            profile = settings['permissions']['agentsubsystem']
+            self.assertTrue(profile['network']['enabled'])
+            self.assertEqual(profile.get('workspace_roots', {}), dict.fromkeys(writable, True))
+            if writable:
+                self.assertEqual(set(json.loads(grok.read_text())['additionalReadwritePaths']), writable)
+                self.assertEqual(set(json.loads(claude.read_text())['permissions']['additionalDirectories']), writable)
+            else:
+                self.assertFalse(grok.exists())
+                self.assertFalse(claude.exists())
+        prepare(self.home, request | {'permissions': {}, 'writeRoots': []}, {'/work/web'})
+        self.assertEqual(config.read_bytes(), custom)
+        self.assertFalse(self.store.exists())
+
+    def test_custom_default_editor_file_does_not_block_independent_profiles(self):
+        prepare = GUEST['prepare_default_editor']
+        landing = self.home / 'Workspace'
+        landing.mkdir(mode=0o700)
+        request = {'defaultEditor': True, 'launcher': 'sync', 'permissions': {}, 'writeRoots': ['/work/web']}
+        grok = landing / '.cursor/sandbox.json'
+        grok.parent.mkdir(mode=0o700)
+        grok.write_text('{"custom":true}')
+        remote = self.home / '.vscode-server/data/Machine/settings.json'
+        remote.parent.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, 'custom settings'):
+            prepare(self.home, request, {'/work/web'})
+        self.assertTrue((landing / GUEST['CODEX']).is_file())
+        self.assertTrue((landing / '.claude/settings.local.json').is_file())
+        key = 'chat.agent.sandbox.fileSystem.userConfiguredPaths'
+        self.assertEqual(json.loads(remote.read_bytes())[key]['readwritePaths'], ['/work/web'])
+        prepare(self.home, request, set())
+        self.assertFalse(remote.exists())
+        self.assertFalse((landing / GUEST['CODEX']).exists())
+        self.assertFalse((landing / '.claude/settings.local.json').exists())
+        self.assertEqual(grok.read_text(), '{"custom":true}')
+
+    def test_default_editor_applies_and_removes_only_the_selected_app_settings(self):
+        def prepare(home, request):
+            GUEST['prepare_default_editor'](home, request | {'writeRoots': []}, set())
+
         desktop = {'defaultEditor': True, 'launcher': 'codex-desktop', 'permissions': {'codex': {'network': True}}}
         editor = {'defaultEditor': True, 'launcher': 'grok-build', 'permissions': {'grok-build': {'network': False}}}
         directory = self.home / 'Workspace'
@@ -393,7 +554,8 @@ class LinuxWorkspaceTests(unittest.TestCase):
             prepare(self.home, desktop)
             self.assertNotEqual(codex.read_bytes(), before)
             home_config.write_bytes(restrictive)
-            self.assertEqual(GUEST['terminal_arguments'](self.home, {'codex': {'network': True}}), ['codex'])
+            direct = {'client': 'codex', 'permissions': {'codex': {'network': True}}, 'writeRoots': ['/work/web']}
+            self.assertEqual(GUEST['terminal_arguments'](self.home, direct, {'/work/web'}), ['codex'])
             inode = home_config.stat().st_ino
             for request in (desktop, preset):
                 prepare(self.home, request)
@@ -402,7 +564,9 @@ class LinuxWorkspaceTests(unittest.TestCase):
                 self.assertEqual(home_config.stat().st_ino, inode)
 
     def test_default_editor_rejects_redirects_and_preserves_manual_settings(self):
-        prepare = GUEST['prepare_default_editor']
+        def prepare(home, request):
+            GUEST['prepare_default_editor'](home, request | {'writeRoots': []}, set())
+
         desktop = {'defaultEditor': True, 'launcher': 'codex-desktop', 'permissions': {'codex': {'network': True}}}
         directory = self.home / 'Workspace'
         project = Path(self.folders[0]['path'])
@@ -475,7 +639,7 @@ class LinuxWorkspaceTests(unittest.TestCase):
         config.write_bytes(before)
         profiles = {GUEST['CODEX']: GUEST['codex_profile'](True, [self.folders[0]['path']])}
         prepare = GUEST['prepare']
-        with patch.dict(prepare.__globals__, publish=Mock(side_effect=OSError('fixture'))):
+        with patch.dict(prepare.__globals__, write_document=Mock(side_effect=OSError('fixture'))):
             with self.assertRaisesRegex(OSError, 'fixture'):
                 prepare(self.home, KEY, self.folders, profiles=profiles, launcher='codex-desktop')
         self.assertEqual(config.read_bytes(), before)
@@ -563,9 +727,30 @@ class LinuxWorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'custom settings'):
             self.launch()
         self.assertEqual(user.read_text(), '{"custom":true}')
-        for filename, contents in profiles.items():
+        # A refresh without member edits must still revoke old grants for
+        # every other client, even though the custom Claude file was kept.
+        for filename in profiles:
             if filename != '.claude/settings.local.json':
-                self.assertEqual((self.links / filename).read_bytes(), contents)
+                self.assertFalse((self.links / filename).exists())
+
+    def test_named_refresh_keeps_custom_codex_configuration_and_updates_remaining_clients(self):
+        self.launch()
+        document = self.doc.stat().st_ino
+        user = self.links / GUEST['CODEX']
+        user.parent.mkdir()
+        user.write_text('default_permissions = ":read-only"\n')
+        shares = ['/work/unrelated']
+        grants = GUEST['workspace_grants']({'writeRoots': shares}, set(shares))
+        prepare = GUEST['prepare']
+        with self.assertRaisesRegex(ValueError, 'custom Codex'):
+            prepare(self.home, KEY, self.folders, profiles=GUEST['permission_files'](grants))
+        self.assertEqual(user.read_text(), 'default_permissions = ":read-only"\n')
+        self.assertEqual(self.doc.stat().st_ino, document)
+        self.assertEqual(json.loads((self.links / '.cursor/sandbox.json').read_text()),
+                         {'additionalReadwritePaths': shares})
+        self.assertEqual(json.loads((self.links / '.claude/settings.local.json').read_text()),
+                         {'permissions': {'additionalDirectories': shares}})
+        self.assertFalse((self.links / 'unrelated').exists())
 
     def test_failed_workspace_edit_restores_codex_permissions(self):
         self.configure(self.folders)

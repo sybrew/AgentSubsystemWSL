@@ -142,6 +142,7 @@ function Get-AgentsUpdateEntry ([string]$Id) {
 		'node'        { 'app/bin/node' }
 		'bun'         { 'app/bin/bun' }
 		'lighthouse'  { 'app/bin/lighthouse' }
+		'opencode'    { 'app/bin/opencode' }
 		default       { throw 'Unknown update target.' }
 	}
 }
@@ -157,6 +158,7 @@ function Get-AgentsSoftwareName ([string]$Id) {
 		'node'        { 'Node.js' }
 		'bun'         { 'Bun' }
 		'lighthouse'  { 'Lighthouse' }
+		'opencode'    { 'OpenCode CLI' }
 		default       { throw 'Unknown software package.' }
 	}
 }
@@ -193,13 +195,25 @@ function Get-AgentsNodeArtifact {
 	return @{ Version = $latest; Url = "$base/$name"; Hash = $records[0].Groups[1].Value }
 }
 
-function Get-AgentsNpmArtifact ([ValidateSet('bun', 'lighthouse')][string]$Id) {
+function Get-AgentsNpmArtifact ([ValidateSet('bun', 'lighthouse', 'opencode')][string]$Id) {
 
 	$registry = 'https://registry.npmjs.org'
-	$name     = if ( $Id -ceq 'bun' ) { '@oven/bun-linux-x64-baseline' } else { 'lighthouse' }
+	$name = switch ( $Id ) {
+		'bun'        { '@oven/bun-linux-x64-baseline' }
+		'lighthouse' { 'lighthouse' }
+		'opencode'   { '@opencode/cli-linux-x64-baseline' }
+	}
 	$metadata = Get-AgentsReleaseText ($registry + '/' + $name.Replace('/', '%2F') + '/latest') | ConvertFrom-Json
 	$version  = [string]$metadata.version
 	Assert-AgentsStableVersion $version
+	if ( $Id -ceq 'opencode' ) {
+		# Use the native binary only when the stable CLI explicitly pins this build.
+		$cli = Get-AgentsReleaseText "$registry/@opencode%2Fcli/latest" | ConvertFrom-Json
+		if ( $cli.name -cne '@opencode/cli' -or $version -cnotmatch '^2\.' -or
+			$cli.version -cne $version -or $cli.optionalDependencies.$name -cne $version ) {
+			throw 'OpenCode and its Linux package do not identify the same stable 2.x release. Try again later.'
+		}
+	}
 	$archive  = $name.Split('/')[-1] + "-$version.tgz"
 	$url      = "$registry/$name/-/$archive"
 
@@ -215,12 +229,12 @@ function Get-AgentsNpmArtifact ([ValidateSet('bun', 'lighthouse')][string]$Id) {
 }
 
 function Get-AgentsPublisherRelease {
-	param([ValidateSet('codex', 'grok', 'grok-build', 'agy', 'antigravity', 'node', 'bun', 'lighthouse')][string] $Id)
+	param([ValidateSet('codex', 'grok', 'grok-build', 'agy', 'antigravity', 'node', 'bun', 'lighthouse', 'opencode')][string] $Id)
 
 	$release = @{ Version = ''; Published = $null; Artifacts = @(); IsPublisherTrustRequired = $false }
 
 	switch ( $Id ) {
-		{ $_ -cin 'node', 'bun', 'lighthouse' } {
+		{ $_ -cin 'node', 'bun', 'lighthouse', 'opencode' } {
 			$npm               = $Id -cne 'node'
 			$package           = if ( $npm ) { Get-AgentsNpmArtifact $Id } else { Get-AgentsNodeArtifact }
 			$identity          = Read-AgentsArtifactIdentity $package.Url -DateOnly -RangeProbe:$npm
@@ -373,10 +387,10 @@ function Get-AgentsUpdateReceipt ([string] $Id, [string] $OwnerId) {
 	}
 }
 
-function Get-AgentsActiveUpdateTarget ([ValidateSet('codex', 'agy', 'grok', 'grok-build', 'antigravity', 'node', 'bun', 'lighthouse')][string] $Id) {
+function Get-AgentsActiveUpdateTarget ([ValidateSet('codex', 'agy', 'grok', 'grok-build', 'antigravity', 'node', 'bun', 'lighthouse', 'opencode')][string] $Id) {
 
-	# An interrupted activation can leave a Windows intent behind. Only this
-	# recovery path inspects the active, root-owned symlink in the owned guest.
+	# Recover an interrupted activation or a missing optional package receipt
+	# from the active, root-owned launcher in the owned guest.
 	$config        = Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)
 	$owner         = Get-AgentsOwner $config
 	$info = New-AgentsProcessStartInfo
@@ -508,6 +522,12 @@ function Get-AgentsInstalledWindowsSoftware {
 	}
 
 	try {
+		if ( Get-AgentsSshEditorExecutable -App t3 ) {
+			'T3 Code (Windows)'
+		}
+	} catch { }
+
+	try {
 		if ( Get-AgentsNativeAntigravityExecutable ) {
 			'Antigravity (Windows)'
 		}
@@ -551,7 +571,7 @@ function Get-AgentsRunningSoftwarePaths ($Config, $Owner, [switch]$StartGuest, [
 	}
 
 	if ( -not $PSBoundParameters.ContainsKey('Commands') ) {
-		$Commands = @($Config.Software | ForEach-Object Path) + @('/usr/local/bin/grok-build', 'claude')
+		$Commands = @($Config.Software | ForEach-Object Path) + @('/usr/local/bin/grok-build', 'claude', 'opencode')
 	}
 	$probe    = Start-AgentsAppProbe $commands -RegistrationId $Owner.Id
 
@@ -582,7 +602,11 @@ function Get-AgentsRunningSoftwarePaths ($Config, $Owner, [switch]$StartGuest, [
 			return Get-AgentsRunningSoftwarePaths $Config $Owner -Commands $Commands -AfterGateUpgrade
 		}
 		$gitRestricted = if ( $report.PSObject.Properties['gitRestricted'] ) { $report.gitRestricted }
-		return @{ State = 'Running'; Paths = @($report.available); GitRestricted = $gitRestricted }
+		$paths = @($report.available)
+		if ( $paths -ccontains 'opencode' -and $report.PSObject.Properties['managedOpenCode'] -and $report.managedOpenCode -eq $true ) {
+			$paths += '/usr/local/bin/opencode'
+		}
+		return @{ State = 'Running'; Paths = $paths; GitRestricted = $gitRestricted }
 	} finally {
 		try {
 			if ( -not $probe.Process.HasExited ) {
@@ -664,19 +688,31 @@ function Get-AgentsSoftwareInventory ([switch]$SkipGuest, [switch]$StartGuest) {
 		if ( $paths -ccontains 'claude' ) {
 			$installed += 'Claude Code'
 		}
+
+		if ( $paths -ccontains '/usr/local/bin/opencode' ) {
+			$installed += 'opencode'
+			$locations.opencode = '/usr/local/bin/opencode'
+		} elseif ( $paths -ccontains 'opencode' ) {
+			$installed += 'OpenCode (external)'
+		}
 	}
 
 	return @{ Installed = $installed; Locations = $locations; Message = $message; GuestState = $state; GuestOwner = $ownerId; Cached = $cached; GitRestricted = $gitRestricted }
 }
 
 function Get-AgentsSoftwareUpdates {
-	param([ValidateSet('codex', 'grok', 'grok-build', 'agy', 'antigravity', 'node', 'bun', 'lighthouse')][string[]] $Id =
+	param([ValidateSet('codex', 'grok', 'grok-build', 'agy', 'antigravity', 'node', 'bun', 'lighthouse', 'opencode')][string[]] $Id =
 			@('codex', 'grok', 'grok-build', 'agy', 'antigravity', 'node', 'bun', 'lighthouse'),
-		[switch]$Offline, [switch]$ReportPublisherPhase)
+		[switch]$Offline, [switch]$ReportPublisherPhase, [switch]$FirstInstall)
+
+	if ( $FirstInstall -and ($Id.Count -ne 1 -or $Id[0] -cne 'opencode') ) {
+		throw 'Only OpenCode supports this optional installation.'
+	}
 
 	$defaults = Import-PowerShellDataFile -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'config\sandbox.psd1')
 	$lock     = Import-PowerShellDataFile -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'config\AgentsWSL.Software.lock.psd1')
-	$current  = @{}
+	# Optional tools have no setup pin. Their installed version comes only from a guest-specific receipt.
+	$current  = @{ opencode = '0.0.0' }
 
 	foreach ( $item in $defaults.Software ) {
 		$current[$item.Name] = $item.Version
@@ -713,7 +749,7 @@ function Get-AgentsSoftwareUpdates {
 			PublishedUtc = ''; AgeText = ''; IsRecent = $false; IsPublisherTrustRequired = $false; ReleaseToken = '' }
 
 		try {
-			$saved = Get-AgentsUpdateReceipt $key $ownerId
+			$saved = if ( -not $FirstInstall ) { Get-AgentsUpdateReceipt $key $ownerId }
 
 			if ( $saved ) {
 				Assert-AgentsStableVersion $saved.Version
@@ -726,6 +762,16 @@ function Get-AgentsSoftwareUpdates {
 					$row.Current = $saved.PendingVersion
 				} elseif ( $Offline -and $saved.PSObject.Properties['PendingVersion'] ) {
 					$row.Current = 'Unverified'
+				}
+			}
+			if ( $key -ceq 'opencode' -and -not $FirstInstall -and $row.Current -ceq '0.0.0' ) {
+				$row.Current = 'Unverified'
+				if ( -not $Offline ) {
+					$target = Get-AgentsActiveUpdateTarget $key
+					if ( $target -cmatch '\A/opt/agentswsl-tools/updates/opencode-(2\.[0-9]+\.[0-9]+)-[0-9a-f]{64}/app/bin/opencode\z' ) {
+						Assert-AgentsStableVersion $Matches[1]
+						$row.Current = $Matches[1]
+					}
 				}
 			}
 		} catch {
@@ -752,7 +798,11 @@ function Get-AgentsSoftwareUpdates {
 
 			if ( $row.Current -ceq 'Unverified' ) {
 				$row.Status  = 'Check installation'
-				$row.Message = 'The installed version will be verified when agents starts.'
+				$row.Message = if ( $Offline ) {
+					'The installed version will be verified when agents starts.'
+				} else {
+					'Could not verify the managed OpenCode installation. Check the Linux launcher and refresh Software.'
+				}
 				[pscustomobject]$row
 				continue
 			}
@@ -803,10 +853,13 @@ function Get-AgentsSoftwareUpdates {
 }
 
 function Install-AgentsSoftwareUpdate {
-	param([Parameter(Mandatory)][ValidateSet('codex', 'agy', 'grok', 'grok-build', 'antigravity', 'node', 'bun', 'lighthouse')][string] $Id,
+	param([Parameter(Mandatory)][ValidateSet('codex', 'agy', 'grok', 'grok-build', 'antigravity', 'node', 'bun', 'lighthouse', 'opencode')][string] $Id,
 		  [Parameter(Mandatory)][string] $Version,
-		  [string] $ExpectedRelease, [switch] $AllowRecent, [switch] $AllowPublisherTrust, [switch] $ReportProgress)
+		  [string] $ExpectedRelease, [switch] $AllowRecent, [switch] $AllowPublisherTrust, [switch] $ReportProgress, [switch] $FirstInstall)
 
+	if ( $FirstInstall -and ($Id -cne 'opencode' -or -not $ExpectedRelease) ) {
+		throw 'Review the OpenCode release before installation.'
+	}
 	Assert-AgentsStableVersion $Version
 	$guard = Enter-AgentsWorker
 
@@ -829,7 +882,7 @@ function Install-AgentsSoftwareUpdate {
 			return
 		}
 
-		$row = Get-AgentsSoftwareUpdates -Id $Id
+		$row = Get-AgentsSoftwareUpdates -Id $Id -FirstInstall:$FirstInstall
 
 		if ( $row.Latest -cne $Version -or $row.Status -cne 'Available' ) {
 			throw "Check for updates again. $($row.Message)"
@@ -852,7 +905,10 @@ function Install-AgentsSoftwareUpdate {
 				$artifact.Hash = Read-AgentsArtifactIdentity $artifact.Url $artifact -ReportProgress:$ReportProgress
 			}
 		}
-		$request    = @{ Id = $Id; Version = $Version; Artifacts = $row.Artifacts; ReportProgress = [bool]$ReportProgress } | ConvertTo-Json -Depth 5 -Compress
+		$request    = @{
+			Id = $Id; Version = $Version; Artifacts = $row.Artifacts
+			ReportProgress = [bool]$ReportProgress; FirstInstall = [bool]$FirstInstall
+		} | ConvertTo-Json -Depth 5 -Compress
 		$data       = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($request))
 		$scriptText = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) 'guest\activate-agent-update.py'))
 

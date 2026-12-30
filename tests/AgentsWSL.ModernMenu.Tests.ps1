@@ -54,12 +54,16 @@ $script:canceled = $false
 Set-AgentsModernExplorerMenu $true $directory
 Set-AgentsModernExplorerMenu $true $directory
 Assert-Menu ($script:registrations -eq 1 -and (Test-AgentsModernExplorerMenuEnabled)) 'Repeated enabling should reuse the package.'
+$script:current.Version = [version]'1.2.2.0'
+Set-AgentsModernExplorerMenu $true $directory
+Assert-Menu ($script:registrations -eq 2 -and $script:current.Version -eq [version]'1.2.3.0' -and
+	-not $script:removals) 'An older menu should gain the new commands without uninstalling the previous package.'
 Set-AgentsModernExplorerMenu $false $directory
 Assert-Menu ($script:removals -eq 1 -and -not (Test-AgentsModernExplorerMenuEnabled)) 'Disabling should remove the owned package.'
 $script:fakeSigned    = $true
 $script:fakePublisher = 'CN=Signed fixture'
 Set-AgentsModernExplorerMenu $true $directory
-Assert-Menu ($script:registrations -eq 2) 'The signed release should register without the developer consent path.'
+Assert-Menu ($script:registrations -eq 3) 'The signed release should register without the developer consent path.'
 $script:fakePublisher = 'CN=Other fixture'
 
 try {

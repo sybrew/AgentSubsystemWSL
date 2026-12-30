@@ -34,15 +34,35 @@ namespace AgentsWSL {
 		);
 
 		[StructLayout( LayoutKind.Sequential )]
+		private struct NativeRect {
+			public int Left, Top, Right, Bottom;
+		}
+
+		[StructLayout( LayoutKind.Sequential )]
 		private struct ComboInfo {
 			public int Size;
-			public Rectangle Item, Button;
+			public NativeRect Item, Button;
 			public int ButtonState;
 			public IntPtr Combo, Edit, List;
 		}
 
 		[DllImport( "user32.dll" )]
 		private static extern bool GetComboBoxInfo( IntPtr combo, ref ComboInfo info );
+
+		// Flat WinForms selectors use the light system color around a disabled
+		// item. Repaint only that inset and leave the native value intact.
+		internal static void FillDisabledChoiceFrame( Graphics graphics, ComboBox choice ) {
+
+			var info = new ComboInfo { Size = Marshal.SizeOf( typeof( ComboInfo ) ) };
+			if ( !GetComboBoxInfo( choice.Handle, ref info ) ) return;
+
+			var item = info.Item;
+			using ( var frame = new Region( choice.ClientRectangle ) )
+			using ( var fill = new SolidBrush( choice.BackColor ) ) {
+				frame.Exclude( Rectangle.FromLTRB( item.Left, item.Top, item.Right, item.Bottom ) );
+				graphics.FillRegion( fill, frame );
+			}
+		}
 
 		private static void ThemeScrollHandle( Control owner, bool dark ) {
 
@@ -96,6 +116,7 @@ namespace AgentsWSL {
 			}
 			ScrollableControl container = control as ScrollableControl;
 			TextBoxBase editor          = control as TextBoxBase;
+			TextEditorFrame frame       = control as TextEditorFrame;
 
 			if ( ( container != null && container.AutoScroll )
 				|| ( editor != null && editor.Multiline )
@@ -109,6 +130,13 @@ namespace AgentsWSL {
 			ThemeButton themedButton = control as ThemeButton;
 			ThemeChoiceBox choice    = control as ThemeChoiceBox;
 			ThemeCheckBox check      = control as ThemeCheckBox;
+
+			var link = control as LinkLabel;
+			if ( link != null )
+				link.LinkColor = link.ActiveLinkColor = link.VisitedLinkColor = dark ? Accent : SystemColors.HotTrack;
+
+			if ( frame != null )
+				frame.Dark = dark;
 
 			if ( check != null )
 				check.Dark = dark;
@@ -126,11 +154,14 @@ namespace AgentsWSL {
 				list.SetDark( dark );
 
 			if ( dark ) {
-				bool field = control is TextBoxBase || control is UpDownBase || choice != null || list != null;
+				bool field = frame != null || control is TextBoxBase || control is UpDownBase || choice != null || list != null;
 				control.BackColor = field || button != null ? Raised : Surface;
 				control.ForeColor = Text;
 			} else {
-				control.ResetBackColor();
+				if ( frame != null || ( editor != null && editor.Parent is TextEditorFrame ) )
+					control.BackColor = SystemColors.Window;
+				else
+					control.ResetBackColor();
 				control.ResetForeColor();
 			}
 
@@ -278,6 +309,128 @@ namespace AgentsWSL {
 			public override Color SeparatorLight {
 				get { return Raised; }
 			}
+		}
+	}
+
+	// Use RichEdit for its on-demand scrollbar, but accept only plain text.
+	public sealed class PatternEditor : RichTextBox {
+		[DllImport( "user32.dll" )]
+		private static extern IntPtr SendMessage( IntPtr window, int message, IntPtr wp, IntPtr lp );
+
+		public PatternEditor() {
+
+			DetectUrls  = false;
+			BorderStyle = BorderStyle.None;
+			WordWrap    = true;
+			ScrollBars  = RichTextBoxScrollBars.Vertical;
+			Dock        = DockStyle.Fill;
+		}
+
+		protected override bool IsInputKey( Keys keyData ) {
+
+			// A new pattern must never invoke the dialog's default Save button.
+			return keyData == Keys.Enter || keyData == ( Keys.Shift | Keys.Enter ) || base.IsInputKey( keyData );
+		}
+
+		protected override void OnHandleCreated( EventArgs e ) {
+
+			// Set the mode before WinForms restores the previous text.
+			const int EM_SETTEXTMODE = 0x0459;
+			const int TM_PLAINTEXT   = 1;
+			SendMessage( Handle, EM_SETTEXTMODE, (IntPtr)TM_PLAINTEXT, IntPtr.Zero );
+			base.OnHandleCreated( e );
+		}
+	}
+
+	// Keep the native editor for keyboard, selection and accessibility. Only
+	// the surrounding panel owns the outline, so focus never moves the text.
+	public sealed class TextEditorFrame : Panel {
+		private readonly TextBoxBase editor;
+		private readonly int lines;
+		internal bool Dark { get; set; }
+		public bool FitToText { get; set; }
+
+		public TextEditorFrame( TextBoxBase editor, int lines ) {
+
+			this.editor = editor;
+			this.lines  = lines;
+
+			DoubleBuffered = true;
+			ResizeRedraw   = true;
+			TabStop        = false;
+			AutoSizeMode   = AutoSizeMode.GrowAndShrink;
+			AutoSize       = true;
+			Dock           = editor.Dock;
+			Margin         = editor.Margin;
+			Padding        = editor.Multiline ? new Padding( 8 ) : new Padding( 6, 4, 6, 4 );
+
+			editor.BorderStyle = BorderStyle.None;
+			editor.Dock        = editor.Multiline ? DockStyle.Fill : DockStyle.Top;
+			Controls.Add( editor );
+		}
+
+		public int PreferredHeight {
+			get {
+				int height = editor.Multiline ? lines * editor.Font.Height : editor.PreferredHeight;
+				return height + Padding.Vertical;
+			}
+		}
+
+		public override Size GetPreferredSize( Size proposedSize ) {
+
+			if ( editor == null ) return base.GetPreferredSize( proposedSize );
+
+			int height = PreferredHeight;
+
+			// A read-only example can grow with wrapping. Keep editable fields
+			// at their requested line count so typing never resizes the dialog.
+			if ( FitToText && proposedSize.Width > Padding.Horizontal ) {
+				var space = new Size( proposedSize.Width - Padding.Horizontal, 0 );
+				height = Math.Max( height, editor.GetPreferredSize( space ).Height + Padding.Vertical );
+			}
+
+			// A long path must scroll within the field, never widen the form.
+			return new Size( 1, height );
+		}
+
+		protected override void OnMouseDown( MouseEventArgs e ) {
+
+			base.OnMouseDown( e );
+
+			if ( e.Button == MouseButtons.Left )
+				editor.Focus();
+		}
+
+		protected override void OnEnter( EventArgs e ) {
+			base.OnEnter( e );
+			Invalidate();
+		}
+
+		protected override void OnLeave( EventArgs e ) {
+			base.OnLeave( e );
+			Invalidate();
+		}
+
+		internal static void DrawOutline( Graphics graphics, Control field, bool dark ) {
+
+			bool focused = field.ContainsFocus;
+			Color edge   = dark ? AppTheme.Border : SystemColors.WindowFrame;
+			int width    = 1;
+
+			if ( focused ) {
+				var form = field.FindForm() as MonitorAwareForm;
+				int dpi  = form != null && form.MonitorDpi > 0 ? form.MonitorDpi : field.DeviceDpi;
+				width    = Math.Max( 2, (int)Math.Round( 2 * dpi / 96.0 ) );
+				edge     = dark ? AppTheme.Accent : SystemColors.Highlight;
+			}
+			ControlPaint.DrawBorder( graphics, field.ClientRectangle,
+				edge, width, ButtonBorderStyle.Solid, edge, width, ButtonBorderStyle.Solid,
+				edge, width, ButtonBorderStyle.Solid, edge, width, ButtonBorderStyle.Solid );
+		}
+
+		protected override void OnPaint( PaintEventArgs e ) {
+			base.OnPaint( e );
+			DrawOutline( e.Graphics, this, Dark );
 		}
 	}
 
@@ -614,28 +767,42 @@ namespace AgentsWSL {
 			set { FlatStyle = value ? FlatStyle.Flat : FlatStyle.Standard; }
 		}
 
+		protected override void OnGotFocus( EventArgs e ) {
+
+			base.OnGotFocus( e );
+			if ( DropDownStyle == ComboBoxStyle.DropDown ) Invalidate();
+		}
+
+		protected override void OnLostFocus( EventArgs e ) {
+
+			base.OnLostFocus( e );
+			if ( DropDownStyle == ComboBoxStyle.DropDown ) Invalidate();
+		}
+
 		protected override void WndProc( ref Message message ) {
 
 			base.WndProc( ref message );
 			const int wmPaint = 0x000F, wmPrint = 0x0317, wmPrintClient = 0x0318;
+			bool editable = DropDownStyle == ComboBoxStyle.DropDown;
 
-			if ( !DarkMode || Width < 4 || Height < 4 ) return;
+			if ( ( !DarkMode && !editable ) || Width < 4 || Height < 4 ) return;
 
 			bool print = message.Msg == wmPrint || message.Msg == wmPrintClient;
 
 			if ( message.Msg != wmPaint && !print ) return;
-
 			if ( print && message.WParam == IntPtr.Zero ) return;
 
 			using ( Graphics graphics = print ? Graphics.FromHdc( message.WParam ) : Graphics.FromHwnd( Handle ) ) {
-				DrawDarkFrame(
-					graphics,
-					ClientRectangle,
-					ArrowBounds( ClientRectangle ),
-					BackColor,
-					ForeColor,
-					Focused
-				);
+				if ( DarkMode ) {
+					if ( !Enabled && DropDownStyle == ComboBoxStyle.DropDownList )
+						AppTheme.FillDisabledChoiceFrame( graphics, this );
+
+					Color ink = Enabled ? ForeColor : AppTheme.DisabledText;
+					DrawDarkFrame( graphics, ClientRectangle, ArrowBounds( ClientRectangle ), BackColor, ink, Enabled && Focused );
+				}
+
+				if ( editable )
+					TextEditorFrame.DrawOutline( graphics, this, DarkMode );
 			}
 		}
 
@@ -776,6 +943,7 @@ namespace AgentsWSL {
 	public sealed class HomeAppButton : ThemeButton {
 		private string iconSource;
 		private string packageLogo;
+		private string fallbackInitials;
 		private bool isEditor;
 		private int cachedSize;
 		private bool cachedLightSurface;
@@ -948,11 +1116,16 @@ namespace AgentsWSL {
 		}
 
 		public void Configure( string kind, string source, string logo ) {
+			Configure( kind, source, logo, null );
+		}
 
-			isEditor    = String.Equals( kind, "IDE", StringComparison.OrdinalIgnoreCase );
-			iconSource  = source;
-			packageLogo = logo;
-			cachedSize  = 0;
+		public void Configure( string kind, string source, string logo, string initials ) {
+
+			isEditor         = String.Equals( kind, "IDE", StringComparison.OrdinalIgnoreCase );
+			iconSource       = source;
+			packageLogo      = logo;
+			fallbackInitials = initials;
+			cachedSize       = 0;
 			UpdateIconLayout();
 			Invalidate();
 		}
@@ -1335,6 +1508,11 @@ namespace AgentsWSL {
 				graphics.SmoothingMode = SmoothingMode.AntiAlias;
 				Color ink = CanLaunch ? ForeColor : DisabledInk;
 
+				if ( !String.IsNullOrEmpty( fallbackInitials ) ) {
+					DrawInitials( graphics, ink );
+					return;
+				}
+
 				using ( Pen pen = new Pen( ink, 1.6f ) ) {
 					pen.LineJoin = LineJoin.Round;
 					graphics.DrawRectangle( pen, 2, 4, 20, 16 );
@@ -1352,6 +1530,31 @@ namespace AgentsWSL {
 				}
 			} finally {
 				graphics.Restore( saved );
+			}
+		}
+
+		private void DrawInitials( Graphics graphics, Color ink ) {
+
+			// Use the tile's own foreground and cut the letters out of it.
+			// The same geometry works on light, dark and high-contrast surfaces.
+			using ( var letters = new GraphicsPath() )
+			using ( var badge = new GraphicsPath( FillMode.Alternate ) )
+			using ( var brush = new SolidBrush( ink ) )
+			using ( var format = StringFormat.GenericTypographic )
+			using ( var family = FontFamily.GenericSansSerif )
+			using ( var center = new Matrix() ) {
+				letters.AddString( fallbackInitials, family, (int)FontStyle.Bold, 11, Point.Empty, format );
+				RectangleF bounds = letters.GetBounds();
+				center.Translate( 12 - bounds.Width / 2 - bounds.Left, 12 - bounds.Height / 2 - bounds.Top );
+				letters.Transform( center );
+
+				badge.AddArc( 1, 1, 7, 7, 180, 90 );
+				badge.AddArc( 16, 1, 7, 7, 270, 90 );
+				badge.AddArc( 16, 16, 7, 7, 0, 90 );
+				badge.AddArc( 1, 16, 7, 7, 90, 90 );
+				badge.CloseFigure();
+				badge.AddPath( letters, false );
+				graphics.FillPath( brush, badge );
 			}
 		}
 
@@ -1570,21 +1773,25 @@ namespace AgentsWSL {
 		}
 	}
 
+	public enum ToolbarSymbol { Refresh, Power, Help }
+
 	// Keep the native button face, focus and input. Draw the symbols separately
 	// so their typeface cannot change the measured height of the toolbar row.
-	public sealed class HomeToolbarButton : ThemeButton {
+	public sealed class ToolbarButton : ThemeButton {
 		private readonly Button heightReference;
-		private readonly bool powerMenu;
+		private readonly ToolbarSymbol symbol;
+		private readonly string label;
 		private readonly ToolTip hint = new ToolTip { AutoPopDelay = 15000 };
 		private bool cancelPending;
 
-		public HomeToolbarButton( Button heightReference, bool powerMenu ) {
+		public ToolbarButton( Button heightReference, ToolbarSymbol symbol, string label ) {
 			this.heightReference = heightReference;
-			this.powerMenu = powerMenu;
+			this.symbol = symbol;
+			this.label = label;
 			AutoSize = true;
 			AutoSizeMode = AutoSizeMode.GrowAndShrink;
 			Anchor = AnchorStyles.Top | AnchorStyles.Right;
-			AccessibleRole = powerMenu ? AccessibleRole.ButtonMenu : AccessibleRole.PushButton;
+			AccessibleRole = symbol == ToolbarSymbol.Power ? AccessibleRole.ButtonMenu : AccessibleRole.PushButton;
 			UpdateHelp();
 		}
 
@@ -1599,8 +1806,8 @@ namespace AgentsWSL {
 		}
 
 		private void UpdateHelp() {
-			AccessibleName = powerMenu ? "Workspace power" : cancelPending ? "Cancel pending launch" : "Refresh available apps";
-			AccessibleDescription = powerMenu ? "Power options for the agents distro only." : AccessibleName;
+			AccessibleName = cancelPending ? "Cancel pending launch" : label;
+			AccessibleDescription = symbol == ToolbarSymbol.Power ? "Power options for the agents distro only." : AccessibleName;
 			hint.SetToolTip( this, AccessibleDescription );
 		}
 
@@ -1617,7 +1824,7 @@ namespace AgentsWSL {
 
 			int height = heightReference.GetPreferredSize( Size.Empty ).Height;
 
-			return new Size( powerMenu ? height + (height + 1) / 2 : height, height );
+			return new Size( symbol == ToolbarSymbol.Power ? height + (height + 1) / 2 : height, height );
 		}
 
 		protected override void OnPaint( PaintEventArgs e ) {
@@ -1628,7 +1835,7 @@ namespace AgentsWSL {
 
 			// Coordinates are in a 24-unit icon box. The power icon and the
 			// 11-unit chevron share the button face with an 8-unit gap.
-			float width = powerMenu ? 43 : 24;
+			float width = symbol == ToolbarSymbol.Power ? 43 : 24;
 			Graphics g = e.Graphics;
 			GraphicsState state = g.Save();
 
@@ -1642,10 +1849,14 @@ namespace AgentsWSL {
 					pen.LineJoin = LineJoin.Round;
 					pen.StartCap = pen.EndCap = LineCap.Round;
 
-					if ( powerMenu ) {
+					if ( symbol == ToolbarSymbol.Power ) {
 						g.DrawArc( pen, 2.5f, 3.5f, 19, 19, -54, 288 );
 						g.DrawLine( pen, 12, 1.5f, 12, 12 );
 						g.DrawLines( pen, new PointF[] { new PointF( 32, 9.5f ), new PointF( 37, 14.5f ), new PointF( 42, 9.5f ) } );
+					} else if ( symbol == ToolbarSymbol.Help ) {
+						g.DrawBezier( pen, 5.5f, 7, 6, 0, 18.5f, 0, 18.5f, 7 );
+						g.DrawBezier( pen, 18.5f, 7, 18.5f, 12, 12, 11, 12, 16 );
+						g.DrawLine( pen, 12, 21, 12, 21.5f );
 					} else if ( cancelPending ) {
 						g.DrawLine( pen, 5, 5, 19, 19 );
 						g.DrawLine( pen, 19, 5, 5, 19 );
@@ -1665,7 +1876,7 @@ namespace AgentsWSL {
 		}
 	}
 
-	public sealed class HomeToolbar : TableLayoutPanel {
+	public sealed class CommandToolbar : TableLayoutPanel {
 		private const int ColumnTotal = 4;
 
 		// Keep the named commands together. At narrow widths the icons
@@ -2307,6 +2518,7 @@ namespace AgentsWSL {
 
 		public string PackageSource { get; set; }
 		public string UpdateInstructions { get; set; }
+		public DateTimeOffset? AvailableSince { get; set; }
 
 		internal bool UpdatingCheckBox { get; private set; }
 
@@ -2335,6 +2547,23 @@ namespace AgentsWSL {
 			} finally {
 				UpdatingCheckBox = false;
 			}
+		}
+	}
+
+	public sealed class SoftwareListComparer : System.Collections.IComparer {
+		public int Compare( object x, object y ) {
+
+			var left  = (SoftwareListItem)x;
+			var right = (SoftwareListItem)y;
+
+			if ( left.AvailableSince.HasValue != right.AvailableSince.HasValue )
+				return left.AvailableSince.HasValue ? -1 : 1;
+
+			int order = Nullable.Compare( left.AvailableSince, right.AvailableSince );
+			if ( order != 0 ) return order;
+
+			order = StringComparer.CurrentCultureIgnoreCase.Compare( left.Text, right.Text );
+			return order != 0 ? order : StringComparer.Ordinal.Compare( left.Name, right.Name );
 		}
 	}
 

@@ -214,7 +214,10 @@ try {
 		}
 		$custom = 'Handle $literal and ` text' + [char]10 + [char]0x2605
 		$settings = Get-AgentsInstructionSettings
-		Assert-Policy ($settings.CustomText -ceq '' -and $settings.DependencyEnabled -and $settings.GitEnabled) 'Fresh instructions must use both defaults.'
+		Assert-Policy ($settings.CustomText -ceq '' -and $settings.DependencyEnabled -and $settings.GitEnabled -and
+			$settings.ServicesEnabled) 'Fresh instructions must use all defaults.'
+		$older = ConvertFrom-AgentsInstructionSettingsJson '{"DependencyEnabled":false,"GitEnabled":false,"DependencyText":"","GitText":"","CustomText":"Keep me"}'
+		Assert-Policy ($older.ServicesEnabled -and $older.CustomText -ceq 'Keep me' -and -not $older.GitEnabled) 'Existing preferences must survive an upgrade.'
 		$legacy = Join-Path $temp 'agent-instructions.md'
 		[IO.File]::WriteAllText($legacy, $custom)
 		$settings = Get-AgentsInstructionSettings
@@ -222,8 +225,15 @@ try {
 		$settings.GitText = 'Custom Git guidance'
 		$settings.GitEnabled = $false
 		$settings.DependencyText = 'Separate the binaries'
+		$settings.ServicesText = 'Separate sessions'
 		Set-AgentsInstructionSettings (ConvertTo-AgentsInstructionSettingsJson $settings)
 		$saved = Get-AgentsInstructionSettings
+		Assert-Policy ($script:sent.services -ceq 'Separate sessions' -and $saved.ServicesText -ceq 'Separate sessions') 'Service instructions must be editable.'
+		$settings.ServicesEnabled = $false
+		Set-AgentsInstructionSettings (ConvertTo-AgentsInstructionSettingsJson $settings)
+		Assert-Policy ($script:sent.services -ceq '' -and (Get-AgentsInstructionSettings).ServicesText -ceq 'Separate sessions') 'Disabling the service prompt must preserve its override.'
+		$settings.ServicesEnabled = $true
+		$settings.ServicesText = ''
 		Assert-Policy ($script:sent.custom -ceq $custom -and $saved.CustomText -ceq $custom) 'Guest and host text diverged.'
 		Assert-Policy ($script:sent.git -ceq '' -and $saved.GitText -ceq $settings.GitText -and
 			$script:sent.dependency -ceq $settings.DependencyText) 'A disabled prompt leaked or lost its override.'
@@ -244,14 +254,15 @@ try {
 		$settings.CustomText = ''
 		Set-AgentsInstructionSettings (ConvertTo-AgentsInstructionSettingsJson $settings)
 		$saved = Get-AgentsInstructionSettings
-		Assert-Policy ($script:sent.custom -ceq '' -and $saved.CustomText -ceq '' -and $script:syncCount -eq 3) 'Clear did not reach both systems.'
-		Assert-Policy ($script:sent.git -ceq (Get-AgentsDefaultInstruction Git) -and $saved.GitText -ceq '' -and
+		Assert-Policy ($script:sent.custom -ceq '' -and $saved.CustomText -ceq '' -and $script:syncCount -eq 4) 'Clear did not reach both systems.'
+		Assert-Policy ($script:sent.services -ceq (Get-AgentsDefaultInstruction Services) -and $saved.ServicesText -ceq '' -and
+			$script:sent.git -ceq (Get-AgentsDefaultInstruction Git) -and $saved.GitText -ceq '' -and
 			$script:sent.dependency -ceq (Get-AgentsDefaultInstruction Dependency) -and $saved.DependencyText -ceq '') 'Defaults should follow upgrades.'
 		Assert-Policy ([IO.File]::ReadAllText($legacy) -ceq $custom) 'Migration modified the previous Markdown file.'
 		foreach ( $invalid in '{}', '[]', 'not json' ) {
 			$failed = $false
 			try { Set-AgentsInstructionSettings $invalid } catch { $failed = $true }
-			Assert-Policy ($failed -and $script:syncCount -eq 3) 'Malformed settings reached the guest.'
+			Assert-Policy ($failed -and $script:syncCount -eq 4) 'Malformed settings reached the guest.'
 		}
 		[IO.File]::Delete($legacy)
 		[IO.File]::Delete((Get-AgentsInstructionPath))

@@ -77,141 +77,117 @@ function Get-UiHostMemoryBytes {
 	}
 }
 
+function Initialize-UiExclusionsDialog ( $dialog, [string[]] $Patterns ) {
+
+	$dialog.SuspendLayout()
+	Initialize-UiHomeDialog $dialog 'Filename exclusions'
+	$layout = New-UiHomeDialogLayout
+	$dialog.Controls.Add( $layout )
+	$list      = New-UiSettingsList $layout
+	$list.Name = 'ExclusionSettings'
+
+	$guide = 'Enter one pattern per line, such as *.key. Exclusions hide matching file and folder contents from agents in shared folders and the inbox. Clear the list to turn off exclusions.'
+	$hint                = New-UiLabel $guide
+	$hint.Name           = 'ExclusionFeedback'
+	$hint.AccessibleName = 'Filename pattern guidance and validation'
+	$hint.Margin         = [Windows.Forms.Padding]::Empty
+	$hint.Dock           = 'Top'
+	Add-UiLine $list $hint
+
+	$box                       = [AgentsWSL.PatternEditor]::new()
+	$box.Name                  = 'ExclusionPatterns'
+	$box.AccessibleName        = 'Excluded filename patterns'
+	$box.AccessibleDescription = $guide
+	$box.Lines                 = $Patterns
+	$box.Margin                = [Windows.Forms.Padding]::new( 0, 12, 0, 12 )
+	$frame                     = [AgentsWSL.TextEditorFrame]::new( $box, 5 )
+	Add-UiLine $list $frame -Fill
+
+	$notice        = New-UiLabel 'Changing exclusions restarts the agents distro and closes its sessions.'
+	$notice.Name   = 'ExclusionRestartNotice'
+	$notice.Margin = [Windows.Forms.Padding]::Empty
+	$notice.Dock   = 'Top'
+	Add-UiLine $list $notice
+
+	$actions             = New-UiHomeDialogActions
+	$actions.Name        = 'ExclusionActions'
+	$cancel              = New-UiButton 'Cancel' 'CancelExclusions'
+	$cancel.DialogResult = 'Cancel'
+	$cancel.TabIndex     = 1
+	$save                = New-UiButton 'Save' 'SaveExclusions'
+	$save.TabIndex       = 0
+	Set-UiHomeDialogActionStyle $cancel -Trailing
+	Set-UiHomeDialogActionStyle $save
+	$actions.Controls.AddRange( @( $cancel, $save ) )
+	Add-UiLine $layout $actions
+
+	$dialog.Tag = @{
+		List        = $list
+		Patterns    = $box
+		EditorFrame = $frame
+		Feedback    = $hint
+		Purpose     = $guide
+		Fitting     = $false
+		Resized     = $false
+	}
+	$dialog.AcceptButton  = $save
+	$dialog.CancelButton  = $cancel
+	$dialog.ActiveControl = $box
+
+	$box.Add_TextChanged({
+		param( $sender, $eventArgs )
+		$state = $sender.FindForm().Tag
+
+		if ( $state.Feedback.Text -cne $state.Purpose ) {
+			$state.Feedback.Text = $state.Purpose
+			$state.Feedback.MinimumSize = [Drawing.Size]::Empty
+			$sender.AccessibleDescription = $state.Purpose
+		}
+	})
+	$save.Add_Click({
+		param( $sender, $eventArgs )
+		$owner = $sender.FindForm()
+		$inputBox = $owner.Tag.Patterns
+
+		# Soft wraps are visual only. Use offsets in the original text so a
+		# wrapped pattern cannot shift validation onto a different line.
+		foreach ( $line in [regex]::Matches( $inputBox.Text, '[^\r\n]+' ) ) {
+			if ( $line.Value -match '[/\\\x00-\x1f]' -or $line.Length -gt 255 ) {
+				$message = 'Use up to 255 characters per pattern. Remove slashes and control characters.'
+				# Retain the actual wrapped height, including native text padding.
+				$feedback = $owner.Tag.Feedback
+				$feedback.MinimumSize = [Drawing.Size]::new( 0, $feedback.Height )
+				$feedback.Text = $message
+				$inputBox.AccessibleDescription = $message
+				[void] $inputBox.Focus()
+				$inputBox.Select( $line.Index, $line.Length )
+				$inputBox.ScrollToCaret()
+
+				return
+			}
+		}
+		$owner.DialogResult = 'OK'
+	})
+
+	Register-UiSettingsLayout $dialog
+	Set-UiDialogTheme $dialog ( ( Get-UiThemeMode ) -eq 'Dark' )
+	$dialog.ResumeLayout( $true )
+}
+
 function Edit-UiFilenameExclusions {
 
 	$current = Read-UiConfig
 	$dialog  = [AgentsWSL.MonitorAwareForm]::new()
 
 	try {
-		$dialog.Text                = 'Filename exclusions'
-		$dialog.StartPosition       = 'CenterParent'
-		$dialog.ShowInTaskbar       = $false
-		$dialog.MinimizeBox         = $false
-		$dialog.Icon                = $script:form.Icon
-		$dialog.Font                = $script:uiFont
-		$dialog.AutoScaleDimensions = [Drawing.SizeF]::new(96, 96)
-		$dialog.AutoScaleMode       = 'Dpi'
-		$dialog.ClientSize          = [Drawing.Size]::new(430, 245)
-		$dialog.MinimumSize         = [Drawing.Size]::new(320, 220)
-		$layout                     = [Windows.Forms.TableLayoutPanel]::new()
-		$layout.Dock                = 'Fill'
-		$layout.Padding             = [Windows.Forms.Padding]::new(12)
-		$layout.ColumnCount         = 1
-		[void]$layout.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent', 100))
-		$guide               = 'Enter one name pattern per line, such as *.key. Scans block agent access to the contents of matching files and folders in all shared folders and the inbox. Leave blank to turn off scanning.'
-		$invalid             = 'Use a filename pattern of up to 255 characters per line, without directory separators or control characters.'
-		$hint                = New-UiLabel $guide
-		$hint.Name           = 'ExclusionFeedback'
-		$hint.AccessibleName = 'Filename pattern guidance and validation'
-		$hint.Tag            = @($guide, $invalid)
-		$hint.AutoSize       = $false
-		$hint.Dock           = 'Fill'
-		# Reserve enough space for either message at the current width and font.
-		$measureHint = {
-			param($sender, $eventArgs)
-			$label  = $sender.Controls['ExclusionFeedback']
-			$width  = $sender.ClientSize.Width - $sender.Padding.Horizontal - $label.Margin.Horizontal
-			$space  = [Drawing.Size]::new([Math]::Max(1, $width), 32767)
-			$flags  = [Windows.Forms.TextFormatFlags]'WordBreak,NoPrefix,TextBoxControl'
-			$height = 0
+		Initialize-UiExclusionsDialog $dialog $current.HiddenGlobs
+		if ( $dialog.ShowDialog( $script:form ) -ne 'OK' ) { return }
 
-			foreach ( $message in $label.Tag ) {
-				$measured = [Windows.Forms.TextRenderer]::MeasureText($message, $label.Font, $space, $flags)
-				$height   = [Math]::Max($height, $measured.Height)
-			}
-			$row = $sender.RowStyles[0]
-			$height += $label.Margin.Vertical
+		$next = @( $dialog.Tag.Patterns.Lines | Where-Object { $_.Length -gt 0 } )
+		if ( ( $next -join [char]10 ) -ceq ( @( $current.HiddenGlobs ) -join [char]10 ) ) { return }
 
-			if ( $row.Height -ne $height ) {
-				$row.Height = $height
-			}
-
-			# At narrow widths larger text wraps above and below the editor.
-			# Keep two lines editable even with its horizontal scrollbar visible.
-			$owner   = $sender.FindForm()
-			$editor  = $sender.Controls['ExclusionPatterns']
-			$notice  = $sender.Controls['ExclusionRestartNotice']
-			$actions = $sender.Controls['ExclusionActions']
-			$height += $sender.Padding.Vertical + $editor.Margin.Vertical + $editor.PreferredHeight +
-				$editor.Font.Height + [Windows.Forms.SystemInformation]::HorizontalScrollBarHeight
-
-			foreach ( $control in $notice, $actions ) {
-				$available = $sender.ClientSize.Width - $sender.Padding.Horizontal - $control.Margin.Horizontal
-				$height += $control.GetPreferredSize([Drawing.Size]::new([Math]::Max(1, $available), 0)).Height + $control.Margin.Vertical
-			}
-			$minimum = $height + $owner.Height - $owner.ClientSize.Height
-
-			if ( $owner.MinimumSize.Height -ne $minimum ) {
-				$owner.MinimumSize = [Drawing.Size]::new($owner.MinimumSize.Width, $minimum)
-			}
-		}
-		Add-UiLine $layout $hint
-		$layout.RowStyles[0].SizeType = 'Absolute'
-		$patterns                       = [Windows.Forms.TextBox]::new()
-		$patterns.Multiline             = $true
-		$patterns.WordWrap              = $false
-		$patterns.ScrollBars            = 'Both'
-		$patterns.Dock                  = 'Fill'
-		$patterns.Name                  = 'ExclusionPatterns'
-		$patterns.AccessibleName        = 'Excluded filename patterns'
-		$patterns.AccessibleDescription = $guide
-		$patterns.Lines                 = [string[]]@($current.HiddenGlobs)
-		Add-UiLine $layout $patterns -Fill
-		$notice      = New-UiLabel 'Changing exclusions restarts the agents distro and closes its sessions.'
-		$notice.Name = 'ExclusionRestartNotice'
-		$notice.Dock = 'Fill'
-		Add-UiLine $layout $notice
-		$actions               = New-UiLine
-		$actions.Name          = 'ExclusionActions'
-		$actions.FlowDirection = 'RightToLeft'
-		$cancel                = New-UiButton 'Cancel' 'CancelExclusions'
-		$cancel.DialogResult   = 'Cancel'
-		$save                  = New-UiButton 'Save' 'SaveExclusions'
-		$save.Add_Click({
-			param($sender, $eventArgs)
-			$owner    = $sender.FindForm()
-			$inputBox = $owner.Tag.Patterns
-			$lines    = $inputBox.Lines
-
-			for ( $line = 0; $line -lt $lines.Count; $line++ ) {
-				if ( $lines[$line] -match '[/\\\x00-\x1f]' -or $lines[$line].Length -gt 255 ) {
-					$feedback                       = $owner.Tag.Feedback
-					$feedback.Text                  = $feedback.Tag[1]
-					$inputBox.AccessibleDescription = $feedback.Text
-					[void]$inputBox.Focus()
-					$inputBox.Select($inputBox.GetFirstCharIndexFromLine($line), $lines[$line].Length)
-					$inputBox.ScrollToCaret()
-
-					return
-				}
-			}
-			$owner.DialogResult = 'OK'
-		})
-		$actions.Controls.AddRange(@($cancel, $save))
-		Add-UiLine $layout $actions
-		$dialog.Controls.Add($layout)
-		$layout.Add_ClientSizeChanged($measureHint)
-		$layout.Add_FontChanged($measureHint)
-		& $measureHint $layout
-		$dialog.Tag           = @{ Patterns = $patterns; Feedback = $hint }
-		$dialog.AcceptButton  = $save
-		$dialog.CancelButton  = $cancel
-		$dialog.ActiveControl = $patterns
-		$dialog.DarkTitleBar  = (Get-UiThemeMode) -eq 'Dark'
-		[AgentsWSL.AppTheme]::Apply($dialog, $dialog.DarkTitleBar)
-
-		if ( $dialog.ShowDialog($script:form) -eq 'OK' ) {
-			$nextPatterns = @($patterns.Lines | Where-Object { $_.Length -gt 0 })
-
-			if ( ($nextPatterns -join [char]10) -ceq (@($current.HiddenGlobs) -join [char]10) ) {
-				return
-			}
-
-			$current.HiddenGlobs = $nextPatterns
-			Save-UiMountChange $current
-
-			return
-		}
+		$current.HiddenGlobs = $next
+		Save-UiMountChange $current
 	} finally {
 		$dialog.Dispose()
 	}

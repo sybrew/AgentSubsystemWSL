@@ -108,6 +108,7 @@ function Invoke-UiHomeChecks {
 	}
 	$previousReady       = $script:homeReady
 	$previousMessage     = $script:homeCheckMessage
+	$previousFailure     = $script:homeCheckFailed
 	$script:testHomeApps = @(
 		@{ Name = 'Grok'; Command = 'grok'; Kind = 'CLI'; Description = 'Terminal'; Available = $true }
 		@{ Name = 'Grok Build'; Command = 'grok-build'; Kind = 'IDE'; Description = 'Desktop'; Available = $false }
@@ -192,7 +193,9 @@ function Invoke-UiHomeChecks {
 			function Get-Command { return [pscustomobject] @{ Source = 'grok.exe' } }
 			Assert-Home ((& $script:testRealHomeIconSource 'ssh:grok-build') -ceq 'grok-build.exe') 'Grok Build SSH artwork must come from the installed editor'
 			Assert-Home ((& $script:testRealHomeIconSource 'grok-build') -ceq 'grok-build.exe') 'Grok Build artwork must match in both launch modes'
-			Assert-Home ((& $script:testRealHomeIconSource 'grok') -ceq 'grok.exe') 'The Grok CLI must use its own executable icon'
+			Assert-Home ((& $script:testRealHomeIconSource 'grok') -ceq 'grok-build.exe') 'Grok CLI should share the installed Grok Build icon'
+			function Get-AgentsSshEditorExecutable ( $App ) { return $null }
+			Assert-Home ((& $script:testRealHomeIconSource 'grok') -ceq 'grok.exe') 'Use the CLI icon when Grok Build is absent'
 			Assert-Home ((& $script:testRealHomeIconSource 'codex') -ceq 'shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App') 'Codex must use its registered Windows app icon'
 			Assert-Home ((& $script:testRealHomeIconSource 'ssh:codex') -ceq (& $script:testRealHomeIconSource 'codex')) 'Codex desktop and CLI must use the same local artwork'
 		}
@@ -329,7 +332,7 @@ function Invoke-UiHomeChecks {
 		$build    = Get-TestHomeTile 'grok-build'
 		$codex    = Get-TestHomeTile 'codex'
 		$firstCli = Get-TestHomeTile 'agy'
-		Assert-Home ($tiles.Count -eq 6) 'expected six built-in apps'
+		Assert-Home ($tiles.Count -eq 6) 'expected six fixture apps'
 		Assert-HomeSection 'IDE' @('Antigravity', 'Grok Build')
 		Assert-HomeSection 'CLI' @('Antigravity CLI', 'Codex', 'Grok', 'Shell')
 		Assert-Home (-not $script:homeSections['IDE over SSH'].Visible) 'a machine with no managed SSH editor must hide the empty SSH group'
@@ -584,10 +587,11 @@ function Invoke-UiHomeChecks {
 		$cliApp.SetupStatus = $cliApp.SetupAction = $null
 		Refresh-UiHomeApps
 		Assert-Home ($cliTile.Launch.Enabled -and $cliTile.Launch.Focused -and -not $cliTile.Setup.Visible -and -not $cliTile.Caption.Visible) 'successful installation should replace setup with a focused working launch'
-		$cliApp.Available        = $null
-		$script:homeCheckMessage = 'WSL inventory check failed.'
+		$cliApp.Available = $null
+		Set-UiAppCheckFailure 'WSL inventory check failed.'
 		Refresh-UiHomeApps
-		Assert-Home (-not $cliTile.Launch.Enabled -and -not $cliTile.Setup.Visible -and -not $cliTile.Caption.Visible -and $script:statusRow.ActionText -match 'failed') 'a failed inventory check cannot prove the app is missing'
+		Assert-Home ($cliTile.Launch.Enabled -and -not $cliTile.Setup.Visible -and -not $cliTile.Caption.Visible) 'a failed inventory check should allow a retry without offering installation'
+		Assert-Home ($script:statusRow.ActionText -match 'failed' -and $script:homeStatusKind -eq 'Error') 'a failed inventory check needs a visible error'
 
 		$desktopApp.SetupStatus = 'SSH connection needs setup'
 		$desktopApp.SetupAction = 'EnrollDesktop'
@@ -626,6 +630,7 @@ function Invoke-UiHomeChecks {
 	} finally {
 		$script:testHomeApps     = $previousApps
 		$script:homeCheckMessage = $previousMessage
+		$script:homeCheckFailed  = $previousFailure
 		Refresh-UiHomeApps
 		Update-UiHomeAvailability -Ready $previousReady
 		$script:tabs.SelectedTab = $previousTab
@@ -778,6 +783,8 @@ function Invoke-UiProtectionGateChecks {
 	}
 
 	function Test-UiSshEnrolled ($App) { return $script:testSshApps -ccontains $App }
+
+	function Get-UiT3DesktopState { return 'Missing' }
 
 	function Get-UiClaudeDesktopState { if ( $script:testSshApps -ccontains 'claude' ) { 'Installed' } else { 'Missing' } }
 
@@ -957,7 +964,10 @@ function Invoke-UiProtectionGateChecks {
 		Assert-Ui ([Math]::Abs($native.Launch.Width - $firstEditor.Launch.Width) -le 1) 'launch buttons in separate editor sections should be equally wide'
 		Assert-Ui ($native.Launch.Focus() -and $script:form.SelectNextControl($native.Launch, $true, $true, $true, $false) -and $claude.Setup.Focused) 'Tab reaches setup for the missing Windows app in the SSH group'
 		Assert-Ui ($script:form.SelectNextControl($claude.Setup, $true, $true, $true, $false) -and $claude.Info.Focused) 'Tab reaches Info within the same tile'
-		Assert-Ui ($script:form.SelectNextControl($claude.Info, $true, $true, $true, $false) -and $firstEditor.Launch.Focused) 'Tab then reaches the WSL editor group'
+		$t3 = @($script:homeAppTiles | Where-Object { $_.Launch.Tag.Command -ceq 'ssh:t3' })[0]
+		Assert-Ui ($script:form.SelectNextControl($claude.Info, $true, $true, $true, $false) -and $t3.Setup.Focused) 'Tab reaches the T3 installer'
+		Assert-Ui ($script:form.SelectNextControl($t3.Setup, $true, $true, $true, $false) -and $t3.Info.Focused) 'Tab reaches T3 connection help'
+		Assert-Ui ($script:form.SelectNextControl($t3.Info, $true, $true, $true, $false) -and $firstEditor.Launch.Focused) 'Tab then reaches the WSL editor group'
 		$script:testNativeAntigravity = $false
 		Refresh-UiHomeApps
 		Assert-Ui ($ssh.Visible -and $claude.Container.Parent -eq $ssh -and $native.Container.Parent -eq $script:homeSections['IDE'] -and $firstEditor.Launch.Focused) 'removing SSH enrollment returns Antigravity to IDE and preserves the setup tile and keyboard focus'

@@ -61,8 +61,9 @@ function Add-UiInstructionRule ( $List, $Name, $Title, $Summary ) {
 	$editor.AccessibleDescription = $hint.Text
 	$editor.Dock                  = 'Top'
 	$editor.Margin                = [Windows.Forms.Padding]::new( 0, 8, 0, 0 )
-	$editor.Visible               = $false
-	Add-UiLine $List $editor
+	$frame                        = [AgentsWSL.TextEditorFrame]::new( $editor, 5 )
+	$frame.Visible                = $false
+	Add-UiLine $List $frame
 	Add-UiLine $List $hint
 
 	$rule = @{
@@ -89,7 +90,7 @@ function Add-UiInstructionRule ( $List, $Name, $Title, $Summary ) {
 
 		try {
 			$sender.Expanded     = -not $sender.Expanded
-			$rule.Editor.Visible = $sender.Expanded
+			$rule.Editor.Parent.Visible = $sender.Expanded
 			$rule.Hint.Visible   = $sender.Expanded
 			$sender.Invalidate()
 			Update-UiInstructionsDialog
@@ -232,12 +233,15 @@ function Initialize-UiInstructionsDialog ( $dialog ) {
 	$git = Add-UiInstructionRule $list 'Git' 'Git restrictions' (
 		'Explain restricted commands to agents. Editing this instruction leaves enforcement unchanged.'
 	)
+	$services = Add-UiInstructionRule $list 'Services' 'Development servers' (
+		'Start only the services a site needs. Finish temporary environments when done.'
+	)
 	$custom        = [AgentsWSL.SectionHeading]::new()
 	$custom.Text   = 'Custom instructions'
 	$custom.Margin = [Windows.Forms.Padding]::new( 0, 24, 0, 8 )
 	Add-UiLine $list $custom
 	$editor = New-UiInstructionEditor 'AgentInstructions' $custom.Text
-	Add-UiLine $list $editor -Fill
+	Add-UiLine $list ( [AgentsWSL.TextEditorFrame]::new( $editor, 5 ) ) -Fill
 
 	$actions = New-UiHomeDialogActions
 	$close   = New-UiButton 'Close' 'CloseInstructions'
@@ -250,10 +254,10 @@ function Initialize-UiInstructionsDialog ( $dialog ) {
 	Add-UiLine $layout $actions
 	$dialog.CancelButton = $close
 	$dialog.Tag = @{
-		List = $list; Editor = $editor; Save = $save; Rules = @( $dependency, $git )
+		List = $list; Editor = $editor; Save = $save; Rules = @( $dependency, $git, $services )
 		Fitting = $false; Resized = $false; Loading = $true
 		Headings = @( $heading, $custom )
-		Descriptions = @( $scope, $dependency.Label, $dependency.Hint, $git.Label, $git.Hint )
+		Descriptions = @( $scope, $dependency.Label, $dependency.Hint, $git.Label, $git.Hint, $services.Label, $services.Hint )
 		Git = @{ Owner = [guid]::Empty; Value = $null }
 	}
 	Initialize-UiRestrictionState $dialog.Tag.Git

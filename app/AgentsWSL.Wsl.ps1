@@ -81,7 +81,7 @@ function Start-AgentsWslTerminal {
 	$payload = [Convert]::ToBase64String( [Text.Encoding]::Unicode.GetBytes( $Arguments ) )
 	$options = '-NoLogo -NoProfile -ExecutionPolicy Bypass -File "{0}" {1}' -f $worker, $payload
 	if ( $AddingPolicyHash ) { $options += ' ' + $AddingPolicyHash }
-	if ( $DirectClient -cin 'codex', 'grok' ) { $options += ' ' + $DirectClient }
+	if ( $DirectClient -cin 'codex', 'grok', 'agy', 'claude', 'opencode' ) { $options += ' ' + $DirectClient }
 
 	if ( $PreferTerminal -and $worker -notmatch ';' ) {
 		$terminal = Get-Command wt.exe -CommandType Application -ErrorAction SilentlyContinue
@@ -114,11 +114,15 @@ function New-AgentsTerminalStartInfo {
 function Initialize-AgentsTerminalWorkspace ($StartInfo, [string] $AddingPolicyHash, [string] $DirectClient) {
 
 	$config = Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)
-	if ( $AddingPolicyHash -and (
-		$AddingPolicyHash -cne (Get-AgentsPolicyHash $config) -or
-		(-not (Test-AgentsLaunchPolicy $config) -and -not (Get-AgentsAddingLaunchConfig $config))
-	) ) {
-		throw 'Folder access changed before the terminal could open. Check Folder access and try again.'
+	$changed = 'Folder access changed before the terminal could open. Check Folder access and try again.'
+	if ( $AddingPolicyHash -and $AddingPolicyHash -cne (Get-AgentsPolicyHash $config) ) { throw $changed }
+	if ( ($AddingPolicyHash -or $DirectClient) -and -not (Test-AgentsLaunchPolicy $config) ) {
+		$effective = Get-AgentsAddingLaunchConfig $config
+		if ( -not $effective -and $DirectClient -and -not $AddingPolicyHash ) {
+			$effective = Get-AgentsVerifiedLaunchConfig $config
+		}
+		if ( -not $effective ) { throw $changed }
+		$config = $effective
 	}
 	$owner = Get-AgentsOwner $config
 	$id    = ([guid]$owner.Id).ToString('B')
@@ -129,7 +133,7 @@ function Initialize-AgentsTerminalWorkspace ($StartInfo, [string] $AddingPolicyH
 		throw 'Workspace ownership changed before the terminal could open.'
 	}
 	Repair-AgentsGitGate $owner
-	if ( $DirectClient ) {
+	if ( $DirectClient -and $DirectClient -cne 'opencode' ) {
 		. (Join-Path $PSScriptRoot 'AgentsWSL.Workspaces.ps1')
 		Set-AgentsDirectTerminalPreferences $config $StartInfo $DirectClient
 	}
@@ -142,7 +146,7 @@ if ( $MyInvocation.InvocationName -ne '.' ) {
 	. (Join-Path $PSScriptRoot 'AgentsWSL.Portable.ps1')
 	. (Join-Path $PSScriptRoot 'AgentsWSL.Apply.ps1')
 	$script:DistroName = 'agents'
-	$directClient = if ( $args.Count -gt 1 -and $args[-1] -cin 'codex', 'grok' ) { $args[-1] }
+	$directClient = if ( $args.Count -gt 1 -and $args[-1] -cin 'codex', 'grok', 'agy', 'claude', 'opencode' ) { $args[-1] }
 	$addingPolicyHash = if ( $args.Count -gt 2 -or ($args.Count -eq 2 -and -not $directClient) ) { $args[1] }
 	Initialize-AgentsTerminalWorkspace $start $addingPolicyHash $directClient
 	$child = [Diagnostics.Process]::Start( $start )

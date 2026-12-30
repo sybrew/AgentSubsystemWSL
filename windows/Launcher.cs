@@ -12,9 +12,9 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct( "AgentSubSystem" )]
 [assembly: AssemblyCopyright( "Copyright (c) 2026 Sybre Waaijer, CyberWire B.V." )]
 #if !RELEASE_VERSION
-[assembly: AssemblyVersion( "1.3.0.0" )]
-[assembly: AssemblyFileVersion( "1.3.0.0" )]
-[assembly: AssemblyInformationalVersion( "1.3.0" )]
+[assembly: AssemblyVersion( "1.4.0.0" )]
+[assembly: AssemblyFileVersion( "1.4.0.0" )]
+[assembly: AssemblyInformationalVersion( "1.4.0" )]
 #endif
 
 internal static class AgentsWslLauncher {

@@ -148,7 +148,7 @@ function Test-PublisherDialog {
 				$viewport    = $dialog.Controls.Find( 'UpdateViewport', $true )[0]
 				$body        = $viewport.Controls['UpdateContent']
 				$summary     = $body.GetControlFromPosition( 0, 0 )
-				$files       = $body.Controls['PublisherFileDetails']
+				$files       = $body.Controls.Find( 'PublisherFileDetails', $true )[0]
 				$install     = $dialog.Controls.Find( 'ConfirmRecentSoftware', $true )[0]
 				$cancel      = $dialog.CancelButton
 				$constrained = [Drawing.Rectangle]::new( $area.Left, $area.Top, 320, 260 )
@@ -174,7 +174,7 @@ function Test-PublisherDialog {
 						Assert-Dialog $viewport.VerticalScroll.Visible 'A short work area must scroll the update details.'
 						$viewport.ScrollControlIntoView( $files )
 						$visible = $viewport.RectangleToScreen( $viewport.ClientRectangle )
-						Assert-Dialog ($visible.IntersectsWith( $body.RectangleToScreen( $files.Bounds ) )) 'The publisher files must be reachable by scrolling.'
+						Assert-Dialog ($visible.IntersectsWith( $files.RectangleToScreen( $files.ClientRectangle ) )) 'The publisher files must be reachable by scrolling.'
 						Assert-Dialog ($footer -eq $install.PointToScreen( [Drawing.Point]::Empty )) 'Scrolling publisher files moved the install action.'
 					}
 				}
@@ -264,6 +264,7 @@ try {
 								}
 
 								foreach ( $box in $dialog.Tag.Choices.Values ) {
+									Assert-Dialog ( $box -is [AgentsWSL.ThemeChoiceBox] -and $box.DropDownStyle -eq 'DropDown' ) 'Linux folder choices must remain editable with a full focus outline.'
 									if ( $box -eq $first ) { continue }
 									Assert-Dialog ($box.SelectionLength -eq 0) 'Only the focused workspace field may highlight its initial path.'
 								}
@@ -279,7 +280,7 @@ try {
 									Assert-Dialog ($needed.Height -le $control.Height -and $control.Right -le $viewport.ClientSize.Width) 'The local file option or its guidance is clipped.'
 								}
 								if ( $case -eq 'Workspace' -and $dialog.Height -lt [Windows.Forms.Screen]::GetWorkingArea($dialog).Height ) {
-									Assert-Dialog (-not $viewport.VerticalScroll.Visible) 'Opening SSH workspaces must fit all five fields when the display has room.'
+									Assert-Dialog (-not $viewport.VerticalScroll.Visible) 'Opening SSH workspaces must fit all six fields when the display has room.'
 								}
 								Assert-Dialog ($hint -is [Windows.Forms.Label] -and $hint.Visible -and -not $hint.TabStop -and
 									$hint.Top -lt $fields.Controls['Workspace_grok-build'].Top -and $hint.Text -like '*Linux folder*' -and
@@ -311,7 +312,7 @@ try {
 							$feedbackRegion = if ( $workspace ) { $feedback.Parent } else { $feedback }
 							$rowBefore      = $feedbackRegion.Bounds
 							$requiredLines  = if ( $workspace ) { 1 } else { 2 }
-							Assert-Dialog ($editor.ClientSize.Height -ge $requiredLines * $editor.Font.Height) "Editor has $($editor.ClientSize.Height) pixels for $requiredLines lines of $($editor.Font.Height) pixels. Dialog $($dialog.Size), minimum $($dialog.MinimumSize), row heights $($editor.Parent.GetRowHeights() -join ',')."
+							Assert-Dialog ($editor.ClientSize.Height -ge $requiredLines * $editor.Font.Height) "Editor has $($editor.ClientSize.Height) pixels for $requiredLines lines of $($editor.Font.Height) pixels. Dialog $($dialog.Size), minimum $($dialog.MinimumSize), parent bounds $($editor.Parent.Bounds)."
 							Assert-Dialog ($dialog.RectangleToScreen($dialog.ClientRectangle).Contains($save.RectangleToScreen($save.ClientRectangle))) 'Save is clipped.'
 
 							if ( $workspace ) {

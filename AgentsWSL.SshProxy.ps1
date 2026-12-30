@@ -136,7 +136,7 @@ function New-AgentsSshPriority ($Requested) {
 }
 
 function Start-AgentsSshProxy {
-	param([ValidateSet('antigravity', 'grok-build', 'codex', 'vscode', 'claude')][string] $App = 'antigravity')
+	param([ValidateSet('antigravity', 'grok-build', 'codex', 'vscode', 'claude', 't3')][string] $App = 'antigravity')
 
 	$script:DistroName = 'agents'
 	. (Join-Path $PSScriptRoot 'app\AgentsWSL.Portable.ps1')
@@ -183,7 +183,7 @@ if ( $MyInvocation.InvocationName -ne '.' ) {
 		# Older Antigravity SSH profiles omit the client name.
 		$client = if ( -not $args.Count ) {
 			'antigravity'
-		} elseif ( $args.Count -eq 1 -and $args[0] -cin @('antigravity', 'grok-build', 'codex', 'vscode', 'claude') ) {
+		} elseif ( $args.Count -eq 1 -and $args[0] -cin @('antigravity', 'grok-build', 'codex', 'vscode', 'claude', 't3') ) {
 			$args[0]
 		} else {
 			throw 'Unknown SSH launcher.'

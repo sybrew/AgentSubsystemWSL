@@ -86,7 +86,7 @@ class NativeSshGuestTests(unittest.TestCase):
             self.assertEqual(config.get(directive), value, directive)
 
     def test_scoped_key_files_and_legacy_route(self):
-        for app in ('antigravity', 'grok-build', 'codex', 'vscode', 'claude'):
+        for app in ('antigravity', 'grok-build', 'codex', 'vscode', 'claude', 't3'):
             result = bash(
                 FUNCTIONS
                 + '\nselect_client "$1"; write_config /dev/stdout; echo "$config $workspace"\n',
@@ -106,6 +106,18 @@ class NativeSshGuestTests(unittest.TestCase):
                 + (' Antigravity' if app == 'antigravity' else ' Workspace'),
             )
             self.assertIn('PermitOpen localhost:* 127.0.0.1:* [::1]:*', config)
+            environment = [row for row in config if row.startswith('SetEnv ')]
+
+            if app == 't3':
+                self.assertEqual(len(environment), 1)
+                self.assertEqual(set(environment[0].split()[1:]), {
+                    'T3CODE_TELEMETRY_ENABLED=false',
+                    'T3CODE_OTEL_SDK_DISABLED=1',
+                    'DO_NOT_TRACK=1',
+                    'OTEL_SDK_DISABLED=true',
+                })
+            else:
+                self.assertEqual(environment, [])
         self.assertNotEqual(bash(FUNCTIONS + '\nselect_client "$1"\n', 'bad-host').returncode, 0)
 
     def gate(

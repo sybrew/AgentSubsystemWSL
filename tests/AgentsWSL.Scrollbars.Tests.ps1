@@ -325,6 +325,31 @@ public static class ScrollbarFixture {
 		}
 	}
 
+	public static void CheckOutline( Control field, Color edge ) {
+
+		// Read client pixels before Windows scales a non-DPI-aware test
+		// process's PrintWindow output to the monitor.
+		using ( var pixels = new Bitmap( field.Width, field.Height ) ) {
+			field.DrawToBitmap( pixels, field.ClientRectangle );
+
+			int x = field.Width / 2, y = field.Height / 2;
+			int inset = field.ContainsFocus ? 1 : 0;
+
+			foreach ( var point in new[] {
+				new Point( x, inset ), new Point( x, field.Height - inset - 1 ),
+				new Point( inset, y ), new Point( field.Width - inset - 1, y )
+			} ) {
+				Color pixel = pixels.GetPixel( point.X, point.Y );
+
+				if ( pixel.ToArgb() != edge.ToArgb() )
+					throw new Exception( string.Format(
+						"{0} outline at {1} should be {2}, got {3}. Focused: {4}.",
+						field.GetType().Name, point, edge, pixel, field.ContainsFocus
+					) );
+			}
+		}
+	}
+
 	public static void CheckChoiceFace( ComboBox choice ) {
 
 		var native = new ComboInfo { Size = Marshal.SizeOf( typeof( ComboInfo ) ) };
@@ -444,6 +469,67 @@ public static class ScrollbarFixture {
 }
 '@ -ReferencedAssemblies 'System.Windows.Forms.dll','System.Drawing.dll','System.dll','System.Core.dll','Accessibility.dll'
 
+function Test-InputOutline ( $Tabs ) {
+
+	$page = [Windows.Forms.TabPage]::new( 'Text input' )
+	$Tabs.TabPages.Add( $page )
+	$Tabs.SelectedTab = $page
+	$other = [Windows.Forms.Button]::new()
+	$other.Dock = 'Bottom'
+	$page.Controls.Add( $other )
+
+	try {
+		foreach ( $kind in 'Single', 'Multiline', 'ReadOnly', 'Exclusions', 'EditableCombo' ) {
+			if ( $kind -eq 'EditableCombo' ) {
+				$inputBox = $field = [AgentsWSL.ThemeChoiceBox]::new()
+				$inputBox.DropDownStyle = 'DropDown'
+				[void] $inputBox.Items.Add( '/work/example' )
+			} else {
+				if ( $kind -eq 'Exclusions' ) {
+					$inputBox = [AgentsWSL.PatternEditor]::new()
+				} else {
+					$inputBox = [Windows.Forms.TextBox]::new()
+					$inputBox.Multiline = $kind -eq 'Multiline'
+					$inputBox.ReadOnly  = $kind -eq 'ReadOnly'
+				}
+				$lines = if ( $inputBox.Multiline ) { 4 } else { 1 }
+				$field = [AgentsWSL.TextEditorFrame]::new( $inputBox, $lines )
+				if ( $field.TabStop -or $inputBox.BorderStyle -ne 'None' ) { throw "Duplicate focus target or border on $kind." }
+			}
+			$field.Dock = 'Top'
+			$inputBox.Text = '/work/example'
+			$page.Controls.Add( $field )
+
+			foreach ( $dark in $false, $true, $false ) {
+				[AgentsWSL.AppTheme]::Apply( $page, $dark )
+				$custom = $dark -and -not [Windows.Forms.SystemInformation]::HighContrast
+				$rest   = if ( $custom ) { [AgentsWSL.AppTheme]::Border } else { [Drawing.SystemColors]::WindowFrame }
+				$focus  = if ( $custom ) { [AgentsWSL.AppTheme]::Accent } else { [Drawing.SystemColors]::Highlight }
+				[void] $other.Focus()
+				[Windows.Forms.Application]::DoEvents()
+				[ScrollbarFixture]::CheckOutline( $field, $rest )
+				if ( $field.BackColor.ToArgb() -ne $inputBox.BackColor.ToArgb() ) { throw "Mismatched padding color on $kind." }
+				$bounds = $inputBox.Bounds
+				$handle = $inputBox.Handle
+				if ( -not $inputBox.Focus() ) { throw "Could not focus $kind." }
+				$inputBox.Select( 1, 4 )
+				[Windows.Forms.Application]::DoEvents()
+				[ScrollbarFixture]::CheckOutline( $field, $focus )
+				if ( $inputBox.SelectedText -cne 'work' -or $inputBox.Handle -ne $handle -or $inputBox.Bounds -ne $bounds ) {
+					throw "Focus disrupted editing in $kind."
+				}
+				[void] $other.Focus()
+				[Windows.Forms.Application]::DoEvents()
+				[ScrollbarFixture]::CheckOutline( $field, $rest )
+			}
+			$field.Dispose()
+		}
+		Write-Output 'PASS  Focus outlines on all four edges preserve native text selection and geometry.'
+	} finally {
+		$page.Dispose()
+	}
+}
+
 $form               = [Windows.Forms.Form]::new()
 $form.Opacity       = 0
 $form.ShowInTaskbar = $false
@@ -506,6 +592,7 @@ $owners['Resources'] = $page
 
 try {
 	$form.Show()
+	Test-InputOutline $tabs
 	$check = [AgentsWSL.ThemeCheckBox]::new()
 	$check.Text = 'Restrict Git commands'
 	$check.AutoSize = $true

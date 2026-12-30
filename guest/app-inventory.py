@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import shutil
 import stat
 import sys
@@ -84,11 +85,11 @@ def inventory(commands, home, config_root=None):
     claude_path = os.pathsep.join(
         (str(home / '.local' / 'bin'), os.environ.get('PATH', os.defpath))
     )
-    found = [
-        command
-        for command in commands
-        if shutil.which(command, path=claude_path if command == 'claude' else None)
-    ]
+    opencode_path = os.pathsep.join(
+        (os.environ.get('PATH', os.defpath), str(home / '.opencode/bin'), str(home / '.local/bin'))
+    )
+    paths = {'claude': claude_path, 'opencode': opencode_path}
+    found = [command for command in commands if shutil.which(command, path=paths.get(command))]
     problems = {}
 
     for command in found:
@@ -99,6 +100,18 @@ def inventory(commands, home, config_root=None):
                 problems[command] = str(error)
 
     result = {'available': found, 'profileIssues': problems, 'legacyGitGate': needs_git_gate_upgrade()}
+
+    if 'opencode' in found:
+        # An independently installed 1.x CLI must never be treated as an
+        # AgentSubSystem 2.x package. Probing it must not start a service.
+        command = shutil.which('opencode', path=opencode_path)
+        try:
+            result['managedOpenCode'] = command == '/usr/local/bin/opencode' and bool(re.fullmatch(
+                r'/opt/agentswsl-tools/updates/opencode-2\.[0-9]+\.[0-9]+-[0-9a-f]{64}/app/bin/opencode',
+                os.readlink(command),
+            ))
+        except OSError:
+            result['managedOpenCode'] = False
 
     if '/usr/bin/git' in commands:
         gate = '/usr/local/sbin/agentswsl-git-gate'

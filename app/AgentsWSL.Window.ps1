@@ -7,6 +7,8 @@
 . (Join-Path $PSScriptRoot 'AgentsWSL.SoftwareWindow.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.RestrictionsWindow.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.InstructionsWindow.ps1')
+. (Join-Path $PSScriptRoot 'AgentsWSL.Services.ps1')
+. (Join-Path $PSScriptRoot 'AgentsWSL.ServicesWindow.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.About.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.AppLauncher.ps1')
 . (Join-Path $PSScriptRoot 'AgentsWSL.Readiness.ps1')
@@ -76,13 +78,13 @@ function Set-UiTheme {
 		$dialog.Icon = $script:form.Icon
 
 		if ( $dialog -is [AgentsWSL.MonitorAwareForm] ) {
-			$dialog.DarkTitleBar = $dark
-			[AgentsWSL.AppTheme]::Apply( $dialog, $dark )
+			Set-UiDialogTheme $dialog $dark
 		}
 	}
 
 	[AgentsWSL.AppTheme]::Apply($script:form, $dark)
 	$script:folders.SetDarkMode($dark)
+	if ( $script:servicesView ) { $script:servicesView.List.SetDarkMode( $dark ) }
 	Set-UiTrayTheme $dark
 	Set-UiAboutTheme $dark
 	$script:uiThemeMode = $Mode
@@ -417,6 +419,8 @@ function Set-UiLaunchAvailability ([bool]$Ready) {
 
 			if ( $command -ceq 'ssh:claude' ) {
 				$enrolled = $enrolled -and (Get-UiClaudeDesktopState) -ceq 'Installed'
+			} elseif ( $command -ceq 'ssh:t3' ) {
+				$enrolled = $enrolled -and (Get-UiT3DesktopState) -ceq 'Installed'
 			}
 			$allowed        = Test-AgentsSshAllowed $script:config $command.Substring( 4 )
 			$item.Available = $enrolled
@@ -442,8 +446,8 @@ function Set-UiLaunchAvailability ([bool]$Ready) {
 			continue
 		}
 
-		if ( $command -ceq 'claude' ) {
-			$item.Available = $script:homeAvailable.Contains('claude')
+		if ( $command -cin 'claude', 'opencode' ) {
+			$item.Available = $script:homeAvailable.Contains($command)
 			$item.Enabled   = $canStart -and $item.Available
 			$item.ToolTipText = $item.AccessibleDescription = if ( $item.Enabled ) { '' } else { 'See Home for availability and launch status.' }
 			continue
@@ -567,7 +571,7 @@ function Update-UiProtectionSession {
 	$prewarm  = [bool]$script:config['KeepWarm'] -and -not $script:workspaceAutoStartPaused
 	$signIn   = $script:protectionProcess -and $script:protectionProcess['AtSignIn']
 	$needed   = $script:pendingSshLaunches.Count -or $script:editorLaunchJobs.Count -or $script:explicitAppRefresh -or $script:homeProbe -or
-		$script:pendingAppSetup -or $script:claudeCliInstall -or $script:claudeEnrollment
+		$script:pendingAppSetup -or $script:claudeCliInstall -or $script:desktopEnrollment
 
 	if ( $needed -or ($onFolders -and -not $script:workspaceAutoStartPaused) -or
 		($script:workspacePowerHold -and $script:protectionProcess) -or ($prewarm -and ($signIn -or $onHome -or $trayOpen)) ) {
@@ -601,6 +605,7 @@ function Update-UiProtectionSession {
 		foreach ( $command in @($script:pendingSshLaunches.Keys) ) {
 			$requested = $script:pendingSshLaunches[$command]
 			if ( $requested.PolicyHash -ceq $policy -and (Test-UiBootWorkspaceWaiting $current $command) ) { continue }
+			if ( $requested.PolicyHash -ceq $policy -and $requested['Inventory'] -and $script:homeProbe ) { continue }
 			$script:pendingSshLaunches.Remove($command)
 
 			if ( $requested.PolicyHash -ceq $policy ) {
@@ -721,9 +726,6 @@ function Set-UiFolderAccess {
 
 	$target[0].Access = $Access
 	Save-UiMountChange $next
-	if ( $script:mountBusy -and [object]::ReferenceEquals($script:config, $next) ) {
-		Request-UiPermissionSync $next -ChangedMounts $Mount
-	}
 }
 
 function Remove-UiFolder {
@@ -989,7 +991,7 @@ function Update-UiWslShutdown {
 
 function Apply-UiLimits {
 
-	if ( $script:wslShutdownJob -or $script:workspacePowerJob -or $script:mountBusy -or (Test-UiExternalWorker) ) {
+	if ( $script:wslShutdownJob -or $script:workspacePowerJob -or $script:serviceJob -or $script:mountBusy -or (Test-UiExternalWorker) ) {
 		return
 	}
 
@@ -1041,6 +1043,7 @@ function Apply-UiLimits {
 		throw ('Limits were saved. Could not start WSL shutdown. ' + $_.Exception.Message)
 	}
 	$script:wslShutdownJob = @{ Process = $process; Clock = [Diagnostics.Stopwatch]::StartNew() }
+	Reset-UiServiceInventory
 	Update-UiAvailability
 	Update-UiResourceCharts @{ Now = (Get-AgentsTelemetrySeconds); Samples = @(); State = 'Stopping'; Message = 'Waiting for WSL shutdown.' }
 	Set-UiStatus 'Limits saved. Waiting for WSL to finish shutting down.' 'Busy'
@@ -1131,7 +1134,7 @@ function Start-UiAgent {
 		$script:lastLaunchSurface.Restart()
 	}
 
-	$nativeEditor = $Command -cin @('ssh:grok-build', 'ssh:vscode', 'ssh:codex', 'ssh:claude') -or
+	$nativeEditor = $Command -cin @('ssh:grok-build', 'ssh:vscode', 'ssh:codex', 'ssh:claude', 'ssh:t3') -or
 		($Command -ceq 'antigravity' -and (Test-UiNativeAntigravity))
 
 	try {
@@ -1160,6 +1163,11 @@ function Start-UiAgent {
 		if ( -not $waiting ) { Begin-UiProtectionMonitor -Retry }
 		Set-UiLaunchAvailability $true
 
+		return
+	}
+
+	if ( Wait-UiOptionalCliInventory $Command $revision ) {
+		Set-UiLaunchAvailability $script:homeReady
 		return
 	}
 
@@ -1212,6 +1220,7 @@ function Start-UiAgent {
 			}
 
 			if ( $id -ne 'antigravity' -and -not (Test-UiSshEnrolled $id) ) {
+				if ( $id -ceq 't3' ) { throw 'Select Set up SSH for T3 Code on Home.' }
 				if ( $id -ceq 'claude' ) {
 					throw 'Select Set up SSH for Claude desktop on Home.'
 				}
@@ -1228,7 +1237,7 @@ function Start-UiAgent {
 		return
 	}
 
-	if ( $Command -cin @('grok-build', 'antigravity', 'claude') -and
+	if ( $Command -cin @('grok-build', 'antigravity', 'claude', 'opencode') -and
 		(($script:homeChecked.Contains($Command) -and -not $script:homeAvailable.Contains($Command)) -or $script:homeProfileIssues.ContainsKey($Command)) ) {
 		$script:tabs.SelectTab('Home')
 		Show-UiMainWindow
@@ -1385,7 +1394,7 @@ function New-AgentsMainForm {
 	$script:inboxBox.AccessibleName = 'Windows inbox folder'
 	$script:inboxBox.Text           = [string]$script:config.InboxWindows
 	$script:inboxBox.Dock           = 'Fill'
-	Add-UiLine $page $script:inboxBox
+	Add-UiLine $page ( [AgentsWSL.TextEditorFrame]::new( $script:inboxBox, 1 ) )
 	$actions          = New-UiLine
 	$script:saveInbox = New-UiButton 'Save inbox folder' 'SaveInbox'
 	$script:saveInbox.Add_Click({
@@ -1429,6 +1438,7 @@ function New-AgentsMainForm {
 
 	New-UiResourcePage
 
+	New-UiServicesPage (New-UiPage 'Servers')
 	New-UiSoftwarePage
 	New-UiAboutPage
 
@@ -1482,8 +1492,8 @@ function Show-UiMainWindow {
 
 function Test-UiInstallInProgress {
 	# Live inventory can also be applying an upgrade to an older guest.
-	return ($script:claudeCliInstall -or $script:softwareBatch -or ($script:softwareJob -and
-		($script:softwareJob['QueuedRestriction'] -or $script:softwareJob.Action -in 'GitOn', 'GitOff', 'Instructions', 'AllowCodexReads', 'BlockCodexReads' -or
+	return ($script:serviceJob -or $script:claudeCliInstall -or $script:softwareBatch -or ($script:softwareJob -and
+		($script:softwareJob['QueuedRestriction'] -or $script:softwareJob.Action -in 'OpenCodeInstall', 'OpenCodeCheck', 'GitOn', 'GitOff', 'Instructions', 'AllowCodexReads', 'BlockCodexReads' -or
 		($script:softwareJob.Action -eq 'Check' -and ($script:softwareOutcome -or
 		($script:softwareJob['Background'] -and -not $script:softwareJob['PublishersOnly']))))))
 }
@@ -1621,6 +1631,8 @@ function New-UiTray {
 		'Codex desktop'  = 'ssh:codex'
 		'Claude desktop' = 'ssh:claude'
 		'Claude Code'    = 'claude'
+		'T3 Code'        = 'ssh:t3'
+		'OpenCode'       = 'opencode'
 	}
 
 	foreach ( $pair in $commands.GetEnumerator() ) {
@@ -1776,12 +1788,25 @@ function Start-AgentsWindow {
 			$script:resourceTimer          = New-Object Windows.Forms.Timer
 			$script:resourceTimer.Interval = 1000
 			$script:resourceTimer.Add_Tick({ Sync-UiResourceSampling })
-			$script:tabs.Add_SelectedIndexChanged({
+			# Check only in-memory completions here. No guest calls on the UI thread.
+			$script:serviceTimer          = [Windows.Forms.Timer]::new()
+			$script:serviceTimer.Interval = 150
+			$script:serviceTimer.Add_Tick({
+				Update-UiServiceJob
+				Update-UiServiceMonitor
+
+				if ( -not ( $script:servicePageActive -or $script:serviceJob -or $script:serviceMonitor ) ) {
+					$script:serviceTimer.Stop()
+				}
+			})
+			$syncPages = {
+				Sync-UiServicePage
 				Sync-UiResourceSampling -VisibilityOnly
 				Update-UiHomeStatus
-			})
-			$script:form.Add_VisibleChanged({ Sync-UiResourceSampling -VisibilityOnly })
-			$script:form.Add_MinimizedChanged({ Sync-UiResourceSampling -VisibilityOnly })
+			}
+			$script:tabs.Add_SelectedIndexChanged( $syncPages )
+			$script:form.Add_VisibleChanged( $syncPages )
+			$script:form.Add_MinimizedChanged( $syncPages )
 			$script:timer          = New-Object Windows.Forms.Timer
 			$script:timer.Interval = 1200
 			$script:timer.Add_Tick({
@@ -1796,11 +1821,12 @@ function Start-AgentsWindow {
 					Show-UiMainWindow
 				}
 				Update-UiSyncState
-				Update-UiWorkspaceSync
 				Update-UiEditorLaunchJobs
 				Update-UiDisplayModeChange
 				Update-UiProtectionSession
-				Update-UiClaudeEnrollment
+				Update-UiPermissionSync
+				Update-UiWorkspaceSync
+				Update-UiDesktopEnrollment
 				Update-UiClaudeCliInstall
 				if ( $script:quitting ) { return }
 				Update-UiAppProbe
@@ -1810,6 +1836,7 @@ function Start-AgentsWindow {
 				Update-UiInstructionsDialog
 				Update-UiWslShutdown
 				Update-UiVmStatus
+				Sync-UiServicePage
 				Update-UiExclusionMonitor
 				Update-UiScheduledSoftwareCheck
 			})
@@ -1834,6 +1861,8 @@ function Start-AgentsWindow {
 			if ( Get-Variable resourceTimer -Scope Script -ErrorAction SilentlyContinue ) {
 				$script:resourceTimer.Dispose()
 			}
+			if ( $script:serviceTimer ) { $script:serviceTimer.Dispose() }
+			Stop-UiServiceMonitor -Exiting
 			Close-UiWslShutdownJob
 			if ( $script:workspaceSyncJob ) { Close-UiEditorLaunchJob $script:workspaceSyncJob }
 			if ( $script:workspacePowerJob ) { Close-UiEditorLaunchJob $script:workspacePowerJob }

@@ -5,7 +5,7 @@
 
 # Private, per-user state for each Windows SSH launcher.
 function Get-AgentsSshConfigPath {
-	param([Parameter(Mandatory)][ValidateSet('antigravity', 'grok-build', 'codex', 'vscode', 'claude')][string] $App)
+	param([Parameter(Mandatory)][ValidateSet('antigravity', 'grok-build', 'codex', 'vscode', 'claude', 't3')][string] $App)
 	Join-Path ([IO.Path]::GetDirectoryName((Get-AgentsConfigPath))) ('ssh-' + $App.ToLowerInvariant() + '\config')
 }
 
@@ -14,7 +14,7 @@ function Get-AgentsAntigravitySshConfigPath {
 }
 
 function Test-AgentsSshClientReady {
-	param([Parameter(Mandatory)][ValidateSet('antigravity', 'grok-build', 'codex', 'vscode', 'claude')][string] $App)
+	param([Parameter(Mandatory)][ValidateSet('antigravity', 'grok-build', 'codex', 'vscode', 'claude', 't3')][string] $App)
 
 	$path = Get-AgentsSshConfigPath $App
 
@@ -34,7 +34,7 @@ function Test-AgentsSshClientReady {
 		}
 	}
 
-	return ($App -cnotin @('codex', 'claude') -or [IO.File]::Exists((Join-Path $dir 'host.conf')))
+	return ($App -cnotin @('codex', 'claude', 't3') -or [IO.File]::Exists((Join-Path $dir 'host.conf')))
 }
 
 function Get-AgentsWindowsSshTool {
@@ -190,7 +190,7 @@ function Invoke-AgentsSshTool {
 }
 
 function Initialize-AgentsSshIdentity {
-	param([ValidateSet('antigravity', 'grok-build', 'codex', 'vscode', 'claude')][string] $App = 'antigravity', [switch] $Existing)
+	param([ValidateSet('antigravity', 'grok-build', 'codex', 'vscode', 'claude', 't3')][string] $App = 'antigravity', [switch] $Existing)
 
 	$app    = $App.ToLowerInvariant()
 	$config = Get-AgentsSshConfigPath $app
@@ -306,7 +306,7 @@ function Set-AgentsSshTrust {
 	}
 
 	# Encode the fixed invocation. Installation paths can contain shell/SSH metacharacters.
-	if ( $Identity.App -cnotin @('antigravity', 'grok-build', 'codex', 'vscode', 'claude') -or $Identity.Alias -cne ('agentswsl-' + $Identity.App) ) {
+	if ( $Identity.App -cnotin @('antigravity', 'grok-build', 'codex', 'vscode', 'claude', 't3') -or $Identity.Alias -cne ('agentswsl-' + $Identity.App) ) {
 		throw 'Unknown SSH launcher.'
 	}
 	$invokeProxy = "& '" + $proxy.Replace("'", "''") + "' " + $Identity.App + "; exit `$LASTEXITCODE"
@@ -339,7 +339,7 @@ function Set-AgentsSshTrust {
 	$config = $hostBlock + "`nHost *`n    ProxyCommand $powershell -NoLogo -NoProfile -NonInteractive -Command `"exit 1`""
 	Write-AgentsSshConfigFile $Identity.ConfigPath $config $Identity $encoded
 
-	if ( $Identity.App -cin @('codex', 'claude') ) {
+	if ( $Identity.App -cin @('codex', 'claude', 't3') ) {
 		# These desktop clients discover hosts from the user's default SSH config. Keep the
 		# isolation profile's catch-all out of the user's other SSH sessions.
 		$fragment = Join-Path ([IO.Path]::GetDirectoryName($Identity.ConfigPath)) 'host.conf'

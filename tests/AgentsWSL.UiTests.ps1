@@ -11,6 +11,7 @@ function Invoke-AgentsUiTests {
 	function Test-UiSshEnrolled ([string]$App) { return $false }
 
 	function Get-AgentsClaudeDesktopState { return 'Missing' }
+	function Get-UiT3DesktopState { return 'Missing' }
 	$script:testSoftwareInventory = @{ Installed = @('codex', 'grok', 'grok-build', 'agy', 'antigravity', 'curl', 'VS Code (Windows)')
 		GuestOwner = [guid]::NewGuid().ToString('B'); GuestState = 'Running'; Message = '' }
 
@@ -550,6 +551,13 @@ function Invoke-AgentsUiTests {
 		$script:form.Show()
 		[Windows.Forms.Application]::DoEvents()
 		Assert-Ui ($script:tabs.SelectedTab.Name -ceq 'Home') 'Home opens first'
+		$serversTab = $script:tabs.TabPages['Servers']
+		Assert-Ui ($serversTab -and $serversTab.Text -ceq 'Servers' -and
+			$serversTab.Contains($script:servicesView.Page)) 'The Servers tab opens the environment manager'
+		$serverSwitch = $script:servicesView.Availability
+		$homeSwitch   = $script:showMissingApps
+		Assert-Ui ( $serverSwitch.GetType() -eq $homeSwitch.GetType() -and $serverSwitch.Padding -eq $homeSwitch.Padding -and
+			$serverSwitch.PreferredSize.Height -eq $homeSwitch.PreferredSize.Height ) 'Home and Servers use the same size switch'
 
 		foreach ( $inputBox in $script:processors, $script:memory ) {
 			Assert-Ui ($inputBox.SelectedIndex -eq 0 -and $inputBox.Text -ceq $inputBox.Items[0] -and $inputBox.Text -match '^Default \(.+\)$') "$($inputBox.Name) opens with the named default selected"
@@ -1119,10 +1127,15 @@ function Assert-UiDialogLayout {
 
 		if ( $row -eq 0 ) { continue }
 		Assert-Ui ( [Math]::Abs( $heading.Margin.Top - 24 * $Dpi / 96.0 ) -le 1 ) "$name scales the space above $($heading.Text)"
-		$before = $table.GetControlFromPosition( 0, $row - 1 )
-		$after  = $table.GetControlFromPosition( 0, $row + 1 )
-		$gap    = $heading.Top - $before.Bottom
-		Assert-Ui ( $before -and $after -and $gap -ge $Dialog.Font.Height -and $gap -gt ( $after.Top - $heading.Bottom ) ) "$name groups $($heading.Text) with its own fields"
+		# Collapsed instruction editors leave empty rows in the layout.
+		for ( $index = $row - 1; $index -ge 0; --$index ) {
+			$before = $table.GetControlFromPosition( 0, $index )
+			if ( $before -and $before.Visible ) { break }
+		}
+		$after = $table.GetControlFromPosition( 0, $row + 1 )
+		Assert-Ui ( $before -and $before.Visible -and $after -and $after.Visible ) "$name has visible fields around $($heading.Text)"
+		$gap = $heading.Top - $before.Bottom
+		Assert-Ui ( $gap -ge $Dialog.Font.Height -and $gap -gt ( $after.Top - $heading.Bottom ) ) "$name groups $($heading.Text) with its own fields"
 	}
 
 	$pending = [Collections.Generic.Stack[Windows.Forms.Control]]::new()
@@ -1320,6 +1333,9 @@ function Invoke-UiThemeChecks {
 	# Simulate the Windows preference returned to the ordinary UI timer.
 	# This leaves the actual Windows light/dark and accessibility settings alone.
 	$originalMode  = $script:uiThemeMode
+	foreach ( $field in $script:inboxBox, $script:softwareNote ) {
+		Assert-Ui ( $field.Parent -is [AgentsWSL.TextEditorFrame] -and $field.BorderStyle -eq 'None' ) 'Inbox and Software share the focus outline'
+	}
 	$inputText     = $script:inboxBox.Text
 	$softwareCount = $script:softwareList.Items.Count
 	$tab           = $script:tabs.SelectedTab
@@ -1509,6 +1525,8 @@ function Invoke-UiSoftwareChecks {
 		try {
 			foreach ( $theme in 'Dark', 'Light' ) {
 				Set-UiTheme -Mode $theme
+				# Keep all three comparison rows in view before capturing the list.
+				$list.Items[0].EnsureVisible()
 				$list.Refresh()
 				[Windows.Forms.Application]::DoEvents()
 				$image = [Drawing.Bitmap]::new($list.Width, $list.Height)
@@ -1523,7 +1541,7 @@ function Invoke-UiSoftwareChecks {
 						$g.ReleaseHdc($dc)
 						$g.Dispose()
 					}
-					$patterns = @(foreach ( $item in $codex, $agy, $list.Items['grok'] ) {
+					$patterns = @(foreach ( $item in $codex, $agy, $list.Items[2] ) {
 						$box    = Get-UpdateCheckboxBounds $item
 						$pixels = foreach ( $y in $box.Top..($box.Bottom-1) ) {
 							foreach ( $x in $box.Left..($box.Right-1) ) {
@@ -1869,6 +1887,7 @@ function Invoke-UiSoftwareChecks {
 			return @{
 				DependencyEnabled = $true; DependencyText = ''
 				GitEnabled = $true; GitText = 'Custom Git note'
+				ServicesEnabled = $true; ServicesText = ''
 				CustomText = "Operator fixture`nSecond line"
 			}
 		}
@@ -1993,7 +2012,7 @@ function Invoke-UiSoftwareChecks {
 									$choices = $permissions.Choices
 									$network = $permissions.Network
 									$position = $box.Bounds
-									Assert-Ui ($permissions.Scope.Text -like '*all workspaces*Linked projects follow Folder access.*' -and
+									Assert-Ui ($permissions.Scope.Text -like '*all workspaces*Folder access.*' -and
 										$dialog.Controls.Find('AgentWrite', $true).Length -eq 0 -and
 										$dialog.Controls.Find('AgentNetwork', $true).Length -eq 1 -and $network.TabStop -and
 										$network.AutoCheck -and $network.Enabled -and $network.Parent -ne $permissions.Group -and
@@ -2178,6 +2197,10 @@ function Invoke-UiSoftwareChecks {
 
 							if ( $script:testInstructionScenario -eq 'Scaling' ) {
 								$initialDpi = $dialog.MonitorDpi
+								Assert-Ui ( $state.Editor.Parent -is [AgentsWSL.TextEditorFrame] ) 'Custom instructions use the shared focus outline'
+								foreach ( $rule in $state.Rules ) {
+									Assert-Ui ( $rule.Editor.Parent -is [AgentsWSL.TextEditorFrame] ) 'Instruction rules use the shared focus outline'
+								}
 								$state.Editor.Text = 'Preserve this draft'
 								$dependency.Editor.Text = 'Test custom instruction.'
 
@@ -2219,6 +2242,7 @@ function Invoke-UiSoftwareChecks {
 							$payload   = $submitted | ConvertFrom-Json
 							Assert-Ui ( $script:testSoftwareArgs -notlike '*Leave edits*' -and $payload.CustomText -ceq $note -and
 								$payload.DependencyText -ceq 'Local dependencies only.' -and -not $payload.DependencyEnabled -and
+								$payload.ServicesEnabled -and $payload.ServicesText -ceq '' -and
 								$payload.GitText -ceq '' -and -not $payload.GitEnabled ) 'An empty override resets only the saved prompt over stdin'
 							function Show-UiError {}
 							Complete-TestSoftwareJob '' 1 'Fixture save unavailable.'
@@ -2356,11 +2380,15 @@ function Invoke-UiSoftwareChecks {
 	$job.Process.HasExited = $true
 	Update-UiSoftwareJob
 	Assert-Ui ($script:testUiPulse -and $job -eq $script:softwareJob -and -not $job.Process.Disposed -and $script:testSoftwareStarts -eq 1) 'UI handles messages without blocking on unfinished software output'
-	$available      = @{ Id = 'codex'; Name = 'Codex CLI'; Current = '1.0.0'; Latest = '1.1.0'; Status = 'Available'; Message = 'Ready to install.'; AgeText = '4 days'; IsRecent = $false; ReleaseToken = ('a'*64) }
+	$checkedAt      = [datetime]::UtcNow
+	$available      = @{ Id = 'codex'; Name = 'Codex CLI'; Current = '1.0.0'; Latest = '1.1.0'; Status = 'Available'; Message = 'Ready to install.'
+		PublishedUtc = $checkedAt.AddDays(-4).ToString('o'); AgeText = '4 days'; IsRecent = $false; ReleaseToken = ('a'*64) }
 	$unavailableAgy = @{ Id = 'agy'; Name = 'Antigravity CLI'; Current = '1.0.0'; Latest = '2.0.0'; Status = 'Unavailable'; Message = 'Publisher metadata is unavailable.' }
 	$unsupported    = @{ Id = 'grok'; Name = 'Grok CLI'; Current = '1.0.0'; Latest = '1.2.0'; Status = 'Review'; Message = 'The publisher has not made this release available for Linux x64.' }
 	$offer          = @{ Message = 'Checked.'; Rows = @($available, $unavailableAgy, $unsupported) } | ConvertTo-Json -Compress -Depth 4
 	Complete-TestSoftwareJob $offer
+	$others = @($list.Items | Select-Object -Skip 1 -ExpandProperty Text)
+	Assert-Ui ($list.Items[0] -eq $codex -and ($others -join '|') -ceq (($others | Sort-Object) -join '|')) 'the available release leads the list and remaining software sorts by display name'
 	Assert-Ui ($codex.SubItems[0].Text -eq 'Codex CLI' -and $codex.SubItems[2].Text -eq '1.1.0' -and $codex.SubItems[3].Text -eq 'Available (4 days old)' -and -not $script:installUpdate.Enabled) 'an asynchronous report shows package age without selecting an update'
 
 	foreach ( $id in @('agy', 'grok', 'curl') ) {
@@ -2463,7 +2491,8 @@ function Invoke-UiSoftwareChecks {
 	$eligibleAgy                     = $unavailableAgy.Clone()
 	$eligibleAgy.Status              = 'Available'
 	$eligibleAgy.Message             = 'Ready to install.'
-	$eligibleAgy.AgeText             = '3 days'
+	$eligibleAgy.PublishedUtc        = $checkedAt.AddDays(-5).ToString('o')
+	$eligibleAgy.AgeText             = '5 days'
 	$eligibleAgy.IsRecent            = $false
 	$eligibleAgy.ReleaseToken        = 'b'*64
 	$script:checkUpdates.PerformClick()
@@ -2502,6 +2531,7 @@ function Invoke-UiSoftwareChecks {
 		-not $script:installUpdate.Enabled) 'a publisher failure leaves installed dependencies visible and advertises no update'
 	$script:checkUpdates.PerformClick()
 	Complete-TestSoftwareJob (@{ Message = 'Two available.'; Rows = @($available, $eligibleAgy) } | ConvertTo-Json -Depth 4)
+	Assert-Ui ($list.Items[0] -eq $agy -and $list.Items[1] -eq $codex) 'an older release appears first regardless of publisher response order'
 	Click-UpdateCheckbox $codex
 	Assert-UpdateCheckboxPaint
 	Press-UpdateSpace $agy
@@ -2580,6 +2610,7 @@ function Invoke-UiSoftwareChecks {
 	$reviewIde.Id                        = 'antigravity'
 	$reviewIde.Name                      = 'Antigravity IDE'
 	$young                               = $eligibleAgy.Clone()
+	$young.PublishedUtc                  = $checkedAt.AddHours(-52).ToString('o')
 	$young.AgeText                       = '2 days 4 hours'
 	$young.IsRecent                      = $true
 	$young.ReleaseToken                  = 'c'*64
@@ -2590,6 +2621,7 @@ function Invoke-UiSoftwareChecks {
 	$grokBuild.ReleaseToken              = 'd'*64
 	$trustOffer                          = $review.Clone()
 	$trustOffer.Status                   = 'Available'
+	$trustOffer.PublishedUtc             = $checkedAt.AddDays(-4).AddMinutes(-10).ToString('o')
 	$trustOffer.AgeText                  = '4 days'
 	$trustOffer.IsRecent                 = $false
 	$trustOffer.ReleaseToken             = 'e'*64
@@ -2600,6 +2632,7 @@ function Invoke-UiSoftwareChecks {
 	$trustIde.Id                         = $reviewIde.Id
 	$trustIde.Name                       = $reviewIde.Name
 	$trustIde.IsRecent                   = $true
+	$trustIde.PublishedUtc               = $checkedAt.AddHours(-6).ToString('o')
 	$trustIde.AgeText                    = '6 hours'
 	Test-SoftwareProgressLayout @($available, $eligibleAgy, $grokBuild, $trustOffer, $trustIde)
 	$trustIde.ReleaseToken = 'f'*64
@@ -2619,6 +2652,7 @@ function Invoke-UiSoftwareChecks {
 	Complete-TestSoftwareJob '' 1 'Fixture abort.'
 	$script:checkUpdates.PerformClick()
 	Complete-TestSoftwareJob (@{ Message = 'Checked.'; Rows = @($grokBuild, $trustOffer) } | ConvertTo-Json -Depth 6)
+	Assert-Ui ($list.Items[0].Name -ceq 'grok' -and $list.Items[1].Name -ceq 'grok-build') 'publication times distinguish two releases with the same displayed age'
 	Press-UpdateSpace $list.Items['grok']
 	Press-UpdateSpace $list.Items['grok-build']
 	Invoke-RecentInstallChoice Install -PublisherTrust
@@ -2633,6 +2667,7 @@ function Invoke-UiSoftwareChecks {
 	Assert-Ui (-not $list.Items['grok'].CanCheck -and $script:softwareNote.Text -like '*incomplete release offer*') 'incomplete identities cannot be approved'
 	$script:checkUpdates.PerformClick()
 	Complete-TestSoftwareJob (@{ Message = 'Checked.'; Rows = @($available, $review, $reviewIde, $young) } | ConvertTo-Json -Depth 4)
+	Assert-Ui ($list.Items[0] -eq $codex -and $list.Items[1] -eq $agy) 'a newer release moves behind an older release on refresh'
 	Assert-Ui ($agy.CanCheck -and $agy.SubItems[3].Text -ceq 'Available (2 days 4 hours old)' -and $list.Items['grok'].SubItems[3].Text -ceq 'Direct update unavailable') 'recent verified releases are available with their age visible and unsupported releases have an explicit status'
 	Test-SoftwareColumnLayout
 	Click-UpdateCheckbox $agy
@@ -2645,9 +2680,9 @@ function Invoke-UiSoftwareChecks {
 	}
 	Invoke-RecentInstallChoice 'Install'
 	Assert-Ui ($script:testRecentPrompt.Contains('Antigravity CLI 2.0.0 (2 days 4 hours old)') -and $script:testRecentPrompt.Contains('Codex CLI 1.1.0 (4 days old)')) 'the recent warning includes all chosen versions and ages'
-	Assert-Ui ($script:testSoftwareArgs -match '-Id agy -Version 2\.0\.0 -ExpectedRelease c{64} -AllowRecent$') 'Install anyway authorizes only the young checked release'
-	Complete-TestSoftwareJob '{"Message":"Installed.","Rows":[]}'
 	Assert-Ui ($script:testSoftwareArgs -match '-Id codex -Version 1\.1\.0 -ExpectedRelease a{64}$') 'an ordinary package in a mixed batch gets no age override'
+	Complete-TestSoftwareJob '{"Message":"Installed.","Rows":[]}'
+	Assert-Ui ($script:testSoftwareArgs -match '-Id agy -Version 2\.0\.0 -ExpectedRelease c{64} -AllowRecent$') 'Install anyway authorizes only the young checked release'
 	Complete-TestSoftwareJob '{"Message":"Installed.","Rows":[]}'
 	Complete-TestSoftwareJob (@{ Message = 'Checked.'; Rows = @($young) } | ConvertTo-Json -Depth 4)
 	Press-UpdateSpace $agy

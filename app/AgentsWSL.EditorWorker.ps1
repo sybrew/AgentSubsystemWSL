@@ -3,7 +3,7 @@
 
 # Prepare the remote workspace outside the Forms message loop. Save stops before app launch.
 param(
-	[Parameter(Mandatory)][ValidateSet('antigravity', 'grok-build', 'vscode', 'codex', 'claude', 'shell', 'grok', 'agy', 'sync')][string] $App,
+	[Parameter(Mandatory)][ValidateSet('antigravity', 'grok-build', 'vscode', 'codex', 'claude', 't3', 'shell', 'grok', 'agy', 'opencode', 'sync')][string] $App,
 	[Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string] $PolicyHash,
 	[switch] $OpenAnyway,
 	[ValidatePattern('\A[A-Za-z0-9_-]{1,48}-[a-f0-9]{16}\z')][string] $WorkspaceKey,
@@ -16,7 +16,7 @@ $locked = $false
 
 try {
 	$sync = $App -eq 'sync'
-	if ( $sync -and (-not $WorkspaceKey -or -not $WorkspaceRevision -or $OpenAnyway -or $Terminal) ) {
+	if ( $sync -and (([bool]$WorkspaceKey -ne [bool]$WorkspaceRevision) -or $OpenAnyway -or $Terminal) ) {
 		throw 'Invalid workspace update.'
 	}
 	. (Join-Path $PSScriptRoot 'AgentsWSL.Portable.ps1')
@@ -26,10 +26,11 @@ try {
 	. (Join-Path $PSScriptRoot 'AgentsWSL.SshEditors.ps1')
 	. (Join-Path $PSScriptRoot 'AgentsWSL.SshCodex.ps1')
 	$script:DistroName = 'agents'
-	if ( $WorkspaceKey ) {
+	if ( $WorkspaceKey -or $sync -or (-not $Terminal -and $App -cin 'codex', 'grok-build', 'claude', 'vscode') ) {
 		# Read the current selection after acquiring the lock. A slower, older
 		# worker must never put an earlier folder list back after a newer launch.
-		$guard = [Threading.Mutex]::new($false, 'Local\AgentsWSL-WorkspaceLaunch-' + $WorkspaceKey)
+		$lockKey = if ( $WorkspaceKey ) { $WorkspaceKey } else { 'Default' }
+		$guard = [Threading.Mutex]::new($false, 'Local\AgentsWSL-WorkspaceLaunch-' + $lockKey)
 		try {
 			$locked = $guard.WaitOne(120000)
 		} catch [Threading.AbandonedMutexException] {
@@ -59,6 +60,13 @@ try {
 			'Deferred'
 			return
 		}
+		if ( -not $WorkspaceKey ) {
+			# The landing folder can still have open chats after switching
+			# to a named workspace. Sync its settings without opening an app.
+			. (Join-Path $PSScriptRoot 'AgentsWSL.Workspaces.ps1')
+			Initialize-AgentsDefaultEditor $config 'sync' $PolicyHash
+			return
+		}
 	} elseif ( -not $Terminal -and -not (Test-AgentsSshClientReady $App) ) {
 		throw 'The editor SSH connection needs setup.'
 	}
@@ -81,11 +89,13 @@ try {
 	} elseif ( $Terminal -or $config['ActiveWorkspace'] ) {
 		throw 'The workspace selection changed. Open the app again from Home.'
 	} else {
-		if ( $App -cin 'codex', 'grok-build' ) {
+		if ( $App -cin 'codex', 'grok-build', 'claude', 'vscode' ) {
 			if ( -not $workspace ) { $workspace = Get-AgentsRemoteWorkspace $config $App }
-			if ( $workspace -ceq (Get-AgentsRemoteWorkspace @{} $App) ) {
+			# VS Code stores these permissions on the remote host. The
+			# other clients only receive files in managed workspaces.
+			if ( $App -ceq 'vscode' -or $workspace -ceq (Get-AgentsRemoteWorkspace @{} $App) ) {
 				. (Join-Path $PSScriptRoot 'AgentsWSL.Workspaces.ps1')
-				Initialize-AgentsDefaultEditor $config $App $PolicyHash -OpenAnyway:$OpenAnyway
+				Initialize-AgentsDefaultEditor $config $App $PolicyHash -OpenAnyway:$OpenAnyway -RemoteFolder $workspace
 			}
 		}
 		Assert-AgentsSshAllowed (Import-PowerShellDataFile -LiteralPath (Get-AgentsConfigPath)) $App

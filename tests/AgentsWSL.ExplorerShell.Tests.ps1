@@ -114,7 +114,7 @@ public static class ExplorerShellMenuTest {
 				if ( GetMenuString( popup, i, text, text.Capacity, 0x400 ) <= 0 ) continue; // MF_BYPOSITION
 				string label = text.ToString().Replace( "&", "" );
 
-				if ( label.StartsWith( "Open with ASS - ", StringComparison.Ordinal ) )
+				if ( label.StartsWith( "Open with AgentSubSystem - ", StringComparison.Ordinal ) )
 					labels.Add( label );
 			}
 
@@ -165,16 +165,53 @@ try {
 			}
 		})
 	} else {
+		. ( Join-Path $root 'app/AgentsWSL.ExplorerMenu.ps1' )
+		# Only offer apps that can open the selected folder directly.
+		$apps = @(
+			@{ Section = 'IDE over SSH'; Command = 'ssh:t3'; Name = 'T3 Code'; Available = $true }
+			@{ Section = 'CLI'; Command = 'opencode'; Name = 'OpenCode'; Available = $true }
+		)
+		$choices = @( Get-UiExplorerApps $apps )
+		if ( $choices.Count -ne 1 -or $choices[0].Id -cne 'opencode' -or -not $choices[0].Available ) {
+			throw 'OpenCode should be available from Explorer. T3 Code requires manual project selection.'
+		}
+
 		$account = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey( $fixture )
 		$exe     = Join-Path $temporary 'AgentsWSL.exe'
 
-		foreach ( $id in 'ssh:vscode', 'bash', 'claude' ) {
-			[AgentsWSL.ExplorerMenus]::SetEnabled( $account, $exe, $id, $true )
+		$script:explorerAccount   = $account
+		$script:explorerDirectory = $temporary
+		$script:modernChecks      = 0
+		$script:cancelUpdate      = $true
+		function Set-AgentsModernExplorerMenu( $Enabled, $Directory ) {
+			if ( -not $Enabled -or $Directory -cne $temporary ) { throw 'Unexpected main-menu operation.' }
+			++$script:modernChecks
+			if ( $script:cancelUpdate ) { throw 'Consent canceled.' }
 		}
+
+		foreach ( $id in 'ssh:vscode', 'bash', 'claude' ) {
+			Set-UiExplorerChoice $id $true $true
+		}
+		Set-UiExplorerChoice 'opencode' $true $false
+		Set-UiExplorerChoice 'opencode' $false $true
+		if ( $script:modernChecks ) { throw 'Classic commands, other apps and removal must never refresh the MSIX.' }
+
+		try {
+			Set-UiExplorerChoice 'opencode' $true $true
+			throw 'Expected canceled consent.'
+		} catch {
+			if ( $_.Exception.Message -cne 'Consent canceled.' ) { throw }
+		}
+		if ( [AgentsWSL.ExplorerMenus]::Registered( $account, $exe ) -ccontains 'opencode' ) {
+			throw 'Canceling the upgrade must leave the new command unselected.'
+		}
+		$script:cancelUpdate = $false
+		Set-UiExplorerChoice 'opencode' $true $true
+		if ( $script:modernChecks -ne 2 ) { throw 'Retrying OpenCode must check the existing MSIX before registering.' }
 		[void] [AgentsWSL.ExplorerMenus]::SetAvailable( $account, $exe, 'claude', $false )
 		$classes = $account.OpenSubKey( 'Software\Classes' )
 		[ExplorerShellMenuTest]::UseFixtureClasses( $classes )
-		$expected = 'Open with ASS - VS Code', 'Open with ASS - Shell'
+		$expected = 'Open with AgentSubSystem - VS Code', 'Open with AgentSubSystem - Shell', 'Open with AgentSubSystem - OpenCode'
 	}
 	Assert-ShellMenu $directory.FullName $false $expected 'Selected directory'
 	Assert-ShellMenu $directory.FullName $true  $expected 'Directory background'

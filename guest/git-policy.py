@@ -427,11 +427,12 @@ def instruction_text(custom):
     return custom
 
 
-def sync_rules(home, enabled, custom='', description=None, *, dependency='', git=''):
+def sync_rules(home, enabled, custom='', description=None, *, dependency='', git='', services=''):
     """Only include the Git prompt while the installed restriction is active."""
-    parts = (instruction_text(dependency), instruction_text(git) if enabled else '', instruction_text(custom))
+    parts = (instruction_text(dependency), instruction_text(git) if enabled else '',
+             instruction_text(services), instruction_text(custom))
     body = '\n\n'.join(part for part in parts if part)
-    targets = ['.codex/AGENTS.md', '.grok/AGENTS.md', '.claude/CLAUDE.md',
+    targets = ['.codex/AGENTS.md', '.grok/AGENTS.md', '.claude/CLAUDE.md', '.config/opencode/AGENTS.md',
                '.gemini/GEMINI.md', '.copilot/copilot-instructions.md']
     # Keep override precedence and retain the existing Cursor home-workspace integration.
     for optional in ('.codex/AGENTS.override.md', '.cursor/rules/agentswsl.mdc'):
@@ -493,10 +494,10 @@ def main(args):
         if action == 'workspace-rules':
             fields.add('workspace')
 
-        if not isinstance(document, dict) or set(document) != fields or args[1:] not in (['on'], ['off']):
+        if not isinstance(document, dict) or set(document) not in (fields, fields | {'services'}) or args[1:] not in (['on'], ['off']):
             raise ValueError('Invalid AgentSubSystem instruction data.')
         sync_rules(Path.home(), args[1] == 'on', document['custom'], document.get('workspace'),
-                   dependency=document['dependency'], git=document['git'])
+                   dependency=document['dependency'], git=document['git'], services=document.get('services', ''))
         return
     if action not in ('on', 'off', 'preserve'):
         raise ValueError('Unknown Git policy action.')

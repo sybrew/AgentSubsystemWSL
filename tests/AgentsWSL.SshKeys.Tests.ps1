@@ -26,7 +26,7 @@ function Assert-PrivateSshProfile ($Identity) {
 	Assert-PrivateSshPath $Identity.KnownHostsPath
 	Assert-PrivateSshPath $Identity.ConfigPath
 
-	if ( $Identity.App -cin @('codex', 'claude') ) {
+	if ( $Identity.App -cin @('codex', 'claude', 't3') ) {
 		Assert-PrivateSshPath (Join-Path $folder 'host.conf')
 	}
 	Assert (-not [IO.Directory]::GetFiles($folder, '.identity-*').Length) 'Key generation left staging files behind.'
@@ -192,7 +192,7 @@ try {
 	$keys            = @{ $identity.PublicKey = $true }
 	$originalProfile = [IO.File]::ReadAllText($identity.ConfigPath)
 
-	foreach ( $app in 'grok-build', 'codex', 'vscode', 'claude' ) {
+	foreach ( $app in 'grok-build', 'codex', 'vscode', 'claude', 't3' ) {
 		$client = Initialize-AgentsSshIdentity $app
 		Assert (-not $keys.ContainsKey($client.PublicKey)) "The $app identity shares a key."
 		$keys[$client.PublicKey] = $true
@@ -222,7 +222,7 @@ try {
 		Assert ($effective -match ('(?m)^hostkeyalias ' + [regex]::Escape($client.Alias) + '\r?$')) 'The alias uses another host-key name.'
 		$fragment = Join-Path ([IO.Path]::GetDirectoryName($client.ConfigPath)) 'host.conf'
 
-		if ( $app -cin @('codex', 'claude') ) {
+		if ( $app -cin @('codex', 'claude', 't3') ) {
 			$unrelated = Invoke-AgentsSshTool $client.SshExe ('-F "' + $fragment + '" -G unrelated-host')
 			Assert ($unrelated -notmatch '(?m)^proxycommand ') 'The desktop include changes unrelated hosts.'
 			$exact = Invoke-AgentsSshTool $client.SshExe ('-F "' + $fragment + '" -G ' + $client.Alias)
@@ -280,7 +280,7 @@ try {
 		Write-Output 'PASS: elevated enrollment and rejection of pre-existing Administrators-owned SSH locations.'
 	}
 
-	'PASS: five distinct SSH identities, repeat enrollment, ACLs, per-client pinning and scoped desktop discovery.'
+	'PASS: six distinct SSH identities, repeat enrollment, ACLs, per-client pinning and scoped desktop discovery.'
 } finally {
 	$expectedParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
 

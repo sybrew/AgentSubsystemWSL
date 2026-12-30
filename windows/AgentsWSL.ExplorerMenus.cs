@@ -15,7 +15,8 @@ namespace AgentsWSL {
 		private static readonly Dictionary<string, string> Apps = new Dictionary<string, string>( StringComparer.Ordinal ) {
 			{ "ssh:grok-build", "Grok Build" }, { "ssh:antigravity", "Antigravity" }, { "ssh:vscode", "VS Code" },
 			{ "ssh:codex", "Codex desktop" }, { "ssh:claude", "Claude desktop" },
-			{ "grok", "Grok" }, { "codex", "Codex" }, { "agy", "Antigravity CLI" }, { "claude", "Claude Code" }, { "bash", "Shell" }
+			{ "grok", "Grok" }, { "codex", "Codex" }, { "agy", "Antigravity CLI" }, { "claude", "Claude Code" },
+			{ "opencode", "OpenCode" }, { "bash", "Shell" }
 		};
 
 		public static string[] AppIds {
@@ -52,10 +53,14 @@ namespace AgentsWSL {
 			return items.ToArray();
 		}
 
+		private static string MenuTitle( string id ) {
+			return "Open with AgentSubSystem - " + Apps[id];
+		}
+
 		private static void WriteCommand( RegistryKey key, string launcher, string id, bool background ) {
 
 			key.SetValue( "Launcher", launcher );
-			key.SetValue( null, "Open with ASS - " + Apps[id] );
+			key.SetValue( null, MenuTitle( id ) );
 			key.SetValue( "Icon", "\"" + launcher + "\",0" );
 			// A folder background has no selected items. Explorer hides single-selection verbs there.
 			if ( background ) {
@@ -142,21 +147,19 @@ namespace AgentsWSL {
 			launcher     = Path.GetFullPath( launcher );
 
 			foreach ( string id in Registered( account, relocate ? null : launcher ) ) {
-				using ( var selected = account.OpenSubKey( KeyPath( id, false ), relocate ) ) {
+				using ( var selected = account.OpenSubKey( KeyPath( id, false ) ) ) {
 					if ( !Owned( selected, relocate ? null : launcher ) ) continue;
 					bool available = selected.GetValue( "LegacyDisable" ) == null;
 
-					if ( relocate ) {
-						WriteCommand( selected, launcher, id, false );
+					if ( relocate || selected.GetValue( null ) as string != MenuTitle( id ) ) {
+						Publish( account, launcher, id, false, available );
 						changed = true;
 					}
 
-					using ( var background = account.OpenSubKey( KeyPath( id, true ), relocate ) ) {
-						if ( background == null ) {
-							Publish( account, launcher, id, true, available );
-							changed = true;
-						} else if ( Owned( background, relocate ? null : launcher )
-							&& (relocate || background.GetValue( "MultiSelectModel" ) != null) ) {
+					using ( var background = account.OpenSubKey( KeyPath( id, true ) ) ) {
+						if ( background != null && !Owned( background, relocate ? null : launcher ) ) continue;
+						if ( background == null || relocate || background.GetValue( "MultiSelectModel" ) != null
+							|| background.GetValue( null ) as string != MenuTitle( id ) ) {
 							Publish( account, launcher, id, true, available );
 							changed = true;
 						}

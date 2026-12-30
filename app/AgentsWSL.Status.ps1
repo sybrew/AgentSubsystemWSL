@@ -7,6 +7,8 @@ $script:statusRow          = $null
 $script:actionText         = ''
 $script:homeStatusText     = ''
 $script:homeStatusKind     = 'Info'
+$script:serviceStatusText  = ''
+$script:serviceStatusKind  = 'Info'
 $script:statusClock        = [Diagnostics.Stopwatch]::new()
 $script:mountPhase         = ''
 $script:phaseStamp         = 0L
@@ -167,6 +169,8 @@ function Update-UiHomeStatus {
 
 	if ( $script:homeStatusText -and $script:tabs.SelectedTab -and $script:tabs.SelectedTab.Name -ceq 'Home' ) {
 		$script:statusRow.SetAction($script:homeStatusText, $script:homeStatusText, $script:homeStatusKind)
+	} elseif ( $script:serviceStatusText -and $script:tabs.SelectedTab -and $script:tabs.SelectedTab.Name -ceq 'Servers' ) {
+		$script:statusRow.SetAction( $script:serviceStatusText, $script:serviceStatusText, $script:serviceStatusKind )
 	} else {
 		$script:statusRow.SetAction('', '', 'Info')
 	}

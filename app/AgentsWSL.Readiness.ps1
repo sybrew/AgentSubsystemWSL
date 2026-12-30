@@ -8,6 +8,7 @@ $script:protectionMessage        = ''
 $script:protectionElapsedSeconds = 0
 $script:protectionProcess        = $null
 $script:pendingFolderMounts      = @()
+$script:permissionSyncStamp      = $null
 $script:bootScan                 = $null
 $script:protectionProgram        = @'
 import json, os, select, socket, stat, subprocess, sys, time
@@ -299,6 +300,8 @@ function Update-UiProtectionMonitor {
 					if ( $notice.reason -cne 'ready' ) {
 						throw 'Unexpected protected-file status.'
 					}
+					# A fresh monitor can see a new boot with the same saved policy.
+					if ( $script:protectionState -cne 'Ready' ) { $script:permissionSyncStamp = $null }
 					$script:protectionMessage = ''
 					$script:pendingFolderMounts = @(
 						if ( $notice.PSObject.Properties['pending'] ) { $notice.pending }

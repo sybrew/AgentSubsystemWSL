@@ -63,7 +63,7 @@ try {
 	$verb   = $folder.OpenSubKey( 'command' )
 
 	try {
-		Assert-Menu ($folder.GetValue( '' ) -ceq 'Open with ASS - VS Code') 'the menu names the selected app'
+		Assert-Menu ($folder.GetValue( '' ) -ceq 'Open with AgentSubSystem - VS Code') 'the menu names the selected app'
 		Assert-Menu ($verb.GetValue( '' ) -ceq ('"{0}" --explorer ssh:vscode "%1"' -f $exe)) 'the executable and selected folder are quoted separately'
 		Assert-Menu ($folder.GetValue( 'MultiSelectModel' ) -ceq 'Single' -and $null -eq $folder.GetValue( 'LegacyDisable' )) 'a new entry is available on one selected folder'
 	} finally {
@@ -78,7 +78,7 @@ try {
 	$verb   = $folder.OpenSubKey( 'command' )
 
 	try {
-		Assert-Menu ($folder.GetValue( '' ) -ceq 'Open with ASS - VS Code') 'the folder background uses the same label'
+		Assert-Menu ($folder.GetValue( '' ) -ceq 'Open with AgentSubSystem - VS Code') 'the folder background uses the same label'
 		Assert-Menu ($null -eq $folder.GetValue( 'MultiSelectModel' )) 'background verbs allow zero selected items'
 		Assert-Menu ($verb.GetValue( '' ) -ceq ('"{0}" --explorer ssh:vscode "%V/"' -f $exe)) 'the folder background passes the current directory and tolerates a trailing backslash'
 
@@ -90,6 +90,20 @@ try {
 		$verb.Dispose()
 		$folder.Dispose()
 	}
+	[void][AgentsWSL.ExplorerMenus]::SetAvailable( $account, $exe, 'ssh:vscode', $false )
+	foreach ( $prefix in $shell, $back ) {
+		$folder = $account.OpenSubKey( $prefix + 'ssh.vscode', $true )
+		$folder.SetValue( '', 'Old menu label' )
+		$folder.Dispose()
+	}
+	[AgentsWSL.ExplorerMenus]::Upgrade( $account, $exe )
+	foreach ( $prefix in $shell, $back ) {
+		$folder = $account.OpenSubKey( $prefix + 'ssh.vscode' )
+		Assert-Menu ($folder.GetValue( '' ) -ceq 'Open with AgentSubSystem - VS Code') 'startup refreshes previously registered menu labels'
+		Assert-Menu ($folder.GetValueNames() -contains 'LegacyDisable') 'updating a label keeps an unavailable app hidden'
+		$folder.Dispose()
+	}
+	[void][AgentsWSL.ExplorerMenus]::SetAvailable( $account, $exe, 'ssh:vscode', $true )
 	$folder = $account.OpenSubKey( $back + 'ssh.vscode', $true )
 	$folder.SetValue( 'MultiSelectModel', 'Single' )
 	$folder.Dispose()
@@ -231,7 +245,7 @@ try {
 			$script:menuCase           = $case
 			$script:modernShellFixture = $case -ne 'Eight choices'
 			$script:testMenuApps       = if ( $case -eq 'Eight choices' ) {
-				@( $catalog | Where-Object { $_.Id -notmatch 'claude' } )
+				@( $catalog | Where-Object { $_.Id -cnotin 'ssh:claude', 'claude', 'opencode' } )
 			} elseif ( $case -eq 'Discovery while open' ) {
 				@( $catalog | Where-Object { $_.Id -ceq 'bash' } )
 			} else { $catalog }

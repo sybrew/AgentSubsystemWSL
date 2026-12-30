@@ -70,6 +70,10 @@ try {
 	Assert-Group (-not (Test-Path -LiteralPath (Join-Path $fixture.FullName 'queued-folder-policy.sha256'))) 'Editing a workspace requested a mount change.'
 	$one = New-AgentsNamedWorkspace $cfg 'Web & Docs' @($folders[0]) -Original $loaded
 	$single = Get-AgentsWorkspacePlan $cfg $one
+	Assert-Group (($single.writeRoots -join '|') -ceq '/work/other' -and
+		($plan.writeRoots -join '|') -ceq '/work/other' -and -not $single.folders[0].writable) 'Membership changed the shared write roots.'
+	$unsafe = @{ Folders = @(@{ Mount = '/work/../outside'; Access = 'read-write' }) }
+	Assert-GroupError { Get-AgentsWriteRoots $unsafe } 'WSL path'
 	Assert-Group ($single.key -ceq $plan.key -and $single.original -ceq $plan.original -and
 		$single.folders.Count -eq 1) 'Editing the group lost its original identity.'
 	Assert-Group ((Get-AgentsWorkspaceRevision $loaded) -ceq (Get-AgentsWorkspaceRevision $group) -and
@@ -127,7 +131,7 @@ try {
 	$stored = Read-UiConfig
 	Assert-Group ($network.AgentNetwork -and $network.AgentPermissionMode -ceq 'Application' -and
 		$stored.ShowMissingApps -and $stored.NamedWorkspaces.Count -eq 2 -and $stored.ActiveWorkspace -ceq 'Second' -and
-		$script:syncRequests.Count -eq 2) 'The app-wide preference lost concurrent edits or skipped a group.'
+		$script:syncRequests.Count -eq 3 -and $script:syncRequests[0].Key -ceq '') 'The app-wide preference lost concurrent edits or skipped the default folder or a group.'
 	foreach ( $entry in $stored.NamedWorkspaces ) {
 		Assert-Group (-not $entry.Contains('AgentNetwork') -and -not $entry.Contains('PermissionMode') -and
 			-not $entry.Contains('CodexNetwork') -and -not $entry.Contains('CodexWrite')) 'A retired override survived a settings change.'
@@ -139,11 +143,76 @@ try {
 	Assert-Group ((Get-AgentsWorkspaceRevision (Get-AgentsRequestedWorkspace $stored $loaded.Key -SyncOnly)) -ceq
 		(Get-AgentsWorkspaceRevision $loaded)) 'Network preferences changed the workspace identity.'
 	Assert-GroupError { Set-UiAgentPermissions $before Inherit $false } 'Permissions changed'
-	Assert-Group ($script:syncRequests.Count -eq 2) 'A stale update reached the workspace queue.'
+	Assert-Group ($script:syncRequests.Count -eq 3) 'A stale update reached the workspace queue.'
 
 	$script:syncRequests = @()
-	Request-UiPermissionSync $stored -ChangedMounts '/work/web'
-	Assert-Group ($script:syncRequests.Count -eq 1 -and $script:syncRequests[0].Key -ceq $loaded.Key) 'A folder change queued unrelated groups.'
+	$script:permissionSyncStamp = $null
+	$script:homeReady = $true
+	$script:mountBusy = $true
+	$script:mountChangeQueued = $false
+	$script:workspacePowerJob = $script:wslShutdownJob = $null
+	$script:mountState = @{ Status = 'Verified' }
+	$script:protectionState = 'Idle'
+	$script:receiptStamp = 'initial'
+	$script:pendingFolderMounts = @()
+	Update-UiPermissionSync
+	Assert-Group (-not $script:syncRequests.Count) 'A permission refresh ran during a folder transaction.'
+	$script:mountBusy = $false
+	Update-UiPermissionSync
+	Update-UiPermissionSync
+	Assert-Group ($script:syncRequests.Count -eq 3 -and $script:syncRequests[0].Key -ceq '' -and
+		$script:syncRequests[1].Key -ceq $loaded.Key) 'A verified startup did not refresh the default folder and all groups exactly once.'
+	$script:syncRequests = @()
+	$script:receiptStamp = 'changed'
+	$script:mountState.Status = 'Pending'
+	Update-UiPermissionSync
+	Assert-Group (-not $script:syncRequests.Count) 'A pending change reached the permission queue.'
+	$script:mountState.Status = 'Verified'
+	$script:pendingFolderMounts = @('/work/web')
+	Update-UiPermissionSync
+	Assert-Group ($script:syncRequests.Count -eq 2 -and $script:syncRequests[1].Name -ceq 'Second') 'An offline member blocked unrelated clients or queued an unavailable group.'
+	$script:syncRequests = @()
+	$script:pendingFolderMounts = @()
+	Update-UiPermissionSync
+	Update-UiPermissionSync
+	Assert-Group ($script:syncRequests.Count -eq 3) 'A returning share did not update all groups exactly once.'
+
+	# Drain the real queue with inert processes. An automatic refresh must
+	# update the keyless SSH project without opening an editor or stealing the footer.
+	& {
+		. (Join-Path $app 'AgentsWSL.AppLauncher.ps1')
+		$script:actionText = 'Existing status'
+		$script:syncKeys = @()
+		$script:syncReply = 'Deferred'
+		function Set-UiStatus ($Text) { $script:actionText = $Text }
+		function Start-UiEditorWorker ($App, $PolicyHash, $WorkspaceKey, $WorkspaceRevision) {
+			Assert-Group ($App -ceq 'sync' -and $PolicyHash -ceq $policy -and
+				[bool]$WorkspaceKey -eq [bool]$WorkspaceRevision) 'Permission sync launched a client or lost its policy.'
+			$script:syncKeys += [string]$WorkspaceKey
+			$process = [pscustomobject]@{ HasExited = $true; ExitCode = 0 }
+			$process | Add-Member ScriptMethod Dispose {}
+			return @{
+				Process = $process
+				Errors  = [Threading.Tasks.Task]::FromResult('')
+				Output  = [Threading.Tasks.Task]::FromResult($script:syncReply)
+			}
+		}
+		Request-UiPermissionSync $script:config -Automatic
+		Update-UiWorkspaceSync
+		Update-UiWorkspaceSync
+		Assert-Group ($script:syncKeys.Count -eq 1 -and $script:syncKeys[0] -ceq '' -and
+			-not $script:workspaceSyncPending.Count -and $script:actionText -ceq 'Existing status') 'An offline refresh woke other clients or replaced the current status.'
+
+		$script:syncReply = ''
+		$script:syncKeys = @()
+		Request-UiPermissionSync $script:config -Automatic
+		Request-UiPermissionSync $script:config -Automatic
+		foreach ( $step in 1..4 ) { Update-UiWorkspaceSync }
+		Assert-Group ($script:syncKeys.Count -eq 3 -and $script:syncKeys[0] -ceq '' -and
+			$script:syncKeys[1] -ceq $loaded.Key -and -not $script:workspaceSyncJob -and
+			$script:actionText -ceq 'Existing status') 'Repeated changes skipped the default folder, duplicated work or replaced the current status.'
+	}
+
 	$stored.Folders[1].Access = 'read-only'
 	Assert-Group (-not (Get-AgentsWorkspacePlan $stored $stored.NamedWorkspaces[1]).folders[0].writable) 'A downgrade left stale write access.'
 	$stored.AgentNetwork = 'true'
@@ -165,16 +234,30 @@ try {
 	$off = Set-UiAgentPermissions $inherited Application $false
 	Assert-Group (-not $off.AgentNetwork -and -not (Get-AgentsClientPreferences $off -ReadPreferences).Count -and
 		(Get-AgentsPolicyHash $off) -ceq $policy) 'Application mode retained network preferences or changed the mount policy.'
-	foreach ( $client in 'codex', 'grok' ) {
+	foreach ( $client in 'codex', 'grok', 'agy', 'claude' ) {
 		foreach ( $prefix in 'agentswsl-launch ', 'agentswsl-launch /usr/bin/env --chdir "/work/Project & Tools" ' ) {
-			$start = @{ Arguments = $prefix + $client }
-			Set-AgentsDirectTerminalPreferences $off $start $client
-			Assert-Group ($start.Arguments -ceq ($prefix + $client)) 'Application mode rewrote a direct launch.'
-			Set-AgentsDirectTerminalPreferences $network $start $client
-			Assert-Group ($start.Arguments.StartsWith($prefix + '/usr/bin/python3 -I -B -c ') -and
-				$start.Arguments.Length -lt 20000 -and $start.Arguments -cmatch ' --terminal ([a-zA-Z0-9+/=]+)$') 'Direct terminal lost its directory or interactive arguments.'
-			$profile = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1]))
-			Assert-Group ($profile -ceq ('{"' + $client + '":{"network":true}}')) 'Direct launch carried unrelated client settings or paths.'
+			$plain = $prefix.TrimEnd() + (Get-AgentsGuestAppArguments $client)
+			$start = @{ Arguments = $plain }
+			Set-AgentsDirectTerminalPreferences @{ Folders = @(); AgentPermissionMode = 'Application' } $start $client
+			Assert-Group ($start.Arguments -ceq $plain) 'An empty policy rewrote a direct launch.'
+
+			foreach ( $mode in $off, $network ) {
+				$start = @{ Arguments = $plain }
+				Set-AgentsDirectTerminalPreferences $mode $start $client
+				Assert-Group ($start.Arguments.StartsWith($prefix) -and $start.Arguments.Contains('/usr/bin/python3 -I -B -c ') -and
+					$start.Arguments.Length -lt 32000 -and $start.Arguments -cmatch ' --terminal ([a-zA-Z0-9+/=]+)$') 'Direct terminal lost its directory or interactive arguments.'
+				$profile = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1])) | ConvertFrom-Json
+				Assert-Group ($profile.client -ceq $client -and ($profile.writeRoots -join '|') -ceq '/work/other') 'Incorrect direct terminal write roots.'
+				$keys = @($profile.permissions.PSObject.Properties | ForEach-Object Name)
+				if ( $mode.AgentNetwork -and $client -cin 'codex', 'grok' ) {
+					Assert-Group ($keys.Count -eq 1 -and $keys[0] -ceq $client -and $profile.permissions.$client.network) 'Network settings changed the write grants.'
+				} else {
+					Assert-Group (-not $keys.Count) 'Unrelated settings passed to a terminal.'
+				}
+				if ( $client -ceq 'claude' ) {
+					Assert-Group ($start.Arguments.Contains('HOME}/.local/bin:')) 'Claude lost its Linux executable search path.'
+				}
+			}
 		}
 	}
 	Assert-GroupError { Set-AgentsDirectTerminalPreferences $network @{ Arguments = 'launch grok' } codex } 'Unexpected terminal'
@@ -185,7 +268,7 @@ try {
 	$count = $script:syncRequests.Count
 	$empty = Set-UiAgentPermissions $off Inherit $false
 	Assert-Group ((Get-AgentsPermissionMode $empty) -ceq 'Inherit' -and -not $empty.NamedWorkspaces.Count -and
-		$script:syncRequests.Count -eq $count) 'Changing preferences without any workspace started a sync or lost the mode.'
+		$script:syncRequests.Count -eq ($count + 1) -and $script:syncRequests[-1].Key -ceq '') 'Changing preferences skipped the default folder or lost the mode.'
 
 	$registration = [guid]::NewGuid()
 	function Get-AgentsOwner { return @{ Id = $registration } }

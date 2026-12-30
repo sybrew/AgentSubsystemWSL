@@ -30,6 +30,7 @@ ENTRY = {
     'antigravity': 'app/bin/antigravity-ide',
     'node': 'app/bin/node',
     'bun': 'app/bin/bun',
+    'opencode': 'app/bin/opencode',
     'lighthouse': 'app/bin/lighthouse',
 }
 DESKTOP = ('grok-build', 'antigravity')
@@ -37,6 +38,7 @@ PUBLISHER_TRUST = ('grok', 'antigravity')
 RUNTIMES = ('node', 'bun', 'lighthouse')
 ALIASES = {'node': ('npm', 'npx'), 'bun': ('bunx',)}
 BUN_PACKAGE = '@oven/bun-linux-x64-baseline'
+OPENCODE_PACKAGE = '@opencode/cli-linux-x64-baseline'
 REGISTRY = 'https://registry.npmjs.org/'
 PACKAGE_NAME = r'(?:@[a-zA-Z0-9_-][a-zA-Z0-9._-]*/)?[a-zA-Z0-9_-][a-zA-Z0-9._-]*'
 
@@ -48,7 +50,11 @@ def sources(request):
         raise ValueError('Unsupported application or version')
     artifacts = request['Artifacts']
 
-    if tool in RUNTIMES:
+    if tool == 'opencode':
+        url = f'{REGISTRY}{OPENCODE_PACKAGE}/-/cli-linux-x64-baseline-{version}.tgz'
+        if not version.startswith('2.') or len(artifacts) != 1 or artifacts[0]['Url'] != url:
+            raise ValueError('Unexpected OpenCode v2 Linux release asset')
+    elif tool in RUNTIMES:
         expected = {
             'node': f'https://nodejs.org/dist/v{version}/node-v{version}-linux-x64.tar.xz',
             'bun': f'{REGISTRY}{BUN_PACKAGE}/-/bun-linux-x64-baseline-{version}.tgz',
@@ -82,7 +88,7 @@ def sources(request):
 
         if len(artifacts) != 1 or not re.fullmatch(patterns[tool], artifacts[0]['Url']):
             raise ValueError('Unexpected Linux release asset')
-    length = 128 if tool in ('agy', 'bun', 'lighthouse') else 64
+    length = 128 if tool in ('agy', 'bun', 'lighthouse', 'opencode') else 64
 
     if any(not re.fullmatch(r'[a-f0-9]{%d}' % length, a['Hash']) for a in artifacts):
         raise ValueError('Missing or invalid approved checksum')
@@ -338,12 +344,16 @@ def stage_runtime(tool, version, archive, bundle):
     else:
         unpack(archive, app, npm=True)
         manifest = json.loads((app / 'package.json').read_text())
-        name = BUN_PACKAGE if tool == 'bun' else 'lighthouse'
+        name = {'bun': BUN_PACKAGE, 'opencode': OPENCODE_PACKAGE, 'lighthouse': 'lighthouse'}[tool]
 
         if (manifest.get('name'), manifest.get('version')) != (name, version):
             raise ValueError('Unexpected npm package name or version')
 
-        if tool == 'bun':
+        if tool == 'opencode':
+            # The platform package contains the native executable. Do not
+            # run the installer or any npm lifecycle scripts as root.
+            (app / 'bin/opencode').chmod(0o755)
+        elif tool == 'bun':
             (app / 'bin/bun').chmod(0o755)
             (app / 'bin/bunx').symlink_to('bun')
         else:
@@ -392,7 +402,7 @@ def layout(tool, version, assets, stage, report=False, cached=None):
         else:
             download(asset, archive)
 
-        if tool in RUNTIMES:
+        if tool in RUNTIMES or tool == 'opencode':
             return stage_runtime(tool, version, archive, bundle)
 
         if tool in DESKTOP:
@@ -446,6 +456,24 @@ def layout(tool, version, assets, stage, report=False, cached=None):
     return Path('app/bin/codex.js')
 
 
+def check_opencode_target(first_install, home=Path('/home/agent'), system=Path('/usr/bin')):
+    command = BIN / 'opencode'
+    if first_install:
+        # v2 migrates the shared v1 database on first use. Neither a
+        # missing launcher nor a stale receipt proves it is a fresh profile.
+        for path in (command, system / 'opencode', home / '.opencode/bin/opencode',
+                     home / '.local/bin/opencode', home / '.local/share/opencode/opencode.db'):
+            if os.path.lexists(path):
+                raise ValueError('Existing OpenCode installation or database found. Review the OpenCode v2 migration guide first.')
+        return
+    if not command.is_symlink() or not re.fullmatch(
+        re.escape(str(ROOT)) + r'/opencode-2\.[0-9]+\.[0-9]+-[0-9a-f]{64}/app/bin/opencode',
+        os.readlink(command),
+    ):
+        raise ValueError('Only AgentSubSystem installations of OpenCode v2 can be updated here.')
+    require_installed('opencode')
+
+
 def require_installed(tool):
     launchers = [BIN / tool]
 
@@ -496,7 +524,12 @@ def publish(tool, command):
 def activate(request, cached=None):
     tool, version, assets = sources(request)
 
-    if cached is None:
+    first_install = request.get('FirstInstall') is True
+    if first_install and tool != 'opencode':
+        raise ValueError('Only OpenCode supports optional installation.')
+    if tool == 'opencode' and cached is None:
+        check_opencode_target(first_install)
+    elif cached is None:
         require_installed(tool)
     elif tool not in RUNTIMES:
         raise ValueError('Setup can bootstrap only managed runtimes')
@@ -535,7 +568,9 @@ def activate(request, cached=None):
             else:
                 check_cli(version, command)
 
-            if cached is None:
+            if tool == 'opencode':
+                check_opencode_target(first_install)
+            elif cached is None:
                 require_installed(tool)
         except Exception:
             if new_release:
@@ -568,9 +603,14 @@ def check_cli(version, command):
         check=True,
     )
 
-    expected = 'v' + version if command.name == 'node' else version
+    if command.name == 'opencode':
+        # OpenCode 2.x prints "opencode v<version>" on Linux.
+        match = re.fullmatch(r'(?:opencode )?v?' + re.escape(version), check.stdout.strip())
+    else:
+        expected = 'v' + version if command.name == 'node' else version
+        match = re.search(r'(?<![\w.])' + re.escape(expected) + r'(?![\w.-])', check.stdout)
 
-    if not re.search(r'(?<![\w.])' + re.escape(expected) + r'(?![\w.-])', check.stdout):
+    if not match:
         raise ValueError('New CLI did not report the expected release')
 
 

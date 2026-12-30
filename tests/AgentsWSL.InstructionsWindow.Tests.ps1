@@ -13,7 +13,7 @@ function Test-UiSoftwareGuestBusy { return $false }
 
 function Get-AgentsInstructionSettings ( $ConfigPath ) {
 
-	return @{ DependencyEnabled = $true; GitEnabled = $true; DependencyText = ''; GitText = ''; CustomText = 'Draft' }
+	return @{ DependencyEnabled = $true; GitEnabled = $true; ServicesEnabled = $true; ServicesText = ''; DependencyText = ''; GitText = ''; CustomText = 'Draft' }
 }
 
 # Use the same available space on small laptops and large desktops.
@@ -38,6 +38,11 @@ try {
 	$viewport = $state.List.Parent
 
 	if ( $dialog.TopLevel -or -not $viewport.IsHandleCreated ) { throw 'Expected an off-screen native settings panel.' }
+	$servers = $state.Rules | Where-Object { $_.Name -ceq 'Services' }
+	if ( $servers.Toggle.AccessibleName -cne 'Development servers' -or
+		$servers.Heading.Text -cne 'Development servers' -or $servers.Label.Text -notmatch 'environments' ) {
+		throw 'The saved Services rule must use the same terminology as the Servers tab.'
+	}
 
 	# A final size assertion misses the brief scrollbar between showing the
 	# editor and growing the window. Watch intermediate client widths too.
@@ -50,7 +55,7 @@ try {
 		[AgentsTestMonitor]::MoveDialog( $dialog, $dialog.MonitorDpi, $dpi )
 		$script:narrowed = $false
 
-		foreach ( $index in 0, 1, 0, 1 ) {
+		foreach ( $index in 0, 1, 2, 0, 1, 2 ) {
 			$rule = $state.Rules[$index]
 			$opening = -not $rule.Heading.Expanded
 			$rule.Heading.PerformClick()

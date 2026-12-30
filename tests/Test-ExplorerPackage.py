@@ -15,7 +15,7 @@ NAMESPACES = {
     'uap': 'http://schemas.microsoft.com/appx/manifest/uap/windows10',
 }
 VERBS = ('GrokBuildSsh', 'AntigravitySsh', 'VsCodeSsh', 'CodexSsh', 'ClaudeSsh',
-         'Grok', 'Codex', 'Antigravity', 'Claude', 'Terminal')
+         'Grok', 'Codex', 'Antigravity', 'Claude', 'Terminal', 'OpenCode')
 
 
 def verify(path, version):
@@ -74,4 +74,4 @@ if __name__ == '__main__':
     parser.add_argument('version')
     args = parser.parse_args()
     verify(args.package, args.version)
-    print('PASS  Explorer package identity, payload, architecture and ten commands on both folder surfaces.')
+    print(f'PASS  Explorer package identity, payload, architecture and {len(VERBS)} commands on both folder surfaces.')

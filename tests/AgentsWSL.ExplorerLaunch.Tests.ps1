@@ -92,6 +92,7 @@ try {
 	$script:expectedTarget = $linux
 	$script:prompts    = $script:mounts = 0
 	$script:checks     = $script:launches = 0
+	$script:codePlans  = @()
 	$script:lastTarget = $null
 	$script:progressMessages = [Collections.Generic.List[string]]::new()
 	$workerMounts = ${function:Invoke-AgentsMounts}
@@ -163,7 +164,7 @@ try {
 		Save-SandboxConfig $settings ( Get-AgentsConfigPath )
 		Save-SandboxConfig $settings ( Join-Path $fixture 'last-verified.psd1' )
 		Set-AgentsMountState Verified 'Fixture baseline.' $settings
-		$script:onDialog = $script:onProbe = $script:onMount = $null
+		$script:onDialog = $script:onProbe = $script:onMount = $script:onPrepare = $null
 	}
 
 	Reset-FixtureShare
@@ -174,15 +175,27 @@ try {
 	function Start-AgentsSshCodex( $SshConfigPath, $RemoteFolder ) { $script:lastTarget = $RemoteFolder; ++$script:launches }
 	function Start-AgentsSshClaude( $SshConfigPath, $RemoteFolder ) { $script:lastTarget = $RemoteFolder; ++$script:launches }
 	function Start-AgentsNativeAntigravity( $SshConfigPath, $HostAlias, $RemoteFolder ) { $script:lastTarget = $RemoteFolder; ++$script:launches }
-	function Start-AgentsWslTerminal( [string] $Arguments, [switch] $PreferTerminal ) {
+	function Start-AgentsWslTerminal( [string] $Arguments, [switch] $PreferTerminal, [string] $DirectClient ) {
 		Assert-Explorer ( -not $PreferTerminal ) 'Explorer must keep folder names out of the Terminal command parser.'
-		$script:lastTarget = $Arguments
+		$script:lastTarget     = $Arguments
+		$script:terminalClient = $DirectClient
 		++$script:launches
 	}
 
 	function Invoke-AgentsSshTool( $Executable, $Arguments, $InputText, $TimeoutSeconds ) {
 		$effective = Get-AgentsVerifiedLaunchConfig ( Read-FixtureConfig )
 		Assert-Explorer ( $effective -and (Test-AgentsLaunchPolicy $effective) ) 'The guest probe ran before folder access was verified.'
+		if ( $InputText -and $InputText.StartsWith( '{' ) ) {
+			$gate = '--distribution-id {0:B} -u agent --cd /home/agent --exec /usr/local/bin/agentswsl-launch ' -f $wslId
+			Assert-Explorer ( $Arguments -ceq ( $gate + ( Get-AgentsWorkspaceHelper ) ) ) 'VS Code settings bypassed the guest protection gate.'
+			$plan = $InputText | ConvertFrom-Json
+			Assert-Explorer ( $plan.defaultEditor -and $plan.launcher -ceq 'vscode' -and
+				$plan.writeRoots -is [array] -and -not @( $plan.permissions.PSObject.Properties ).Count -and
+				@( $plan.PSObject.Properties ).Count -eq 4 ) 'Explorer must update only VS Code remote settings.'
+			$script:codePlans += $plan
+			if ( $script:onPrepare ) { & $script:onPrepare }
+			return
+		}
 		$expected = '--distribution-id {0:B} -u agent --cd / --exec /usr/local/bin/agentswsl-launch /usr/bin/env --chdir "{1}" ' -f $wslId, $script:expectedTarget
 		Assert-Explorer ( $Arguments.StartsWith( $expected, [StringComparison]::Ordinal ) ) 'The unprivileged protection gate or working directory changed.'
 		++$script:checks
@@ -197,21 +210,29 @@ try {
 		Assert-Explorer ( $Arguments.EndsWith( ' /usr/bin/true' ) ) 'SSH directory check changed.'
 	}
 
-	foreach ( $id in 'vscode', 'grok-build', 'antigravity', 'codex', 'claude' ) {
+	$editors   = 'vscode', 'grok-build', 'antigravity', 'codex', 'claude'
+	$terminals = 'grok', 'codex', 'agy', 'claude', 'opencode', 'bash'
+	$routes    = $editors.Count + $terminals.Count
+
+	foreach ( $id in $editors ) {
 		Invoke-AgentsExplorerLaunch ( 'ssh:' + $id ) $nested
 		Assert-Explorer ( $script:lastTarget -ceq $linux ) 'SSH opened a different folder.'
 	}
 
-	foreach ( $id in 'grok', 'codex', 'agy', 'claude', 'bash' ) {
+	foreach ( $id in $terminals ) {
 		Invoke-AgentsExplorerLaunch $id $nested
+		Assert-Explorer ( $script:terminalClient -ceq $id ) 'Explorer did not preserve the direct client identity.'
 		$tail = if ( $id -ceq 'bash' ) { ' /bin/bash -l' } else { Get-AgentsGuestAppArguments $id }
 		Assert-Explorer ( $script:lastTarget.EndsWith( ( '"' + $linux + '"' + $tail ), [StringComparison]::Ordinal ) ) 'CLI working directory mismatch.'
 	}
-	Assert-Explorer ( $script:launches -eq 10 -and $script:checks -eq 10 ) 'Expected one gated launch for each app.'
+	Assert-Explorer ( $script:launches -eq $routes -and $script:checks -eq $routes ) 'Expected one gated launch for each app.'
+	Assert-Explorer ( $script:codePlans.Count -eq 1 -and -not $script:codePlans[0].writeRoots.Count ) 'Only VS Code should refresh its remote settings, even when clearing the last writable share.'
 	Assert-Explorer ( $settings.EditorWorkspaces.vscode -ceq '/home/agent/remembered' -and $settings.Folders[0].Access -ceq 'read-only' ) 'Folder access or saved workspace changed.'
 	Assert-Refused { Invoke-AgentsExplorerLaunch 'calc.exe' $nested } '*Unknown Explorer*'
+	Assert-Refused { Invoke-AgentsExplorerLaunch 'ssh:t3' $other } '*Unknown Explorer*'
 	$script:missing = $true
 	Assert-Refused { Invoke-AgentsExplorerLaunch 'claude' $nested } '*no longer available*'
+	Assert-Refused { Invoke-AgentsExplorerLaunch 'opencode' $nested } '*no longer available*'
 	$script:missing = $false
 	Set-AgentsMountState Failed 'Fixture verification failed.' $null
 	Assert-Refused { Invoke-AgentsExplorerLaunch 'ssh:codex' $nested } '*Retry folder check*'
@@ -223,7 +244,8 @@ try {
 		Set-AgentsMountState Verified 'Verified competing change.' $current
 	}
 	Assert-Refused { Invoke-AgentsExplorerLaunch 'ssh:vscode' $nested } '*changed while*'
-	Assert-Explorer ( $script:launches -eq 10 -and $script:prompts -eq 0 -and $script:mounts -eq 0 ) 'A covered or stale selection prompted, changed access, or launched unexpectedly.'
+	Assert-Explorer ( $script:codePlans.Count -eq 1 ) 'A stale Explorer request updated VS Code permissions.'
+	Assert-Explorer ( $script:launches -eq $routes -and $script:prompts -eq 0 -and $script:mounts -eq 0 ) 'A covered or stale selection prompted, changed access, or launched unexpectedly.'
 
 	Reset-FixtureShare
 	$configRevision = Get-AgentsConfigRevision ( Get-AgentsConfigPath )
@@ -232,7 +254,7 @@ try {
 	Assert-Refused { Invoke-AgentsExplorerLaunch 'bash' ( Join-Path $other 'missing' ) } '*no longer exists*'
 	Assert-Refused { Invoke-AgentsExplorerLaunch 'bash' $settings.VhdxDirectory } '*virtual disk directory*'
 	Invoke-AgentsExplorerLaunch 'ssh:vscode' $other
-	Assert-Explorer ( $script:prompts -eq 1 -and $script:launches -eq 10 -and $script:checks -eq $checksBefore -and $script:mounts -eq 0 ) 'Cancel did not stop the share request.'
+	Assert-Explorer ( $script:prompts -eq 1 -and $script:launches -eq $routes -and $script:checks -eq $checksBefore -and $script:mounts -eq 0 ) 'Cancel did not stop the share request.'
 	Assert-Explorer ( ( Get-AgentsConfigRevision ( Get-AgentsConfigPath ) ) -ceq $configRevision -and
 		( Get-AgentsConfigRevision ( Get-AgentsStatePath ) ) -ceq $stateRevision ) 'Cancel changed saved permissions or verification.'
 
@@ -245,29 +267,30 @@ try {
 	}
 	Invoke-AgentsExplorerLaunch 'ssh:vscode' $other
 	$current = Read-FixtureConfig
-	Assert-Explorer ( $script:lastTarget -ceq $script:expectedTarget -and $script:prompts -eq 2 -and $script:mounts -eq 1 -and $script:launches -eq 11 ) 'A read-only share did not open the selected IDE exactly once.'
+	Assert-Explorer ( $script:lastTarget -ceq $script:expectedTarget -and $script:prompts -eq 2 -and $script:mounts -eq 1 -and $script:launches -eq $routes + 1 ) 'A read-only share did not open the selected IDE exactly once.'
 	Assert-Explorer ( $script:progressMessages.Count -gt 0 -and $script:progressMessages[-1] -ceq 'Opening the app...' ) 'Explorer must switch from sharing progress to opening the app after verification succeeds.'
 	Assert-Explorer ( $current.Folders.Count -eq 2 -and $current.Folders[1].Windows -ceq $other -and
 		$current.Folders[1].Access -ceq 'read-only' -and $current.Folders[1].Mount -ceq $script:expectedTarget ) 'The new read-only mapping was not saved.'
 	Assert-Explorer ( -not $current.ShowMissingApps -and $current.EditorWorkspaces.vscode -ceq '/home/agent/remembered' ) 'Sharing discarded another setting or replaced the remembered IDE workspace.'
 	Invoke-AgentsExplorerLaunch 'bash' $other
-	Assert-Explorer ( $script:prompts -eq 2 -and $script:mounts -eq 1 -and $script:launches -eq 12 ) 'Reopening an existing share prompted or reapplied permissions.'
+	Assert-Explorer ( $script:prompts -eq 2 -and $script:mounts -eq 1 -and $script:launches -eq $routes + 2 ) 'Reopening an existing share prompted or reapplied permissions.'
 
 	Reset-FixtureShare
 	$script:choice = 'read-write'
 	Invoke-AgentsExplorerLaunch 'bash' $other
 	Assert-Explorer ( ( Read-FixtureConfig ).Folders[1].Access -ceq 'read-write' -and $script:mounts -eq 2 -and
-		$script:launches -eq 13 -and $script:lastTarget.EndsWith( '"/work/Shared-elsewhere" /bin/bash -l' ) ) 'A read-write choice failed to open the shell in the selected share.'
+		$script:launches -eq $routes + 3 -and $script:lastTarget.EndsWith( '"/work/Shared-elsewhere" /bin/bash -l' ) ) 'A read-write choice failed to open the shell in the selected share.'
+	$beforeLaunches = $script:launches
 
 	Reset-FixtureShare
 	$script:onMount = { throw 'Fixture mount failed.' }
 	Assert-Refused { Invoke-AgentsExplorerLaunch 'bash' $other } '*Fixture mount failed*'
-	Assert-Explorer ( $script:launches -eq 13 -and ( Get-AgentsConfigRevision ( Get-AgentsConfigPath ) ) -ceq $configRevision ) 'Failed verification launched an app or left a retriable grant in the requested settings.'
+	Assert-Explorer ( $script:launches -eq $beforeLaunches -and ( Get-AgentsConfigRevision ( Get-AgentsConfigPath ) ) -ceq $configRevision ) 'Failed verification launched an app or left a retriable grant in the requested settings.'
 
 	Reset-FixtureShare
 	$script:onMount = { Set-AgentsMountPhase NewExclusions }
 	Assert-Refused { Invoke-AgentsExplorerLaunch 'ssh:vscode' $other } '*during verification*'
-	Assert-Explorer ( $script:launches -eq 13 ) 'A missing verification receipt allowed an app to launch.'
+	Assert-Explorer ( $script:launches -eq $beforeLaunches ) 'A missing verification receipt allowed an app to launch.'
 	Assert-Explorer ( $script:progressMessages -contains 'Applying filename exclusions to new folders.' -and $script:progressMessages -notcontains 'Opening the app...' ) 'An interrupted exclusion scan must remain visible and keep the opening phase gated.'
 
 	Reset-FixtureShare
@@ -282,7 +305,7 @@ try {
 	Assert-Refused { Invoke-AgentsExplorerLaunch 'bash' $other } '*shared with different settings*'
 	$current = Read-FixtureConfig
 	Assert-Explorer ( $current.Folders.Count -eq 2 -and $current.Folders[1].Access -ceq 'read-write' -and
-		$script:mounts -eq $mountsBefore -and $script:launches -eq 13 ) 'The share dialog overrode or opened a conflicting grant.'
+		$script:mounts -eq $mountsBefore -and $script:launches -eq $beforeLaunches ) 'The share dialog overrode or opened a conflicting grant.'
 
 	foreach ( $field in 'Access', 'Mount' ) {
 		Reset-FixtureShare
@@ -293,7 +316,7 @@ try {
 			Set-AgentsMountState Verified 'Verified a change during launch.' $current
 		}
 		Assert-Refused { Invoke-AgentsExplorerLaunch 'ssh:vscode' $other } '*changed while*'
-		Assert-Explorer ( $script:launches -eq 13 ) "A competing $field change opened the original selection."
+		Assert-Explorer ( $script:launches -eq $beforeLaunches ) "A competing $field change opened the original selection."
 	}
 
 	Reset-FixtureShare
@@ -301,7 +324,7 @@ try {
 	Assert-Refused { Invoke-AgentsExplorerLaunch 'bash' $other } '*shared as read-only*app*could not open*'
 	$current = Read-FixtureConfig
 	Assert-Explorer ( ( Test-AgentsLaunchPolicy $current ) -and $current.Folders[1].Access -ceq 'read-only' -and
-		$script:launches -eq 13 ) 'A missing CLI changed a verified grant or opened a shell.'
+		$script:launches -eq $beforeLaunches ) 'A missing CLI changed a verified grant or opened a shell.'
 	# Explorer can be invoked between saving a removal and verifying it in WSL.
 	function Start-FixtureRemoval {
 		Reset-FixtureShare
@@ -494,7 +517,27 @@ try {
 			Assert-Explorer ($script:launches -eq $beforeLaunches + 1 -and $script:prompts -eq $beforePrompts + 1) 'The resumed Explorer request should open once without asking twice.'
 		}
 	}
-	Write-Output 'PASS  Ten Explorer routes, foreground folder priority, handoff, cancellation, queued permissions and concurrent settings changes.'
+	# Explorer can launch VS Code before Home. Include a verified share outside
+	# the selected folder, but never a read-only or still-queued addition.
+	Reset-FixtureShare
+	$script:expectedTarget = $linux
+	$current = Read-FixtureConfig
+	$current.Folders += @{ Windows = $other; Mount = '/work/other'; Access = 'read-write' }
+	Save-SandboxConfig $current ( Join-Path $fixture 'last-verified.psd1' )
+	Set-AgentsMountState Verified 'Verified writable share.' $current
+	$current.Folders += @{ Windows = $background; Mount = '/work/background'; Access = 'read-write' }
+	Save-SandboxConfig $current ( Get-AgentsConfigPath )
+	Write-AgentsAtomicText $queuedPath ( Get-AgentsPolicyHash $current )
+	$beforePlans = $script:codePlans.Count
+	Invoke-AgentsExplorerLaunch 'ssh:vscode' $nested
+	Assert-Explorer ( $script:codePlans.Count -eq $beforePlans + 1 -and $script:lastTarget -ceq $linux -and
+		( $script:codePlans[-1].writeRoots -join '|' ) -ceq '/work/other' ) 'Explorer did not send exactly the verified writable roots.'
+
+	$beforeLaunches = $script:launches
+	$script:onPrepare = { Set-AgentsMountState Failed 'Receipt lost while preparing VS Code.' $null }
+	Assert-Refused { Invoke-AgentsExplorerLaunch 'ssh:vscode' $nested } '*changed while*'
+	Assert-Explorer ( $script:codePlans.Count -eq $beforePlans + 2 -and $script:launches -eq $beforeLaunches ) 'VS Code opened after the verification receipt was lost.'
+	Write-Output "PASS  $routes Explorer routes, VS Code permissions, foreground folder priority, handoff, cancellation, queued permissions and concurrent settings changes."
 } finally {
 	if ( [IO.Directory]::Exists( $fixture ) -and [IO.Directory]::GetParent( $fixture ).FullName.TrimEnd( '\' ) -eq $parent.TrimEnd( '\' ) ) {
 		[IO.Directory]::Delete( $fixture, $true )

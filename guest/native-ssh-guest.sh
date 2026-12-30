@@ -21,7 +21,7 @@ fail() { printf 'AgentSubSystem SSH: %s\n' "$*" >&2; exit 1; }
 select_client() {
 	case $1 in
 		antigravity) ;; # Keep the original profile, authority and workspace in place.
-		grok-build|codex|vscode|claude)
+		grok-build|codex|vscode|claude|t3)
 			authorized=$public/authorized_keys.$1
 			config=$identity/sshd_config.$1
 			workspace=Workspace
@@ -132,6 +132,11 @@ UseDNS no
 PrintMotd no
 Subsystem sftp internal-sftp
 EOF
+
+	# Apply the T3 privacy defaults only to this launcher's SSH sessions.
+	if [[ $authorized == "$public/authorized_keys.t3" ]]; then
+		printf '%s\n' 'SetEnv T3CODE_TELEMETRY_ENABLED=false T3CODE_OTEL_SDK_DISABLED=1 DO_NOT_TRACK=1 OTEL_SDK_DISABLED=true' >> "$1"
+	fi
 }
 
 check_agent_workspace() {

@@ -3,7 +3,7 @@
 
 # Enroll a separate local SSH transport for each native Windows launcher.
 [CmdletBinding()]
-param([ValidateSet('antigravity', 'grok-build', 'codex', 'vscode', 'claude')][string[]] $App = @('grok-build', 'codex', 'vscode'),
+param([ValidateSet('antigravity', 'grok-build', 'codex', 'vscode', 'claude', 't3')][string[]] $App = @('grok-build', 'codex', 'vscode'),
 	  [switch] $RepairClient)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
@@ -27,11 +27,11 @@ if ( -not $RepairClient -and $clients -contains 'antigravity' ) {
 	[void](Get-AgentsNativeAntigravityBuild)
 }
 
-if ( $clients -contains 'codex' -or $clients -contains 'claude' ) {
+if ( $clients -contains 'codex' -or $clients -contains 'claude' -or $clients -contains 't3' ) {
 	. (Join-Path $packageDir 'app\AgentsWSL.SshCodex.ps1')
 }
 
-if ( $clients -contains 'vscode' -or $clients -contains 'grok-build' ) {
+if ( $clients -contains 'vscode' -or $clients -contains 'grok-build' -or $clients -contains 't3' ) {
 	. (Join-Path $packageDir 'app\AgentsWSL.SshEditors.ps1')
 }
 
@@ -85,6 +85,10 @@ mv -fT -- "$stage" /usr/local/sbin/agentswsl-native-ssh
 
 			# Repair verifies the existing guest key and rewrites its Windows
 			# profile after relocation, even if the desktop app was uninstalled.
+			if ( $client -eq 't3' -and -not $RepairClient -and -not (Test-AgentsSshEditorAvailable 't3') ) {
+				throw 'Install T3 Code for Windows before setting up the SSH connection.'
+			}
+
 			if ( $client -eq 'claude' -and -not $RepairClient -and (Get-AgentsClaudeDesktopState) -cne 'Installed' ) {
 				throw 'Install Claude Desktop from claude.com/download and Microsoft OpenSSH 9.4 or newer before setting up the SSH connection.'
 			}
@@ -116,7 +120,7 @@ mv -fT -- "$stage" /usr/local/sbin/agentswsl-native-ssh
 				Invoke-WslRoot ($transport.Replace('__ACTION__', $check)) -TimeoutSeconds 30 -RegistrationId $regId
 			}
 
-			if ( $client -cin @('codex', 'claude') ) {
+			if ( $client -cin @('codex', 'claude', 't3') ) {
 				Register-AgentsDesktopSshAlias -SshConfigPath $identity.ConfigPath -App $client
 			}
 

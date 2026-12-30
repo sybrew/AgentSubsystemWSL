@@ -203,6 +203,19 @@ function Update-UiExplorerMenu ( $Apps ) {
 	}
 }
 
+function Set-UiExplorerChoice( [string] $Id, [bool] $Enabled, [bool] $Modern ) {
+
+	# Earlier main-menu packages have no OpenCode verb. Check for an upgrade
+	# only when the operator adds that command to an enabled main menu.
+	if ( $Enabled -and $Modern -and $Id -ceq 'opencode' ) {
+		Set-AgentsModernExplorerMenu -Enabled $true -Directory $script:explorerDirectory
+	}
+
+	$exe = Join-Path $script:explorerDirectory 'AgentsWSL.exe'
+	[AgentsWSL.ExplorerMenus]::SetEnabled( $script:explorerAccount, $exe, $Id, $Enabled )
+	[AgentsWSL.ExplorerMenus]::NotifyChanged( $script:explorerAccount )
+}
+
 function Show-UiExplorerMenu {
 
 	$exe = Join-Path $script:explorerDirectory 'AgentsWSL.exe'
@@ -253,17 +266,17 @@ function Show-UiExplorerMenu {
 				$choice.Margin         = [Windows.Forms.Padding]::new( 0, 2, 0, 2 )
 				$choice.Add_Click({
 					param( $s, $e )
-					$exe = Join-Path $script:explorerDirectory 'AgentsWSL.exe'
+					$menu = $s.FindForm().Tag
 
 					try {
-						[AgentsWSL.ExplorerMenus]::SetEnabled( $script:explorerAccount, $exe, $s.Tag, $s.Checked )
-						[AgentsWSL.ExplorerMenus]::NotifyChanged( $script:explorerAccount )
+						Set-UiExplorerChoice $s.Tag $s.Checked ( $menu.Modern -and $menu.Modern.Checked )
 					} catch {
 						$s.Checked = -not $s.Checked
 						Show-UiError $_.Exception.GetBaseException().Message -Failure $_
 					}
+					$exe = Join-Path $script:explorerDirectory 'AgentsWSL.exe'
 					$script:explorerRegistration = @( [AgentsWSL.ExplorerMenus]::Registered( $script:explorerAccount, $exe ) )
-					$s.FindForm().Tag.Clear.Enabled = $script:explorerRegistration.Count -gt 0
+					$menu.Clear.Enabled = $script:explorerRegistration.Count -gt 0
 				})
 				$choices[$id] = $choice
 				Add-UiLine $list $choice
@@ -276,6 +289,7 @@ function Show-UiExplorerMenu {
 		$status.Visible = $false
 		Add-UiLine $list $status
 
+		$modern = $null
 		if ( Test-AgentsModernExplorerShell $script:explorerAccount ([Microsoft.Win32.Registry]::LocalMachine) ) {
 			if ( -not (Get-Command -Name Test-AgentsModernExplorerMenuEnabled -CommandType Function -ErrorAction SilentlyContinue) ) {
 				. (Join-Path $PSScriptRoot 'AgentsWSL.ModernMenu.ps1')
@@ -327,7 +341,7 @@ function Show-UiExplorerMenu {
 		$actions.Controls.AddRange( @($close, $clear) )
 		Add-UiLine $layout $actions
 		$dialog.Tag             = @{
-			Choices = $choices; Headers = $headers; Status = $status; List = $list; Clear = $clear; Layout = $layout
+			Choices = $choices; Headers = $headers; Status = $status; List = $list; Clear = $clear; Layout = $layout; Modern = $modern
 			Unknown = 0; Installed = 0; BothSections = $false; FitReady = $false; AutoFit = $true; BeginSize = [Drawing.Size]::Empty
 		}
 		$dialog.Add_Load({

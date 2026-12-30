@@ -49,7 +49,8 @@ function Update-UiHomeAvailability {
 			continue
 		}
 		$waitable                = $idle -or ($Ready -and $app.Section -eq 'IDE over SSH' -and $script:protectionState -eq 'Checking')
-		$available               = $true -eq $app.Available -or ($idle -and $null -eq $app.Available)
+		$optionalCli             = $app.Command -cin 'claude', 'opencode'
+		$available               = $true -eq $app.Available -or (($idle -or $optionalCli) -and $null -eq $app.Available)
 		$pending                 = $script:pendingSshLaunches.ContainsKey([string]$app.Command) -or $script:editorLaunchJobs.ContainsKey([string]$app.Command)
 		$hadLaunchFocus          = $tile.Launch.Focused
 		$tile.Launch.IsLaunching = $pending
@@ -75,7 +76,7 @@ function Update-UiHomeAvailability {
 			$action = $app.SetupAction
 			$status = [string]$app.SetupStatus
 
-			if ( $action -ceq 'CliGuide' -and $false -ne $app.Available ) {
+			if ( $action -cin 'CliGuide', 'OpenCodeGuide' -and $false -ne $app.Available ) {
 				$action = $null
 				$status = ''
 			}
@@ -87,21 +88,28 @@ function Update-UiHomeAvailability {
 				'DesktopGuide' { 'DesktopInstall' }
 				'CliGuide' { 'CliInstall' }
 				'EnrollDesktop' { 'EnrollDesktop' }
+				'EnrollT3' { 'EnrollT3' }
+				'T3Guide' { 'T3Install' }
+				'OpenCodeGuide' { 'OpenCodeInstall' }
 			}
 			$hadSetupFocus                    = $tile.Setup.Focused -or $tile.Info.Focused
 			$tile.Setup.Tag                   = $primary
-			$tile.Setup.Text                  = if ( $primary -ceq 'EnrollDesktop' ) { 'Set up SSH' } else { 'Install' }
+			$tile.Setup.Text                  = if ( $primary -cin 'EnrollDesktop', 'EnrollT3' ) { 'Set up SSH' } else { 'Install' }
 			$tile.Setup.AccessibleName        = $app.Name + ' - ' + $tile.Setup.Text
 			$help = if ( $status ) {
 				$status
-			} elseif ( $primary -ceq 'DesktopInstall' ) {
+			} elseif ( $primary -cin 'DesktopInstall', 'T3Install' ) {
 				'Install the Windows app to enable SSH launch.'
-			} elseif ( $primary -ceq 'CliInstall' ) {
-				'Install Claude Code in the agents workspace.'
+			} elseif ( $primary -cin 'CliInstall', 'OpenCodeInstall' ) {
+				'Install ' + $app.Name + ' in the agents workspace.'
 			}
 			$tile.Setup.AccessibleDescription = $help
-			$tile.Setup.Enabled               = [bool]$primary -and ($primary -ceq 'DesktopInstall' -or $protected -or $idle)
-			$tile.Info.Tag                    = if ( $action -ceq 'EnrollDesktop' ) { 'DesktopGuide' } else { $action }
+			$tile.Setup.Enabled               = [bool]$primary -and ($primary -cin 'DesktopInstall', 'T3Install' -or $protected -or $idle)
+			$tile.Info.Tag = switch -CaseSensitive ($action) {
+				'EnrollDesktop' { 'DesktopGuide' }
+				'EnrollT3'      { 'T3Guide' }
+				default         { $action }
+			}
 			$tile.Info.AccessibleDescription  = $help
 			$tile.Info.Enabled                = [bool]$primary
 		}
@@ -194,15 +202,56 @@ function Get-UiAntigravityIconPath {
 	}
 }
 
+function Get-UiOpenCodeIconSource {
+	param([string[]] $Roots = @((Join-Path $env:LOCALAPPDATA 'Programs'), $env:LOCALAPPDATA, $env:ProgramFiles))
+
+	# Look only for desktop installations. A CLI shim on PATH may carry the
+	# generic console icon, and says nothing about the Linux installation.
+	foreach ( $root in $Roots ) {
+		foreach ( $directory in '@opencode-aidesktop', '@opencodedesktop', 'OpenCode', 'OpenCode Desktop' ) {
+			$path = [IO.Path]::Combine($root, $directory, 'OpenCode.exe')
+			if ( [IO.File]::Exists($path) ) { return $path }
+		}
+	}
+}
+
+function Get-UiClaudeIconSource {
+	param([string] $Local = $env:LOCALAPPDATA)
+
+	$legacy = Join-Path $Local 'AnthropicClaude\claude.exe'
+	if ( [IO.File]::Exists($legacy) ) { return $legacy }
+
+	# Home already checked desktop availability. Get the actual application
+	# ID from the package instead of hard-coding an edition or version.
+	if ( (Get-UiClaudeDesktopState) -notin 'Installed', 'Incompatible' ) { return }
+	$packages = Get-AppxPackage -Name '*Claude*' -ErrorAction Stop
+
+	foreach ( $package in $packages ) {
+		if ( $package.Name -notin 'Claude', 'Anthropic.Claude' -or $package.Status -ne 'Ok' ) { continue }
+		$manifest = Get-AppxPackageManifest -Package $package.PackageFullName -ErrorAction Stop
+
+		foreach ( $app in $manifest.Package.Applications.Application ) {
+			if ( $app.Id -and $app.Executable -match '(^|[\\/])claude\.exe$' ) {
+				return 'shell:AppsFolder\' + $package.PackageFamilyName + '!' + $app.Id
+			}
+		}
+	}
+}
+
 function Get-UiHomeIconSource ( [string] $Command ) {
 
 	try {
 		switch -CaseSensitive ( $Command ) {
 			{ $_ -in 'grok-build', 'ssh:grok-build' } { return Get-AgentsSshEditorExecutable -App 'grok-build' }
+			'ssh:t3'                                  { return Get-AgentsSshEditorExecutable -App 't3' }
 			'ssh:vscode'                              { return Get-AgentsSshEditorExecutable -App 'vscode' }
 			{ $_ -in 'antigravity', 'agy' }           { return Get-UiAntigravityIconPath }
 			{ $_ -in 'codex', 'ssh:codex' }           { return 'shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App' }
+			{ $_ -in 'claude', 'ssh:claude' }         { return Get-UiClaudeIconSource }
+			'opencode'                                { return Get-UiOpenCodeIconSource }
 			'grok' {
+				$editor = Get-AgentsSshEditorExecutable -App 'grok-build'
+				if ( $editor ) { return $editor }
 				$grok = Get-Command 'grok.exe' -CommandType Application -ErrorAction SilentlyContinue
 
 				if ( $grok ) { return $grok.Source }
@@ -216,6 +265,14 @@ function Get-UiHomeIconSource ( [string] $Command ) {
 
 function Set-UiHomeIcon ( $Button, $App ) {
 
+	$initials = switch ( $App.Command ) {
+		'claude'   { 'CC' }
+		'opencode' { 'OC' }
+	}
+	if ( $initials -and $true -ne $App.Available ) {
+		$Button.Configure($App.Kind, $null)
+		return
+	}
 	$source = Get-UiHomeIconSource $App.Command
 	$logo   = $null
 
@@ -234,7 +291,7 @@ function Set-UiHomeIcon ( $Button, $App ) {
 			# The registered shell icon still works without package metadata.
 		}
 	}
-	$Button.Configure( $App.Kind, $source, $logo )
+	$Button.Configure( $App.Kind, $source, $logo, $initials )
 }
 
 function New-UiHomeTile {
@@ -253,9 +310,9 @@ function New-UiHomeTile {
 	$setup        = $info = $null
 	$widestAction = ''
 
-	if ( $App.Command -cin @('claude', 'ssh:claude') -and
+	if ( $App.Command -cin @('claude', 'opencode', 'ssh:claude', 'ssh:t3') -and
 		(($App -is [Collections.IDictionary] -and $App.Contains('SetupAction')) -or $App.PSObject.Properties['SetupAction']) ) {
-		$widestAction        = if ( $App.Command -ceq 'ssh:claude' ) { 'Set up SSH' } else { 'Install' }
+		$widestAction        = if ( $App.Command -cin 'ssh:claude', 'ssh:t3' ) { 'Set up SSH' } else { 'Install' }
 		$setup               = New-UiButton 'Install' ('SetupApp_' + $App.Command)
 		$info                = New-UiButton 'Info' ('InfoApp_' + $App.Command)
 		$info.AccessibleName = $App.Name + ' - Info'
@@ -308,7 +365,7 @@ function Set-UiHomeTiles ( $Catalog, [switch] $RefreshIcons ) {
 		if ( $tile -and $tile.Launch.Tag.Kind -ceq $app.Kind -and $tile.Launch.Tag.Name -ceq $app.Name ) {
 			$existing.Remove($key)
 
-			if ( $RefreshIcons ) {
+			if ( $RefreshIcons -or ($key -cin 'claude', 'opencode' -and [bool]$tile.Launch.Tag.Available -ne [bool]$app.Available) ) {
 				Set-UiHomeIcon $tile.Launch $app
 			}
 		} elseif ( $show ) {
@@ -378,15 +435,7 @@ function Set-UiHomeTiles ( $Catalog, [switch] $RefreshIcons ) {
 function Set-UiHomeDialogTheme ([bool]$Dark) {
 	foreach ( $dialog in $script:workspaceDialog, $script:namedWorkspacesDialog, $script:explorerDialog, $script:restrictionsDialog, $script:instructionsDialog ) {
 		if ( $dialog -and -not $dialog.IsDisposed ) {
-			$dialog.DarkTitleBar = $Dark
-			[AgentsWSL.AppTheme]::Apply($dialog, $Dark)
-
-			if ( $dialog -in $script:restrictionsDialog, $script:instructionsDialog -and -not [Windows.Forms.SystemInformation]::HighContrast ) {
-				$tone = if ( $Dark ) { 199 } else { 77 }
-				foreach ( $label in $dialog.Tag.Descriptions ) {
-					$label.ForeColor = [Drawing.Color]::FromArgb( $tone, $tone, $tone )
-				}
-			}
+			Set-UiDialogTheme $dialog $Dark
 		}
 	}
 }
@@ -418,10 +467,10 @@ function Show-UiWorkspaceDialog {
 		[void]$fields.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent', 100))
 		$viewport.Controls.Add($fields)
 		$config       = Read-UiConfig
-		$clients      = [ordered]@{ 'grok-build' = 'Grok Build'; antigravity = 'Antigravity'; vscode = 'VS Code'; codex = 'Codex desktop'; claude = 'Claude desktop' }
+		$clients      = [ordered]@{ 'grok-build' = 'Grok Build'; antigravity = 'Antigravity'; vscode = 'VS Code'; codex = 'Codex desktop'; claude = 'Claude desktop'; t3 = 'T3 Code (copy path)' }
 		$choices      = [ordered]@{}
 		$saved        = $config['EditorWorkspaces']
-		$intro        = New-UiLabel 'For each app, type or choose the Linux folder to open.'
+		$intro        = New-UiLabel 'Choose a Linux folder for each app. T3 Code offers the path to copy.'
 		$intro.Name   = 'WorkspaceHint'
 		$intro.Dock   = 'Top'
 		$intro.Margin = [Windows.Forms.Padding]::new(0, 0, 0, 16)
@@ -431,7 +480,7 @@ function Show-UiWorkspaceDialog {
 			$label        = New-UiLabel $client.Value
 			$label.Margin = [Windows.Forms.Padding]::new(0, 0, 0, 4)
 			Add-UiLine $fields $label
-			$box                = [Windows.Forms.ComboBox]::new()
+			$box                = [AgentsWSL.ThemeChoiceBox]::new()
 			$box.AutoSize       = $true
 			$box.Name           = 'Workspace_' + $client.Key
 			$box.AccessibleName = $client.Value + ' Linux folder'
@@ -624,7 +673,7 @@ function Update-UiWorkspacePowerMenu ($Menu) {
 
 function New-UiWorkspacePowerButton ( $HeightReference ) {
 
-	$button      = [AgentsWSL.HomeToolbarButton]::new( $HeightReference, $true )
+	$button      = [AgentsWSL.ToolbarButton]::new( $HeightReference, 'Power', 'Workspace power' )
 	$button.Name = 'HomePower'
 	$menu                  = [Windows.Forms.ContextMenuStrip]::new()
 	$menu.Name             = 'WorkspacePowerMenu'
@@ -657,27 +706,7 @@ function New-UiWorkspacePowerButton ( $HeightReference ) {
 			Show-UiError $_.Exception.Message -Failure $_
 		}
 	})
-	$button.ContextMenuStrip = $menu
-	$open = {
-		param($sender, $eventArgs)
-		$sender.ContextMenuStrip.Show($sender, [Drawing.Point]::new($sender.Width, $sender.Height), 'BelowLeft')
-	}
-	$button.Add_Click($open)
-	$button.Add_PreviewKeyDown({
-		param($sender, $eventArgs)
-		if ( $eventArgs.KeyCode -eq 'Down' ) { $eventArgs.IsInputKey = $true }
-	})
-	$button.Add_KeyDown({
-		param($sender, $eventArgs)
-		if ( $eventArgs.KeyCode -eq 'Down' ) {
-			$eventArgs.SuppressKeyPress = $true
-			$sender.PerformClick()
-		}
-	})
-	$button.Add_Disposed({
-		param($sender, $eventArgs)
-		$menu.Dispose()
-	}.GetNewClosure())
+	Register-UiButtonMenu $button $menu
 
 	return $button
 }
@@ -739,25 +768,42 @@ function Set-UiActiveWorkspace ($Box) {
 	}
 }
 
-function Request-UiPermissionSync ($Config, [string[]] $ChangedMounts) {
+function Request-UiPermissionSync ($Config, [string[]] $PendingMounts, [switch] $Automatic) {
 
-	# Reuse the background queue. A stopped guest or unavailable group
-	# picks up the latest settings when it next opens.
-	$groups = @(foreach ( $entry in $Config['NamedWorkspaces'] ) {
-		if ( -not $entry ) { continue }
-		try {
-			$group = New-AgentsNamedWorkspace $Config $entry.Name $entry.Folders -Original $entry
-			$plan  = Get-AgentsWorkspacePlan $Config $group
-			if ( $ChangedMounts -and -not @($plan.folders | Where-Object { $_.root -cin $ChangedMounts }).Count ) {
+	# All clients share Folder access. Keep the default SSH folder in the
+	# queue even when Home has a named workspace selected, or none exist.
+	$groups = @(
+		@{ Key = ''; Name = 'App defaults' }
+		foreach ( $entry in $Config['NamedWorkspaces'] ) {
+			if ( -not $entry ) { continue }
+			try {
+				$group = New-AgentsNamedWorkspace $Config $entry.Name $entry.Folders -Original $entry
+				$plan  = Get-AgentsWorkspacePlan $Config $group
+				if ( $PendingMounts -and @($plan.folders | Where-Object { $_.root -cin $PendingMounts }).Count ) {
+					continue
+				}
+				$group
+			} catch {
+				# Invalidated groups are reviewed on launch or in Workspaces.
 				continue
 			}
-			$group
-		} catch {
-			# Invalidated groups are reviewed on launch or in Workspaces.
-			continue
 		}
-	})
-	if ( $groups.Count ) { Request-UiWorkspaceSync $groups }
+	)
+	Request-UiWorkspaceSync $groups -Automatic:$Automatic
+}
+
+function Update-UiPermissionSync {
+
+	if ( -not $script:homeReady -or $script:mountBusy -or $script:mountChangeQueued -or
+		$script:workspacePowerJob -or $script:wslShutdownJob -or $script:mountState.Status -ne 'Verified' -or
+		$script:protectionState -in 'Checking', 'Failed' ) { return }
+
+	# Reuse the verified receipt and the existing guest heartbeat. A drive
+	# can return after boot without changing any saved folder setting.
+	$stamp = $script:receiptStamp + '|' + ($script:pendingFolderMounts -join [char]10)
+	if ( $script:permissionSyncStamp -ceq $stamp ) { return }
+	$script:permissionSyncStamp = $stamp
+	Request-UiPermissionSync $script:config -PendingMounts $script:pendingFolderMounts -Automatic
 }
 
 function Set-UiAgentPermissions {
@@ -841,19 +887,8 @@ function New-UiWorkspaceSelector {
 
 function New-UiHomeToolbar {
 
-	$bar             = New-Object AgentsWSL.HomeToolbar
+	$bar = New-UiCommandToolbar 'HomeToolbar'
 	$bar.SuspendLayout()
-	$bar.Name        = 'HomeToolbar'
-	$bar.ColumnCount = 4
-	$bar.RowCount    = 2
-	[void]$bar.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'))
-	[void]$bar.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'))
-	$bar.AutoSize    = $true
-	$bar.Dock        = 'Fill'
-	[void]$bar.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent', 100))
-	[void]$bar.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('AutoSize'))
-	[void]$bar.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('AutoSize'))
-	[void]$bar.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('AutoSize'))
 	# Keep Refresh, power and the display preference together when the actions wrap.
 	$actions              = New-Object Windows.Forms.FlowLayoutPanel
 	$actions.Name         = 'HomeToolbarActions'
@@ -935,7 +970,7 @@ function New-UiHomeToolbar {
 		}
 	})
 	$actions.Controls.Add($instructions)
-	$refresh                  = [AgentsWSL.HomeToolbarButton]::new( $workspace, $false )
+	$refresh                  = [AgentsWSL.ToolbarButton]::new( $workspace, 'Refresh', 'Refresh available apps' )
 	$refresh.Name             = 'RefreshHomeApps'
 	$script:homeRefreshButton = $refresh
 	$refresh.Add_Click({
@@ -953,6 +988,7 @@ function New-UiHomeToolbar {
 		} else {
 			# Windows installation discovery is independent of permission to launch guest processes.
 			$script:claudeDesktopState = $null
+			$script:t3DesktopState     = $null
 			Refresh-UiHomeApps -RefreshIcons
 		}
 		Start-UiAppCheck
